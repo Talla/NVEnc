@@ -917,6 +917,18 @@ RGY_ERR RGYOutputAvcodec::SetMetadata(AVDictionary **metadata, const AVDictionar
             AddMessage(RGY_LOG_DEBUG, _T("Copy %s Metadata: key %s, value %s\n"), trackName.c_str(), char_to_tstring(entry->key).c_str(), char_to_tstring(entry->value).c_str());
         }
     }
+    // --metadata-copy-rich: a file written with use_metadata_tags holds these keys twice (ftyp/mvhd and mdta),
+    // and avformat 63 joins the two as "a;b", which breaks creation_time on the next encode.
+    // Keep the last value, as older FFmpeg did. None of these keys can contain ';' itself.
+    if (metadataCopyAll && m_Mux.format.metadataCopyRich) {
+        for (const char *key : { "major_brand", "minor_version", "compatible_brands", "creation_time" }) {
+            const auto entry = av_dict_get(*metadata, key, nullptr, AV_DICT_MATCH_CASE);
+            const char *sep = entry ? strrchr(entry->value, ';') : nullptr;
+            if (sep) {
+                av_dict_set(metadata, key, std::string(sep + 1).c_str(), 0);
+            }
+        }
+    }
     //このあたりは矛盾することがあるので消去。
     //ただし、--metadata-copy-richでは、入力全体を変換する場合に限りcreation_timeを保持する。
     //通常のmetadata copyは再エンコード後のファイルに古い全体情報を残さない保守的な挙動だが、
