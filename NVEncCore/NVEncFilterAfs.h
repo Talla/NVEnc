@@ -28,6 +28,9 @@
 
 #pragma once
 
+#include <limits>
+#include <map>
+#include <tuple>
 #include "NVEncFilter.h"
 #include "NVEncParam.h"
 
@@ -36,6 +39,7 @@ static const int STREAM_OPT = 1;
 #define AFS_SOURCE_CACHE_NUM 16
 #define AFS_SCAN_CACHE_NUM   16
 #define AFS_STRIPE_CACHE_NUM 16
+#define AFS_UV444_CACHE_NUM   4 //scan_frameで使うのは直近2フレーム分 (p0, p1) のみ
 
 #define AFS_FLAG_SHIFT0      0x01
 #define AFS_FLAG_SHIFT1      0x02
@@ -83,6 +87,21 @@ public:
     virtual tstring print() const override;
 };
 
+//テクスチャオブジェクトのキャッシュ
+//afsのバッファ(source/uv444)はフィルタの動作中は固定なので、毎フレーム作り直さずに使い回す。
+//(1フレームあたり十数回のcudaCreateTextureObject/cudaDestroyTextureObjectがホスト側の負荷になっていた)
+class afsTextureCache {
+public:
+    afsTextureCache() : m_tex() {};
+    ~afsTextureCache() { clear(); };
+    cudaError_t get(cudaTextureObject_t& tex, const cudaChannelFormatDesc& desc, cudaTextureFilterMode filterMode, cudaTextureReadMode readMode,
+        uint8_t *ptr, int pitch, int width, int height);
+    void clear();
+protected:
+    using Key = std::tuple<uint8_t *, int, int, int, int, int, int, int, int, int, int>;
+    std::map<Key, cudaTextureObject_t> m_tex;
+};
+
 class afsSourceCache {
 public:
     afsSourceCache();
@@ -111,6 +130,10 @@ struct AFS_SCAN_DATA {
     AFS_SCAN_CLIP clip;
     int ff_motion, lf_motion;
     unique_ptr<cudaEvent_t, cudaevent_deleter> cuevent;
+    //motion countの読み戻し先。フレームごとに持つ。
+    //(以前はフィルタで1つだけ共有していたため、iの解析とコピーが、ホストがi-1の結果を読むより先に終わると、
+    // i-1の値としてiの値を読んでしまう競合があった)
+    CUMemBufPair buf_count_motion;
 };
 
 class afsScanCache {
@@ -207,6 +230,7 @@ public:
     ~afsStreamStatus();
 
     int open_log(const tstring& log_filename);
+    void set_timebase(const rgy_rational<int>& quarterTimebase, const rgy_rational<int>& timebase);
     void init(uint8_t status, int drop24);
     int set_status(int iframe, uint8_t status, int drop24, int64_t orig_pts);
     int64_t get_duration(int64_t iframe);
@@ -214,6 +238,8 @@ private:
     void write_log(const afsFrameTs *const frameTs);
 
     bool m_initialized;
+    rgy_rational<int> m_quarterTimebase;
+    rgy_rational<int> m_timebase;
     int m_quarter_jitter;
     int m_additional_jitter;
     int m_phase24;
@@ -236,10 +262,13 @@ protected:
     virtual void close() override;
     RGY_ERR check_param(shared_ptr<NVEncFilterParamAfs> pAfsParam);
 
-    RGY_ERR analyze_stripe(CUFrameBuf *p0, CUFrameBuf *p1, AFS_SCAN_DATA *sp, CUMemBufPair *count_motion, const NVEncFilterParamAfs *pAfsPrm, cudaStream_t stream);
+    RGY_ERR analyze_stripe(CUFrameBuf *p0, CUFrameBuf *p1, const CUFrameBuf *p0uv444, const CUFrameBuf *p1uv444, AFS_SCAN_DATA *sp, CUMemBufPair *count_motion, const NVEncFilterParamAfs *pAfsPrm, cudaStream_t stream);
+    RGY_ERR upsample_uv420(CUFrameBuf *pDst, const CUFrameBuf *pSrc, cudaStream_t stream);
+    RGY_ERR get_uv444(int iframe, cudaStream_t stream, const CUFrameBuf **ppUV444);
     bool scan_frame_result_cached(int iframe, const VppAfs *pAfsPrm);
     RGY_ERR scan_frame(int iframe, int force, const NVEncFilterParamAfs *pAfsPrm, cudaStream_t stream);
     RGY_ERR count_motion(AFS_SCAN_DATA *sp, const AFS_SCAN_CLIP *clip);
+    RGY_ERR flush_count_motion(const NVEncFilterParamAfs *pAfsPrm);
 
     RGY_ERR merge_scan(AFS_STRIPE_DATA *sp, AFS_SCAN_DATA *sp0, AFS_SCAN_DATA *sp1, CUMemBufPair *count_stripe, const NVEncFilterParamAfs *pAfsPrm, cudaStream_t stream);
     RGY_ERR count_stripe(AFS_STRIPE_DATA *sp, const AFS_SCAN_CLIP *clip, int tb_order);
@@ -263,12 +292,23 @@ protected:
     unique_ptr<cudaEvent_t, cudaevent_deleter> m_eventMergeScan;
     int m_nFrame;
     int64_t m_nPts;
+    int64_t m_inputOriginPts;
+    bool m_inputOriginValid;
+    //STREAM_OPT時に、motion countをまだ反映していないscanのフレーム番号 (なければAFS_NO_PENDING_COUNT_MOTION)
+    //scan_frame(i)ではi-1のmotion countを反映するため、最後にscanしたフレームの分が反映されずに残る
+    int m_pendingCountMotion;
+    static const int AFS_NO_PENDING_COUNT_MOTION = std::numeric_limits<int>::min();
 
     afsSourceCache  m_source;
     afsScanCache    m_scan;
     afsStripeCache  m_stripe;
     afsStatus       m_status;
     afsStreamStatus m_streamsts;
-    CUMemBufPair    m_count_motion;
+    //yuv420入力時に、色差を輝度解像度へ拡大したもの (上半分U/下半分V)。frameは入力フレーム番号 (未使用時は-1)
+    struct {
+        CUFrameBuf buf;
+        int frame;
+    } m_uv444[AFS_UV444_CACHE_NUM];
+    afsTextureCache m_texCache;
     unique_ptr<FILE, fp_deleter> m_fpTimecode;
 };

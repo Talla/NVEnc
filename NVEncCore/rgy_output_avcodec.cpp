@@ -283,6 +283,7 @@ AVMuxAudio::AVMuxAudio() :
     outputSampleOffset(0),
     outputSamples(0),
     lastPtsIn(0),
+    lastPtsAnchor(AV_NOPTS_VALUE),
     lastPtsOut(0),
     fpTsLogFile() {
 
@@ -525,8 +526,15 @@ void RGYOutputAvcodec::CloseVideo(AVMuxVideo *muxVideo) {
 
 void RGYOutputAvcodec::CloseFormat(AVMuxFormat *muxFormat) {
     if (muxFormat->formatCtx) {
-        if (!muxFormat->streamError && m_Mux.format.fileHeaderWritten) {
-            av_write_trailer(muxFormat->formatCtx);
+        if (m_Mux.format.fileHeaderWritten) {
+            //trailerを書かないとmp4のmoovが作られず、それまでに書き出した分すら再生できないファイルになってしまう。
+            //そのため、途中でエラーになった場合でもtrailerの書き込みは必ず試みて、部分的にでも再生できる状態で残す
+            const auto ret = av_write_trailer(muxFormat->formatCtx);
+            if (ret < 0) {
+                AddMessage(RGY_LOG_WARN, _T("failed to write trailer: %s.\n"), qsv_av_err2str(ret).c_str());
+            } else if (muxFormat->streamError) {
+                AddMessage(RGY_LOG_WARN, _T("output file was finalized, but it is incomplete due to the error above.\n"));
+            }
         }
 #if USE_CUSTOM_IO
         if (!muxFormat->fpOutput) {
@@ -1494,6 +1502,9 @@ RGY_ERR RGYOutputAvcodec::InitAudioFilter(AVMuxAudio *muxAudio, int channels, co
 
             //filterをclose
             avfilter_graph_free(&muxAudio->filterGraph);
+            //グラフごと解放されるので、ダングリングポインタを残さない
+            muxAudio->filterBufferSrcCtx = nullptr;
+            muxAudio->filterBufferSinkCtx = nullptr;
         }
         muxAudio->filterInChannels      = channels;
         muxAudio->filterInChannelLayout = std::move(channel_layout_next);
@@ -1818,19 +1829,48 @@ RGY_ERR RGYOutputAvcodec::InitAudio(AVMuxAudio *muxAudio, AVOutputStreamPrm *inp
         }
         const auto enc_channel_layout_exact_requested = createChannelLayoutCopy(enc_channel_layout.get());
         const bool enc_channel_layout_advertised = ChannelLayoutExists(enc_channel_layout.get(), muxAudio->outCodecEncode);
+        const bool codec_has_layout_list = !getChannelLayoutSupportedCodec(muxAudio->outCodecEncode).empty();
         if (!enc_channel_layout_advertised) {
             if (getChannelCount(enc_channel_layout.get()) <= 2) {
                 enc_channel_layout = getDefaultChannelLayout(getChannelCount(enc_channel_layout.get()));
             } else {
-                AddMessage(RGY_LOG_DEBUG, _T("Encoder %s does not advertise exact channel layout %s for audio track %d.%d, will try exact layout without implicit remap.\n"),
-                    char_to_tstring(muxAudio->outCodecEncode->name).c_str(), getChannelLayoutString(enc_channel_layout.get()).c_str(),
-                    trackID(inputAudio->src.trackId), inputAudio->src.subStreamId);
+                // For multi-channel audio, try standard channel layouts
+                // Some codecs (like libopus) don't advertise channel layouts but support standard ones
+                uniuqeRGYChannelLayout enc_channel_layout_standard(nullptr, nullptr);
+                int std_channels = getChannelCount(enc_channel_layout.get());
+                if (std_channels == 4) {
+                    enc_channel_layout_standard = getChannelLayoutFromString("quad");
+                } else if (std_channels == 5) {
+                    enc_channel_layout_standard = getChannelLayoutFromString("5.0");
+                } else if (std_channels == 6) {
+                    enc_channel_layout_standard = getChannelLayoutFromString("5.1");
+                } else if (std_channels == 7) {
+                    enc_channel_layout_standard = getChannelLayoutFromString("7.1");
+                } else if (std_channels == 8) {
+                    enc_channel_layout_standard = getChannelLayoutFromString("7.1");
+                }
+                if (enc_channel_layout_standard) {
+                    if (!codec_has_layout_list || ChannelLayoutExists(enc_channel_layout_standard.get(), muxAudio->outCodecEncode)) {
+                        AddMessage(RGY_LOG_DEBUG, _T("Encoder %s does not advertise exact channel layout %s for audio track %d.%d, using standard layout %s.\n"),
+                            char_to_tstring(muxAudio->outCodecEncode->name).c_str(), getChannelLayoutString(enc_channel_layout.get()).c_str(),
+                            trackID(inputAudio->src.trackId), inputAudio->src.subStreamId, getChannelLayoutString(enc_channel_layout_standard.get()).c_str());
+                        enc_channel_layout = std::move(enc_channel_layout_standard);
+                    } else {
+                        AddMessage(RGY_LOG_DEBUG, _T("Encoder %s does not advertise exact channel layout %s for audio track %d.%d, will try exact layout without implicit remap.\n"),
+                            char_to_tstring(muxAudio->outCodecEncode->name).c_str(), getChannelLayoutString(enc_channel_layout.get()).c_str(),
+                            trackID(inputAudio->src.trackId), inputAudio->src.subStreamId);
+                    }
+                } else {
+                    AddMessage(RGY_LOG_DEBUG, _T("Encoder %s does not advertise exact channel layout %s for audio track %d.%d, will try exact layout without implicit remap.\n"),
+                        char_to_tstring(muxAudio->outCodecEncode->name).c_str(), getChannelLayoutString(enc_channel_layout.get()).c_str(),
+                        trackID(inputAudio->src.trackId), inputAudio->src.subStreamId);
+                }
             }
         }
         int enc_sample_rate = (inputAudio->samplingRate) ? inputAudio->samplingRate : muxAudio->outCodecDecodeCtx->sample_rate;
         //select samplefmt
-        muxAudio->outCodecEncodeCtx->sample_fmt          = AutoSelectSampleFmt(muxAudio->outCodecEncode->sample_fmts, muxAudio->outCodecDecodeCtx);
-        muxAudio->outCodecEncodeCtx->sample_rate         = AutoSelectSamplingRate(muxAudio->outCodecEncode->supported_samplerates, enc_sample_rate);
+        muxAudio->outCodecEncodeCtx->sample_fmt          = AutoSelectSampleFmt(rgy_avcodec_get_sample_fmts(muxAudio->outCodecEncode), muxAudio->outCodecDecodeCtx);
+        muxAudio->outCodecEncodeCtx->sample_rate         = AutoSelectSamplingRate(rgy_avcodec_get_supported_samplerates(muxAudio->outCodecEncode), enc_sample_rate);
 #if AV_CHANNEL_LAYOUT_STRUCT_AVAIL
         muxAudio->outCodecEncodeCtx->ch_layout           = (*enc_channel_layout.get());
 #else
@@ -2011,8 +2051,6 @@ RGY_ERR RGYOutputAvcodec::InitAudio(AVMuxAudio *muxAudio, AVOutputStreamPrm *inp
             }
         }
         muxAudio->streamOut->codecpar->codec_tag = codectag;
-
-        avformat_transfer_internal_stream_timing_info(m_Mux.format.formatCtx->oformat, muxAudio->streamOut, inputAudio->src.stream, AVFMT_TBCF_AUTO);
 
         if (muxAudio->streamOut->codecpar->codec_id == AV_CODEC_ID_MP3) {
             if (   muxAudio->streamOut->codecpar->block_align == 1
@@ -3004,7 +3042,7 @@ int64_t RGYOutputAvcodec::AdjustTimestampTrimmed(int64_t nTimeIn, AVRational tim
                 nLastFinFrame = vidFrameIdx;
                 break;
             }
-            nLastFinFrame = trim.fin;
+            nLastFinFrame = trim.fin + 1;
         }
         cutFrames += vidFrameIdx - nLastFinFrame;
     }
@@ -3452,7 +3490,8 @@ RGY_ERR RGYOutputAvcodec::WriteNextFrameInternal(RGYBitstream *bitstream, int64_
         RGYTimestampMapVal bs_framedata = m_Mux.video.timestamp->getByEncodeFrameID(m_Mux.video.prevEncodeFrameId + 1);
         if (bs_framedata.inputFrameId < 0) {
             bs_framedata.inputFrameId = m_Mux.video.prevInputFrameId;
-            AddMessage(RGY_LOG_WARN, _T("Failed to get timestamp for id %lld, using %lld.\n"), bitstream->pts(), bs_framedata.inputFrameId);
+            AddMessage(RGY_LOG_WARN, _T("Failed to get timestamp for encode frame id %lld, using input frame id %lld.\n"),
+                m_Mux.video.prevEncodeFrameId + 1, bs_framedata.inputFrameId);
         } else {
             m_Mux.video.prevInputFrameId = bs_framedata.inputFrameId;
             m_Mux.video.prevEncodeFrameId++;
@@ -3505,6 +3544,7 @@ RGY_ERR RGYOutputAvcodec::WriteNextFrame(RGYFrame *surface) {
         if (m_Mux.thread.thRawVideo) {
             auto pktFrame = pktMuxData((AVFrame *)nullptr);
             m_Mux.thread.thRawVideo->qPackets.push(pktFrame);
+            SetEvent(m_Mux.thread.thRawVideo->heEventPktAdded);
             return RGY_ERR_NONE;
         } else {
             return VideoEncodeRawFrame(nullptr);
@@ -3560,18 +3600,20 @@ RGY_ERR RGYOutputAvcodec::WriteNextFrame(RGYFrame *surface) {
     if (m_Mux.thread.thRawVideo) {
         auto pktFrame = pktMuxData(avframe.release());
         m_Mux.thread.thRawVideo->qPackets.push(pktFrame);
+        SetEvent(m_Mux.thread.thRawVideo->heEventPktAdded);
     } else {
-        return VideoEncodeRawFrame(avframe.get());
+        return VideoEncodeRawFrame(avframe.release());
     }
     return RGY_ERR_NONE;
 }
 
 RGY_ERR RGYOutputAvcodec::VideoEncodeRawFrame(AVFrame *avframe) {
+    auto inputFrame = m_Mux.video.rawVideoFrame.getUnique(avframe);
     RGY_ERR result = RGY_ERR_NONE;
     // フレームをエンコーダーに送信
     bool frameSent = false;
     do {
-        auto ret = avcodec_send_frame(m_Mux.video.rawVideoCodecCtx.get(), avframe);
+        auto ret = avcodec_send_frame(m_Mux.video.rawVideoCodecCtx.get(), inputFrame.get());
         if (ret < 0) {
             if (ret == AVERROR(EAGAIN)) {
                 // エンコーダーが入力を受け付けない状態 - 出力を読み取ってから再試行
@@ -3580,18 +3622,16 @@ RGY_ERR RGYOutputAvcodec::VideoEncodeRawFrame(AVFrame *avframe) {
             } else if (ret == AVERROR_EOF) {
                 // エンコーダーがフラッシュされている
                 AddMessage(RGY_LOG_DEBUG, _T("Encoder has been flushed, no more frames can be sent.\n"));
-                m_Mux.video.rawVideoFrame.returnFree(&avframe);
                 return RGY_ERR_MORE_DATA; // フラッシュ中であることを示す
             } else {
                 AddMessage(RGY_LOG_ERROR, _T("Failed to send frame to raw video encoder: %s\n"), qsv_av_err2str(ret).c_str());
-                m_Mux.video.rawVideoFrame.returnFree(&avframe);
                 m_Mux.format.streamError = true;
                 return RGY_ERR_UNKNOWN;
             }
         } else {
             // フレームの送信が成功
             frameSent = true;
-            m_Mux.video.rawVideoFrame.returnFree(&avframe);
+            inputFrame.reset();
         }
     
         // 利用可能なパケットを全て取得
@@ -3809,13 +3849,23 @@ void RGYOutputAvcodec::WriteNextPacketProcessed(AVMuxAudio *muxAudio, AVPacket *
     pkt->flags = AV_PKT_FLAG_KEY; //元のpacketの上位16bitにはトラック番号を紛れ込ませているので、av_interleaved_write_frame前に消すこと
     const AVRational samplerate = { 1, (muxAudio->outCodecEncodeCtx) ? muxAudio->outCodecEncodeCtx->sample_rate : muxAudio->streamIn->codecpar->sample_rate };
     const bool ptsInvalid = pkt->pts == AV_NOPTS_VALUE;
+    bool ptsEstimated = false;
+    //2020年のTrueHD対応(#177)と同様に、基準PTSからの累積サンプル数を一度だけ丸める。
+    //推定PTSを次の基準にすると、40/48000秒が毎回1msに丸められて音声が伸びる(#805)。
+    //2026年6月の対応で必要になった前パケットPTSの更新は、単調性確認用に別途維持する。
+    const auto estimateAudioPts = [&]() {
+        if (muxAudio->lastPtsAnchor == AV_NOPTS_VALUE) {
+            return (int64_t)0;
+        }
+        return muxAudio->lastPtsAnchor + av_rescale_q(muxAudio->outputSampleOffset, samplerate, muxAudio->streamOut->time_base);
+    };
     if (!muxAudio->outCodecEncodeCtx) {
         if (samples > 0) {
             //av_rescale_deltaの入力ptsはAV_NOPTS_VALUEではない必要があるのでチェックする
             if (pkt->pts == AV_NOPTS_VALUE) {
-                muxAudio->outputSampleOffset += samples;
-                pkt->pts = muxAudio->lastPtsOut + (int)av_rescale_q(muxAudio->outputSampleOffset, samplerate, muxAudio->streamOut->time_base);
+                pkt->pts = estimateAudioPts();
                 muxAudio->dec_rescale_delta = AV_NOPTS_VALUE;
+                ptsEstimated = true;
             } else {
                 pkt->pts = av_rescale_delta(muxAudio->streamIn->time_base, pkt->pts, samplerate, samples, &muxAudio->dec_rescale_delta, muxAudio->streamOut->time_base);
             }
@@ -3823,9 +3873,15 @@ void RGYOutputAvcodec::WriteNextPacketProcessed(AVMuxAudio *muxAudio, AVPacket *
             pkt->pts = av_rescale_q(pkt->pts, muxAudio->streamIn->time_base, muxAudio->streamOut->time_base);
         }
     } else {
-        pkt->pts = av_rescale_q(pkt->pts, muxAudio->outCodecEncodeCtx->time_base, muxAudio->streamOut->time_base);
+        if (pkt->pts == AV_NOPTS_VALUE) {
+            pkt->pts = estimateAudioPts();
+            ptsEstimated = true;
+        } else {
+            pkt->pts = av_rescale_q(pkt->pts, muxAudio->outCodecEncodeCtx->time_base, muxAudio->streamOut->time_base);
+        }
     }
-    if (m_Mux.video.streamOut && m_Mux.video.inputFirstKeyPts != 0 && !m_Mux.format.timestampPassThrough) {
+    //推定PTSは出力時刻なので、映像開始位置の補正を重ねない。
+    if (!ptsEstimated && m_Mux.video.streamOut && m_Mux.video.inputFirstKeyPts != 0 && !m_Mux.format.timestampPassThrough) {
         pkt->pts -= av_rescale_q(m_Mux.video.inputFirstKeyPts, m_Mux.video.inputStreamTimebase, muxAudio->streamOut->time_base);
     }
     if (muxAudio->lastPtsOut != AV_NOPTS_VALUE) {
@@ -3853,9 +3909,17 @@ void RGYOutputAvcodec::WriteNextPacketProcessed(AVMuxAudio *muxAudio, AVPacket *
     if (pkt->duration == 0) {
         pkt->duration = (int)(pkt->pts - muxAudio->lastPtsOut);
     }
-    if (!ptsInvalid) {
+    if (!ptsInvalid || ptsEstimated) {
+        if (!ptsInvalid || muxAudio->lastPtsAnchor == AV_NOPTS_VALUE) {
+            //実PTSが来たときだけ基準と累積値を更新し、推定中は基準を動かさない。
+            //ただし先頭からPTSが欠ける場合は、2026年6月対応の0開始を維持するため
+            //最初の推定PTSを仮の基準にする。以降は真のPTSが来るまで累積して進める。
+            muxAudio->lastPtsAnchor = pkt->pts;
+            muxAudio->outputSampleOffset = 0;
+        }
+        //次のパケットの開始時刻には、今回のパケットのサンプル数を加える。
+        muxAudio->outputSampleOffset += samples;
         muxAudio->lastPtsOut = pkt->pts;
-        muxAudio->outputSampleOffset = 0;
     }
     *writtenDts = av_rescale_q(pkt->dts, muxAudio->streamOut->time_base, QUEUE_DTS_TIMEBASE);
     if (*writtenDts != AV_NOPTS_VALUE) {
@@ -4011,6 +4075,9 @@ vector<AVPktMuxData> RGYOutputAvcodec::AudioFilterFrame(vector<AVPktMuxData> inp
         AVMuxAudio *muxAudio = pktData.muxAudio;
         if (pktData.muxAudio->filterGraph == nullptr) {
             //フィルタリングなし
+            if (pktData.frame) {
+                pktData.frame->time_base = av_make_q(1, pktData.frame->sample_rate);
+            }
             outputFrames.push_back(pktData);
         } else {
             const bool flush = pktData.frame == nullptr;
@@ -4051,6 +4118,8 @@ vector<AVPktMuxData> RGYOutputAvcodec::AudioFilterFrame(vector<AVPktMuxData> inp
                 }
                 AVPktMuxData pktFiltered = pktData;
                 pktFiltered.samples = filteredFrame->nb_samples;
+                //再初期化前のフレームも固有のtimebaseを保持し、エンコード側からグラフを参照しない
+                filteredFrame->time_base = av_buffersink_get_time_base(muxAudio->filterBufferSinkCtx);
                 pktFiltered.frame = filteredFrame.release();
                 outputFrames.push_back(pktFiltered);
             }
@@ -4079,10 +4148,12 @@ vector<AVPktMuxData> RGYOutputAvcodec::AudioEncodeFrame(AVMuxAudio *muxAudio, AV
 
     if (frame) {
         //エンコーダのtimebaseに変換
-        const auto timebase_filter = (muxAudio->filterGraph)
-            ? av_buffersink_get_time_base(muxAudio->filterBufferSinkCtx)
-            : av_make_q(1, muxAudio->outCodecDecodeCtx->sample_rate);
+        //処理スレッドがフレームに設定したtimebaseを使い、共有フィルタグラフへのアクセスを避ける
+        const auto timebase_filter = (frame->time_base.num > 0 && frame->time_base.den > 0)
+            ? frame->time_base
+            : av_make_q(1, frame->sample_rate);
         frame->pts = av_rescale_q(frame->pts, timebase_filter, muxAudio->outCodecEncodeCtx->time_base);
+        frame->time_base = muxAudio->outCodecEncodeCtx->time_base;
     }
     int ret = avcodec_send_frame(muxAudio->outCodecEncodeCtx, frame);
     if (ret == AVERROR_EOF) {
@@ -4275,7 +4346,9 @@ RGY_ERR RGYOutputAvcodec::WriteOtherPacket(AVPacket *pkt) {
         //以前のptsより前になりそうになったら修正する
         const auto maxPts = pMuxOther->lastPtsOut + ((m_Mux.format.formatCtx->oformat->flags & AVFMT_TS_NONSTRICT) ? 0 : 1);
         if (pkt->pts < maxPts) {
-            auto loglevel = (maxPts - pkt->pts > 2 && pMuxOther->streamOut->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE /*字幕の場合は頻繁に発生することがある*/) ? RGY_LOG_WARN : RGY_LOG_DEBUG;
+            const auto loglevel = (pMuxOther->streamOut->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
+                ? RGY_LOG_TRACE // 字幕の場合は頻繁に発生することがある
+                : ((maxPts - pkt->pts > 2) ? RGY_LOG_WARN : RGY_LOG_DEBUG);
             if (loglevel >= m_printMes->getLogLevel(RGY_LOGT_OUT)) {
                 AddMessage(loglevel, _T("Timestamp error in stream %d, previous: %lld, current: %lld [timebase: %d/%d].\n"),
                     pMuxOther->streamOut->index,
@@ -4823,6 +4896,15 @@ RGY_ERR RGYOutputAvcodec::ThreadFuncAudThread(const AVMuxAudio *const muxAudio, 
 RGY_ERR RGYOutputAvcodec::WriteThreadFuncRawVideo(RGYParamThread threadParam) {
     threadParam.apply(GetCurrentThread());
     while (!m_Mux.thread.thRawVideo->thAbort) {
+        WaitForSingleObject(m_Mux.thread.thRawVideo->heEventPktAdded, 16);
+        // 通知を先に戻してからキューを消化する。消化中の新規投入通知を消さない。
+        ResetEvent(m_Mux.thread.thRawVideo->heEventPktAdded);
+        AVPktMuxData pktData = { 0 };
+        while (m_Mux.thread.thRawVideo->qPackets.front_copy_and_pop_no_lock(&pktData, (m_Mux.thread.queueInfo) ? &m_Mux.thread.queueInfo->usage_vid_out : nullptr)) {
+            VideoEncodeRawFrame(pktData.frame);
+        }
+    }
+    {   // 停止通知より前に投入されたフレームとEOFを、完了通知前にすべて消化する。
         AVPktMuxData pktData = { 0 };
         while (m_Mux.thread.thRawVideo->qPackets.front_copy_and_pop_no_lock(&pktData, (m_Mux.thread.queueInfo) ? &m_Mux.thread.queueInfo->usage_vid_out : nullptr)) {
             VideoEncodeRawFrame(pktData.frame);

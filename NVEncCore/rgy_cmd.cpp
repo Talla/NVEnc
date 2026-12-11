@@ -31,14 +31,26 @@
 #include <sstream>
 #include <iostream>
 #include <iomanip>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include "rgy_util.h"
 #include "rgy_avutil.h"
+#if ENCODER_NVENC
+#include "NVEncFilterRtgmcSearchPrefilter.h"
+#else
+#include "rgy_filter_rtgmc_repair_profile.h"
+#endif
 #include "rgy_prm.h"
 #include "rgy_cmd.h"
 #include "rgy_language.h"
 #include "rgy_perf_monitor.h"
 #include "rgy_osdep.h"
+#if ENABLE_VPP_FILTER_ONNX
+#include "rgy_model_registry.h"
+#include "rgy_log.h"
+#include "rgy_filesystem.h"
+#endif
 
 std::vector<tstring> splitCommandLine(const TCHAR *cmd) {
     std::vector<tstring> result;
@@ -100,6 +112,39 @@ std::vector<tstring> splitCommandLine(const TCHAR *cmd) {
     }
 #endif
     return result;
+}
+
+static bool is_valid_rtgmc_rep_thin(const int value) {
+    return rgy_rtgmc_repair_thin_level_is_valid(value);
+}
+
+static bool is_valid_rtgmc_rep_pad(const int value) {
+    return rgy_rtgmc_repair_pad_level_is_valid(value);
+}
+
+static int parse_degrain_search_early_sad(int *dst, const tstring& value, const bool allowAuto) {
+    const auto normalized = tolowercase(trim(value, _T("\"")));
+    if (normalized == _T("off")) {
+        *dst = FILTER_DEFAULT_DEGRAIN_SEARCH_EARLY_SAD;
+        return 0;
+    }
+    if (allowAuto && normalized == _T("auto")) {
+        *dst = FILTER_DEFAULT_KFM_SEARCH_EARLY_SAD_OVERRIDE;
+        return 0;
+    }
+    try {
+        size_t idx = 0;
+        const auto parsed = std::stoll(normalized, &idx);
+        if (idx != normalized.length()
+            || parsed < FILTER_MIN_DEGRAIN_SEARCH_EARLY_SAD
+            || parsed > FILTER_MAX_DEGRAIN_SEARCH_EARLY_SAD) {
+            return 1;
+        }
+        *dst = (int)parsed;
+    } catch (...) {
+        return 1;
+    }
+    return 0;
 }
 
 #if FOR_AUO
@@ -190,7 +235,14 @@ std::vector<std::pair<std::string, int>> searchNearString(const std::string &tar
 #endif //#if (ENABLE_CPP_REGEX && ENABLE_DTL)
 #endif //#if !FOR_AUO
 
+RGYCmdErrorInfo& rgy_cmd_error_info() {
+    static RGYCmdErrorInfo info;
+    return info;
+}
+
 void print_cmd_error_unknown_opt(tstring strErrorValue) {
+    rgy_cmd_error_info().errorOccurred = true;
+    if (rgy_cmd_error_info().quiet) return;
 #if !FOR_AUO
     _ftprintf(stderr, _T("Error: Unknown option: %s\n\n"), strErrorValue.c_str());
 #if (ENABLE_CPP_REGEX && ENABLE_DTL)
@@ -217,6 +269,10 @@ void print_cmd_error_unknown_opt(tstring strErrorValue) {
 
 
 void print_cmd_error_unknown_opt_param(tstring option, tstring strErrorValue, const std::vector<std::string>& optionParamsList) {
+    rgy_cmd_error_info().errorOccurred = true;
+    rgy_cmd_error_info().paramList = optionParamsList;
+    rgy_cmd_error_info().unknownParam = true;
+    if (rgy_cmd_error_info().quiet) return;
 #if !FOR_AUO
     _ftprintf(stderr, _T("Error: Unknown param \"%s\" for option \"--%s\"\n"), strErrorValue.c_str(), option.c_str());
 #if (ENABLE_CPP_REGEX && ENABLE_DTL)
@@ -238,6 +294,14 @@ void print_cmd_error_unknown_opt_param(tstring option, tstring strErrorValue, co
 
 template<typename T>
 void print_cmd_error_invalid_value(tstring strOptionName, tstring strErrorValue, tstring strErrorMessage, const T *list, int list_length) {
+    rgy_cmd_error_info().errorOccurred = true;
+    if (list) {
+        rgy_cmd_error_info().valueList.clear();
+        for (int i = 0; list[i].desc && i < list_length; i++) {
+            rgy_cmd_error_info().valueList.push_back(tchar_to_string(list[i].desc));
+        }
+    }
+    if (rgy_cmd_error_info().quiet) return;
     if (!FOR_AUO && strOptionName.length() > 0) {
         if (strErrorValue.length() > 0) {
             if (0 == _tcsnccmp(strErrorValue.c_str(), _T("--"), _tcslen(_T("--")))
@@ -279,11 +343,49 @@ void print_cmd_error_invalid_value(tstring strOptionName, tstring strErrorValue)
     print_cmd_error_invalid_value(strOptionName, strErrorValue, _T(""), (const CX_DESC *)nullptr);
 }
 
+// 文字列のみで候補が決まる(CX_DESCを持たない)オプション向けのオーバーロード
+// CX_DESC版に委譲するため、終端(desc==nullptr)付きの一時配列を組み立てる
+void print_cmd_error_invalid_value(tstring strOptionName, tstring strErrorValue, const std::vector<tstring>& valueList) {
+    std::vector<CX_DESC> list;
+    for (const auto& value : valueList) {
+        list.push_back({ value.c_str(), (int)list.size() });
+    }
+    list.push_back({ nullptr, 0 });
+    print_cmd_error_invalid_value(strOptionName, strErrorValue, _T(""), list.data());
+}
+
+// パース後の整合性チェックで見つかったエラーを出力する
+// 自己診断(--check-cmd-parse)実行中は出力を抑止する
+void print_cmd_error_msg(const TCHAR *msg) {
+    rgy_cmd_error_info().errorOccurred = true;
+    if (rgy_cmd_error_info().quiet) return;
+    _ftprintf(stderr, _T("%s\n"), msg);
+}
+
+// param_val が候補リストに含まれるか確認する
+// 含まれない場合は候補を提示してエラーとし、std::nullopt を返す
+static std::optional<tstring> check_str_list(const tstring& option_name, const tstring& param_arg, const tstring& param_val, const std::vector<tstring>& valueList) {
+    const auto value = tolowercase(param_val);
+    if (std::find(valueList.begin(), valueList.end(), value) == valueList.end()) {
+        print_cmd_error_invalid_value(option_name + _T(" ") + param_arg + _T("="), param_val, valueList);
+        return std::nullopt;
+    }
+    return value;
+}
+
 void print_cmd_error_invalid_value(tstring strOptionName, tstring strErrorValue, tstring strErrorMessage) {
     print_cmd_error_invalid_value(strOptionName, strErrorValue, strErrorMessage, (const CX_DESC *)nullptr);
 }
 
 void print_cmd_error_invalid_value(tstring strOptionName, tstring strErrorValue, const std::vector<std::pair<RGY_CODEC, const CX_DESC *>>& codec_list) {
+    rgy_cmd_error_info().errorOccurred = true;
+    rgy_cmd_error_info().valueList.clear();
+    for (const auto& codec : codec_list) {
+        for (int i = 0; codec.second[i].desc; i++) {
+            rgy_cmd_error_info().valueList.push_back(tchar_to_string(codec.second[i].desc));
+        }
+    }
+    if (rgy_cmd_error_info().quiet) return;
     if (!FOR_AUO && strOptionName.length() > 0) {
         if (strErrorValue.length() > 0) {
             if (0 == _tcsnccmp(strErrorValue.c_str(), _T("--"), _tcslen(_T("--")))
@@ -349,11 +451,47 @@ int cmd_string_to_bool(bool *b, const tstring &str) {
     }
 }
 
+static void mergeTrackExclusions(std::vector<int>& trackIDs, const std::vector<int>& additionalTrackIDs) {
+    trackIDs.insert(trackIDs.end(), additionalTrackIDs.begin(), additionalTrackIDs.end());
+    std::sort(trackIDs.begin(), trackIDs.end());
+    trackIDs.erase(std::unique(trackIDs.begin(), trackIDs.end()), trackIDs.end());
+}
+
+static bool parseTrackExclusion(const std::string& str, std::vector<int>& trackIDs) {
+    if (str.empty() || str[0] != '!') {
+        return false;
+    }
+    std::vector<int> parsedTrackIDs;
+    for (const auto& token : split(str, ",")) {
+        if (token.size() <= 1 || token[0] != '!') {
+            return false;
+        }
+        try {
+            size_t parsedLength = 0;
+            const auto trackID = std::stoi(token.substr(1), &parsedLength);
+            if (trackID < 1 || parsedLength != token.size() - 1) {
+                return false;
+            }
+            parsedTrackIDs.push_back(trackID);
+        } catch (...) {
+            return false;
+        }
+    }
+    mergeTrackExclusions(trackIDs, parsedTrackIDs);
+    return !trackIDs.empty();
+}
+
 static int getAudioTrackIdx(const RGYParamCommon *common, const int iTrack, const std::string& lang, const std::string& selectCodec) {
-    if (iTrack == TRACK_SELECT_BY_LANG) {
+    if (iTrack == TRACK_SELECT_BY_LANG_EXCLUDE || iTrack == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        for (int i = 0; i < common->nAudioSelectCount; i++) {
+            if (common->ppAudioSelectList[i]->trackID == iTrack) {
+                return i;
+            }
+        }
+    } else if (iTrack == TRACK_SELECT_BY_LANG) {
         if (lang.length() == 0) return -1;
         for (int i = 0; i < common->nAudioSelectCount; i++) {
-            if (lang == common->ppAudioSelectList[i]->lang) {
+            if (iTrack == common->ppAudioSelectList[i]->trackID && lang == common->ppAudioSelectList[i]->lang) {
                 return i;
             }
         }
@@ -386,10 +524,16 @@ static int getFreeAudioTrack(const RGYParamCommon *common) {
 }
 
 static int getSubTrackIdx(const RGYParamCommon *common, const int iTrack, const std::string& lang, const std::string& selectCodec) {
-    if (iTrack == TRACK_SELECT_BY_LANG) {
+    if (iTrack == TRACK_SELECT_BY_LANG_EXCLUDE || iTrack == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        for (int i = 0; i < common->nSubtitleSelectCount; i++) {
+            if (common->ppSubtitleSelectList[i]->trackID == iTrack) {
+                return i;
+            }
+        }
+    } else if (iTrack == TRACK_SELECT_BY_LANG) {
         if (lang.length() == 0) return -1;
         for (int i = 0; i < common->nSubtitleSelectCount; i++) {
-            if (lang == common->ppSubtitleSelectList[i]->lang) {
+            if (iTrack == common->ppSubtitleSelectList[i]->trackID && lang == common->ppSubtitleSelectList[i]->lang) {
                 return i;
             }
         }
@@ -411,7 +555,13 @@ static int getSubTrackIdx(const RGYParamCommon *common, const int iTrack, const 
 }
 
 static int getDataTrackIdx(const RGYParamCommon *common, const int iTrack, const std::string& lang, const std::string& selectCodec) {
-    if (iTrack == TRACK_SELECT_BY_LANG) {
+    if (iTrack == TRACK_SELECT_BY_LANG_EXCLUDE || iTrack == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        for (int i = 0; i < common->nDataSelectCount; i++) {
+            if (common->ppDataSelectList[i]->trackID == iTrack) {
+                return i;
+            }
+        }
+    } else if (iTrack == TRACK_SELECT_BY_LANG) {
         if (lang.length() == 0) return -1;
         for (int i = 0; i < common->nDataSelectCount; i++) {
             if (lang == common->ppDataSelectList[i]->lang) {
@@ -458,6 +608,185 @@ std::vector<CX_DESC> get_libplacebo_only_resize_list() {
 #pragma warning(disable: 4100) //warning C4100: 'argData': 引数は関数の本体部で 1 度も参照されません。
 #pragma warning(disable: 4127) //warning C4127: 条件式が定数です。
 
+int handle_vpp_onnx_list_models(const RGYParamVpp *vpp) {
+#if ENABLE_VPP_FILTER_ONNX
+    if (vpp->onnxModelDir.empty()) {
+        _ftprintf(stderr, _T("Error: --vpp-onnx-model-dir must be specified with --vpp-onnx list.\n"));
+        return 1;
+    }
+    const auto jsonPath = PathCombineS(vpp->onnxModelDir, _T("models.json"));
+    RGYModelRegistry reg;
+    auto log = std::make_shared<RGYLog>(nullptr, RGY_LOG_QUIET);
+    if (reg.load(jsonPath, log) != RGY_ERR_NONE) {
+        _ftprintf(stderr, _T("Error: failed to load models.json from %s\n"), vpp->onnxModelDir.c_str());
+        return 1;
+    }
+    _ftprintf(stdout, _T("Available ONNX models:\n"));
+    for (const auto& [name, entry] : reg.models()) {
+        const auto fullPath = PathCombineS(reg.baseDir(), entry.path);
+        const bool exists = rgy_file_exists(fullPath);
+        const auto frames = entry.frames > 1 ? strsprintf(_T(" [frames=%d]"), entry.frames) : tstring();
+        _ftprintf(stdout, _T("  %-24s  %s%s%s%s\n"), name.c_str(), entry.path.c_str(),
+            entry.fp32 ? _T(" [fp32]") : _T(""),
+            frames.c_str(),
+            exists ? _T("") : _T(" [not found]"));
+    }
+#endif // ENABLE_VPP_FILTER_ONNX
+    return 1;
+}
+
+static const CX_DESC list_vpp_nnedi_upscale_shift[] = {
+    { _T("linear"), 0 },
+    { _T("cubic"),  1 },
+    { nullptr, 0 }
+};
+
+// NNEDIのネットワーク設定は通常版と2倍拡大版で共通化する。
+// 戻り値: 0=処理済み、1=エラー、-1=未知のパラメータ。
+static int parse_one_nnedi_param(VppNnedi& nnedi, const tstring& param_arg, const tstring& param_val,
+    const TCHAR *option_name, const bool allowFieldPlanes) {
+    const auto invalid = [&]() {
+        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+        return 1;
+    };
+    const auto parse_int = [&](int *dst) {
+        try {
+            size_t idx = 0;
+            *dst = std::stoi(param_val, &idx);
+            return (idx == param_val.length()) ? 0 : invalid();
+        } catch (...) {
+            return invalid();
+        }
+    };
+    const auto parse_bool = [&](bool *dst) {
+        bool value = false;
+        if (cmd_string_to_bool(&value, param_val)) return invalid();
+        *dst = value;
+        return 0;
+    };
+
+    if (allowFieldPlanes && param_arg == _T("enable")) {
+        return parse_bool(&nnedi.enable);
+    }
+    if (allowFieldPlanes && param_arg == _T("planes")) {
+        nnedi.planes = { false, false, false };
+        if (param_val == _T("all")) {
+            nnedi.planes = { true, true, true };
+        } else {
+            for (const auto& plane : split(param_val, _T(":"))) {
+                if      (plane == _T("y")) nnedi.planes[0] = true;
+                else if (plane == _T("u")) nnedi.planes[1] = true;
+                else if (plane == _T("v")) nnedi.planes[2] = true;
+                else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                        _T("Supported values: all, or \":\"-separated list of y, u, v (e.g. y:u:v)."));
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (allowFieldPlanes && param_arg == _T("field")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_field, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_field);
+            return 1;
+        }
+        nnedi.field = (VppNnediField)value;
+        return 0;
+    }
+    if (param_arg == _T("nsize")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_nsize, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_nsize);
+            return 1;
+        }
+        nnedi.nsize = (VppNnediNSize)value;
+        return 0;
+    }
+    if (param_arg == _T("nns")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_nns, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_nns);
+            return 1;
+        }
+        nnedi.nns = value;
+        return 0;
+    }
+    if (param_arg == _T("quality")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_quality, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_quality);
+            return 1;
+        }
+        nnedi.quality = (VppNnediQuality)value;
+        return 0;
+    }
+    if (param_arg == _T("prescreen")) {
+        if (parse_int(&nnedi.prescreen)) return 1;
+        if (nnedi.prescreen < 2 || nnedi.prescreen > 4) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                _T("prescreen should be 2, 3, or 4."));
+            return 1;
+        }
+        return 0;
+    }
+    if (param_arg == _T("errortype")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_error_type, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_error_type);
+            return 1;
+        }
+        nnedi.errortype = (VppNnediErrorType)value;
+        return 0;
+    }
+    if (param_arg == _T("prec")) {
+        return 0;
+    }
+    if (param_arg == _T("clamp")) {
+        if (parse_int(&nnedi.clamp)) return 1;
+        if (nnedi.clamp < 0 || nnedi.clamp > 4) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                _T("clamp should be 0 - 4."));
+            return 1;
+        }
+        return 0;
+    }
+    if (allowFieldPlanes && param_arg == _T("double_height")) {
+        return parse_bool(&nnedi.doubleHeight);
+    }
+    if (param_arg == _T("weightfile")) {
+        nnedi.weightfile = trim(param_val, _T("\"")).c_str();
+        if (nnedi.weightfile.empty()) return invalid();
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_one_nnedi_upscale_param(VppNnediUpscale& upscale, const tstring& param_arg,
+    const tstring& param_val, const TCHAR *option_name) {
+    if (param_arg == _T("enable")) {
+        bool value = false;
+        if (cmd_string_to_bool(&value, param_val)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" enable="), param_val);
+            return 1;
+        }
+        upscale.enable = value;
+        return 0;
+    }
+    if (param_arg == _T("shift")) {
+        int value = 0;
+        if (!get_list_value(list_vpp_nnedi_upscale_shift, param_val.c_str(), &value)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" shift="), param_val,
+                list_vpp_nnedi_upscale_shift);
+            return 1;
+        }
+        upscale.shiftCubic = value != 0;
+        return 0;
+    }
+    return parse_one_nnedi_param(upscale.nnedi, param_arg, param_val, option_name, false);
+}
+
 int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int &i, int nArgNum, RGYParamVpp *vpp, sArgsData *argData) {
     if (IS_OPTION("vpp-order") && ENABLE_VPP_ORDER) {
         i++;
@@ -474,10 +803,21 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-deint-csp")) {
+        i++;
+        int value = 0;
+        if (get_list_value(list_vpp_deint_csp, strInput[i], &value)) {
+            vpp->deintCsp = (VppDeintCsp)value;
+        } else {
+            print_cmd_error_invalid_value(option_name, strInput[i], list_vpp_deint_csp);
+            return 1;
+        }
+        return 0;
+    }
     if (IS_OPTION("vpp-resize")
         || (IS_OPTION("vpp-scaling") && ENCODER_QSV)) {
         i++;
-        if (ENABLE_LIBPLACEBO) {
+        if (ENABLE_LIBPLACEBO || ENABLE_OPENCL || ENCODER_NVENC) {
             ///////////////////////////////////////////////////////////////////////////////////////
             // パラメータを追加したら、paramsResizeLibPlaceboにも追加する！！
             ///////////////////////////////////////////////////////////////////////////////////////
@@ -489,10 +829,44 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
             for (size_t ielem = 0; ielem < _countof(paramsResizeQSVEnc); ielem++) {
                 paramListResizeQSVEnc.push_back(paramsResizeQSVEnc[ielem]);
             }
-            std::vector<std::string> paramList = paramListResizeNVEnc;
-            vector_cat(paramList, paramListResizeQSVEnc);
+            std::vector<std::string> paramListResizeFsr1;
+            for (size_t ielem = 0; ielem < _countof(paramsResizeFsr1); ielem++) {
+                paramListResizeFsr1.push_back(paramsResizeFsr1[ielem]);
+            }
+            std::vector<std::string> paramListResizeNis;
+            for (size_t ielem = 0; ielem < _countof(paramsResizeNis); ielem++) {
+                paramListResizeNis.push_back(paramsResizeNis[ielem]);
+            }
+            // ビルド構成で無効なサブパラメータは候補に出さない(パーサ側は他エンコーダのコマンドライン互換のため受理して無視する)
+            std::vector<std::string> paramList;
+            if (ENCODER_NVENC && (ENABLE_NVVFX || FOR_AUO)) vector_cat(paramList, paramListResizeNVEnc);
+            if (ENCODER_QSV) vector_cat(paramList, paramListResizeQSVEnc);
+            vector_cat(paramList, paramListResizeFsr1);
+            for (const auto& prm : paramListResizeNis) {
+                if (ENABLE_OPENCL || prm != "opt") paramList.push_back(prm); // optはOpenCLフィルタ実装でのみ対応
+            }
+            for (size_t ielem = 0; ielem < _countof(paramsResizeDpid); ielem++) {
+                paramList.push_back(paramsResizeDpid[ielem]);
+            }
+            for (size_t ielem = 0; ielem < _countof(paramsResizeBicubic); ielem++) {
+                paramList.push_back(paramsResizeBicubic[ielem]);
+            }
             for (size_t ielem = 0; ielem < _countof(paramsResizeLibPlacebo); ielem++) {
                 paramList.push_back(paramsResizeLibPlacebo[ielem]);
+            }
+            RGY_VPP_RESIZE_ALGO preScanAlgo = vpp->resize_algo;
+            for (const auto& param : split(strInput[i], _T(","))) {
+                auto pos = param.find_first_of(_T("="));
+                int probe = 0;
+                if (pos != std::string::npos) {
+                    auto k = tolowercase(param.substr(0, pos));
+                    auto v = param.substr(pos + 1);
+                    if (k == _T("algo") && get_list_value(list_vpp_resize, v.c_str(), &probe)) {
+                        preScanAlgo = (RGY_VPP_RESIZE_ALGO)probe;
+                    }
+                } else if (get_list_value(list_vpp_resize, param.c_str(), &probe)) {
+                    preScanAlgo = (RGY_VPP_RESIZE_ALGO)probe;
+                }
             }
             for (const auto& param : split(strInput[i], _T(","))) {
                 auto pos = param.find_first_of(_T("="));
@@ -564,6 +938,90 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         }
                         continue;
                     }
+                    if (param_arg == _T("sharpness")) {
+                        try {
+                            const float val = std::stof(param_val);
+                            if (preScanAlgo == RGY_VPP_RESIZE_NIS) {
+                                vpp->resize_nis.sharpness = val;
+                            } else {
+                                vpp->resize_fsr1.sharpness = val;
+                            }
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        const float val = (preScanAlgo == RGY_VPP_RESIZE_NIS) ? vpp->resize_nis.sharpness : vpp->resize_fsr1.sharpness;
+                        if (val < 0.0f || val > 1.0f) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sharpness should be 0.0 - 1.0."));
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("dpid_lambda")) {
+                        try {
+                            size_t idx = 0;
+                            const float value = std::stof(param_val, &idx);
+                            if (idx != param_val.length() || !std::isfinite(value)
+                                || value < FILTER_MIN_RESIZE_DPID_LAMBDA || value > FILTER_MAX_RESIZE_DPID_LAMBDA) {
+                                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                                    _T("dpid_lambda should be 0.0 - 4.0."));
+                                return 1;
+                            }
+                            vpp->resize_dpid.lambda = value;
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("cascade")) {
+                        int value = 0;
+                        if (get_list_value(list_vpp_resize_nis_cascade, param_val.c_str(), &value)) {
+                            vpp->resize_nis.cascade = value;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_resize_nis_cascade);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("hdr")) {
+                        int value = 0;
+                        if (get_list_value(list_vpp_resize_nis_hdr, param_val.c_str(), &value)) {
+                            vpp->resize_nis.hdrMode = value;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_resize_nis_hdr);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("opt") && ENABLE_OPENCL) {
+                        int value = 0;
+                        if (get_list_value(list_vpp_resize_nis_opt, param_val.c_str(), &value)) {
+                            vpp->resize_nis.opt = value;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_resize_nis_opt);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("b")) {
+                        try {
+                            vpp->resize_bicubic.b = std::stof(param_val);
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("c")) {
+                        try {
+                            vpp->resize_bicubic.c = std::stof(param_val);
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        continue;
+                    }
                     if (ENCODER_NVENC && std::find_if(paramListResizeNVEnc.begin(), paramListResizeNVEnc.end(), [param_arg](const std::string& str) {
                         return param_arg == char_to_tstring(str);
                         }) != paramListResizeNVEnc.end()) {
@@ -572,6 +1030,11 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (ENCODER_QSV && std::find_if(paramListResizeQSVEnc.begin(), paramListResizeQSVEnc.end(), [param_arg](const std::string& str) {
                         return param_arg == char_to_tstring(str);
                         }) != paramListResizeQSVEnc.end()) {
+                        continue;
+                    }
+                    if (std::find_if(paramListResizeNis.begin(), paramListResizeNis.end(), [param_arg](const std::string& str) {
+                        return param_arg == char_to_tstring(str);
+                        }) != paramListResizeNis.end()) {
                         continue;
                     }
                     print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
@@ -650,12 +1113,12 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 auto param_arg = param.substr(0, pos);
                 auto param_val = param.substr(pos+1);
                 param_arg = tolowercase(param_arg);
+                // 参照は付け替えられないので、push_backを終えてから末尾の参照を取る。
                 if (param_arg == _T("matrix") || param_arg == _T("colormatrix")) {
-                    auto& conv = vpp->colorspace.convs.back();
-                    if (conv.from.matrix != conv.to.matrix) {
+                    if (vpp->colorspace.convs.back().from.matrix != vpp->colorspace.convs.back().to.matrix) {
                         vpp->colorspace.convs.push_back(ColorspaceConv());
-                        conv = vpp->colorspace.convs.back();
                     }
+                    auto& conv = vpp->colorspace.convs.back();
                     if (!parse((int *)&conv.from.matrix, (int *)&conv.to.matrix, param_val, list_colormatrix)) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("should be specified by <string>:<string>."), list_colormatrix);
                         return 1;
@@ -663,11 +1126,10 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     continue;
                 }
                 if (param_arg == _T("colorprim")) {
-                    auto &conv = vpp->colorspace.convs.back();
-                    if (conv.from.colorprim != conv.to.colorprim) {
+                    if (vpp->colorspace.convs.back().from.colorprim != vpp->colorspace.convs.back().to.colorprim) {
                         vpp->colorspace.convs.push_back(ColorspaceConv());
-                        conv = vpp->colorspace.convs.back();
                     }
+                    auto& conv = vpp->colorspace.convs.back();
                     if (!parse((int *)&conv.from.colorprim, (int *)&conv.to.colorprim, param_val, list_colorprim)) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("should be specified by <string>:<string>."), list_colorprim);
                         return 1;
@@ -675,11 +1137,10 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     continue;
                 }
                 if (param_arg == _T("transfer")) {
-                    auto &conv = vpp->colorspace.convs.back();
-                    if (conv.from.transfer != conv.to.transfer) {
+                    if (vpp->colorspace.convs.back().from.transfer != vpp->colorspace.convs.back().to.transfer) {
                         vpp->colorspace.convs.push_back(ColorspaceConv());
-                        conv = vpp->colorspace.convs.back();
                     }
+                    auto& conv = vpp->colorspace.convs.back();
                     if (!parse((int *)&conv.from.transfer, (int *)&conv.to.transfer, param_val, list_transfer)) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("should be specified by <string>:<string>."), list_transfer);
                         return 1;
@@ -687,11 +1148,10 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     continue;
                 }
                 if (param_arg == _T("range") || param_arg == _T("colorrange")) {
-                    auto &conv = vpp->colorspace.convs.back();
-                    if (conv.from.colorrange != conv.to.colorrange) {
+                    if (vpp->colorspace.convs.back().from.colorrange != vpp->colorspace.convs.back().to.colorrange) {
                         vpp->colorspace.convs.push_back(ColorspaceConv());
-                        conv = vpp->colorspace.convs.back();
                     }
+                    auto& conv = vpp->colorspace.convs.back();
                     if (!parse((int *)&conv.from.colorrange, (int *)&conv.to.colorrange, param_val, list_colorrange)) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("should be specified by <string>:<string>."), list_colorrange);
                         return 1;
@@ -836,7 +1296,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 }
                 if (param_arg == _T("desat_base")) {
                     try {
-                        float desat_base = std::stof(param_val);
+                        double desat_base = std::stod(param_val);
                         vpp->colorspace.hdr2sdr.desat_base = desat_base;
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
@@ -903,7 +1363,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
             "src_csp", "dst_csp", "src_max", "src_min", "dst_max", "dst_min", "dynamic_peak_detection", "smooth_period",
             "scene_threshold_low", "scene_threshold_high", "percentile", "black_cutoff", "gamut_mapping",
             "tonemapping_function", "contrast_recovery", "contrast_smoothness", "inverse_tone_mapping", "visualize_lut", "show_clipping",
-            "use_dovi", "lut_path", "lut_type", "dst_matrix", "dst_transfer", "dst_colorprim",
+            "use_dovi", "lut_path", "lut_type", "dst_pl_transfer", "dst_pl_colorprim",
             "knee_adaptation", "knee_min", "knee_max", "knee_default", "knee_offset", "slope_tuning",
             "slope_offset", "spline_contrast", "reinhard_contrast", "linear_knee", "exposure"
         };
@@ -997,7 +1457,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
-                    continue;   
+                    continue;
                 }
                 if (param_arg == _T("scene_threshold_low")) {
                     try {
@@ -1006,7 +1466,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
-                    continue;       
+                    continue;
                 }
                 if (param_arg == _T("scene_threshold_high")) {
                     try {
@@ -1015,7 +1475,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
-                    continue;       
+                    continue;
                 }
                 if (param_arg == _T("percentile")) {
                     try {
@@ -1024,7 +1484,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
-                    continue;       
+                    continue;
                 }
                 if (param_arg == _T("black_cutoff")) {
                     try {
@@ -1033,7 +1493,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
-                    continue;       
+                    continue;
                 }
                 if (param_arg == _T("gamut_mapping")) {
                     int value = 0;
@@ -1123,7 +1583,6 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                             print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                             return 1;
                         }
-                        return 1;
                     }
                     continue;
                 }
@@ -1136,7 +1595,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (get_list_value(list_vpp_libplacebo_tone_mapping_lut_type, param_val.c_str(), &value)) {
                         vpp->libplacebo_tonemapping.lut_type = (VppLibplaceboToneMappingLUTType)value;
                     } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_libplacebo_tone_mapping_lut_type);   
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_libplacebo_tone_mapping_lut_type);
                         return 1;
                     }
                     continue;
@@ -1145,7 +1604,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     int value = 0;
                     if (get_list_value(list_vpp_libplacebo_tone_mapping_transfer, param_val.c_str(), &value)) {
                         vpp->libplacebo_tonemapping.dst_pl_transfer = (VppLibplaceboToneMappingTransfer)value;
-                    } else {    
+                    } else {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_transfer);
                         return 1;
                     }
@@ -1155,7 +1614,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     int value = 0;
                     if (get_list_value(list_vpp_libplacebo_tone_mapping_colorprim, param_val.c_str(), &value)) {
                         vpp->libplacebo_tonemapping.dst_pl_colorprim = (VppLibplaceboToneMappingColorprim)value;
-                    } else {    
+                    } else {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_colorprim);
                         return 1;
                     }
@@ -1242,7 +1701,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
-                
+
                 if (param_arg == _T("linear_knee")) {
                     try {
                         vpp->libplacebo_tonemapping.tone_constants.mobius.linear_knee = std::stof(param_val);
@@ -1868,107 +2327,46 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
 
     if (IS_OPTION("vpp-nnedi") && ENABLE_VPP_FILTER_NNEDI) {
         vpp->nnedi.enable = true;
-        if (i+1 >= nArgNum || strInput[i+1][0] == _T('-')) {
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
             return 0;
         }
         i++;
-
-        const auto paramList = std::vector<std::string>{ "field", "nns", "nsize", "quality", "prescreen", "errortype", "prec", "weightfile" };
-
+        const auto paramList = std::vector<std::string>{ "enable", "planes", "field", "nsize", "nns", "quality", "prescreen", "errortype", "prec", "clamp", "double_height", "weightfile" };
         for (const auto& param : split(strInput[i], _T(","))) {
-            auto pos = param.find_first_of(_T("="));
-            if (pos != std::string::npos) {
-                auto param_arg = param.substr(0, pos);
-                auto param_val = param.substr(pos+1);
-                param_arg = tolowercase(param_arg);
-                if (param_arg == _T("enable")) {
-                    bool b = false;
-                    if (!cmd_string_to_bool(&b, param_val)) {
-                        vpp->nnedi.enable = b;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("field")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_field, param_val.c_str(), &value)) {
-                        vpp->nnedi.field = (VppNnediField)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_field);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("nns")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_nns, param_val.c_str(), &value)) {
-                        vpp->nnedi.nns = value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_nns);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("nsize")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_nsize, param_val.c_str(), &value)) {
-                        vpp->nnedi.nsize = (VppNnediNSize)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_nsize);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("quality")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_quality, param_val.c_str(), &value)) {
-                        vpp->nnedi.quality = (VppNnediQuality)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_quality);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("prescreen")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_pre_screen, param_val.c_str(), &value)) {
-                        vpp->nnedi.pre_screen = (VppNnediPreScreen)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_pre_screen);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("errortype")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_nnedi_error_type, param_val.c_str(), &value)) {
-                        vpp->nnedi.errortype = (VppNnediErrorType)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_nnedi_error_type);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("prec")) {
-                    int value = 0;
-                    if (get_list_value(list_vpp_fp_prec, param_val.c_str(), &value)) {
-                        vpp->nnedi.precision = (VppFpPrecision)value;
-                    } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_fp_prec);
-                        return 1;
-                    }
-                    continue;
-                }
-                if (param_arg == _T("weightfile")) {
-                    vpp->nnedi.weightfile = trim(param_val, _T("\"")).c_str();
-                    continue;
-                }
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == std::string::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            const auto result = parse_one_nnedi_param(vpp->nnedi, param_arg, param_val, option_name, true);
+            if (result > 0) return 1;
+            if (result < 0) {
                 print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
                 return 1;
-            } else {
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-nnedi-upscale") && ENABLE_VPP_FILTER_NNEDI_UPSCALE) {
+        vpp->nnediUpscale.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) return 0;
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "nsize", "nns", "quality", "prescreen", "errortype", "prec", "clamp", "shift", "weightfile" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == std::string::npos) {
                 print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            const auto result = parse_one_nnedi_upscale_param(vpp->nnediUpscale, param_arg, param_val, option_name);
+            if (result > 0) return 1;
+            if (result < 0) {
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
                 return 1;
             }
         }
@@ -2033,6 +2431,2424 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+
+    if (IS_OPTION("vpp-ivtc") && ENABLE_VPP_FILTER_IVTC) {
+        vpp->ivtc.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "guide", "post", "cycle", "drop", "combthresh", "cleanfrac",
+            "dthresh", "chroma", "back", "y0", "y1", "nt", "cthresh", "combpel", "scthresh", "cadlock", "gthresh", "vthresh", "expand", "mixed", "hysteresis", "tff", "log" };
+
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->ivtc.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("guide")) {
+                    try {
+                        const int g = std::stoi(param_val);
+                        if (g < 0 || g > 2) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: 0 (min-combing), 1 (2-way + combed-override), 2 (PAL 2:2)."));
+                            return 1;
+                        }
+                        vpp->ivtc.guide = g;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("post")) {
+                    try {
+                        const int p = std::stoi(param_val);
+                        if (p != 0 && p != 2) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: 0 (off), 2 (adaptive blend)."));
+                            return 1;
+                        }
+                        vpp->ivtc.post = p;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("cycle")) {
+                    if (param_val == _T("auto") || param_val == _T("-1")) {
+                        vpp->ivtc.cycle = -1;
+                        continue;
+                    }
+                    try {
+                        const int c = std::stoi(param_val);
+                        if (c != 0 && (c < 2 || c > 16)) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: auto, 0 (disabled), or 2..16."));
+                            return 1;
+                        }
+                        vpp->ivtc.cycle = c;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("drop")) {
+                    try {
+                        const int d = std::stoi(param_val);
+                        if (d != 1) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Only drop=1 is supported in this build."));
+                            return 1;
+                        }
+                        vpp->ivtc.drop = d;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("combthresh")) {
+                    try {
+                        vpp->ivtc.combThresh = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("cleanfrac")) {
+                    try {
+                        vpp->ivtc.cleanFrac = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("dthresh")) {
+                    try {
+                        const int d = std::stoi(param_val);
+                        if (d < 0 || d > 255) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported range: 0..255 (0 = disable gate)."));
+                            return 1;
+                        }
+                        vpp->ivtc.dthresh = d;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool bb = false;
+                    if (!cmd_string_to_bool(&bb, param_val)) {
+                        vpp->ivtc.chroma = bb;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("back")) {
+                    try {
+                        const int b = std::stoi(param_val);
+                        if (b != 0 && b != 1) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: 0 (always test P), 1 (only test P when combed)."));
+                            return 1;
+                        }
+                        vpp->ivtc.back = b;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("y0")) {
+                    try {
+                        vpp->ivtc.y0 = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("y1")) {
+                    try {
+                        vpp->ivtc.y1 = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("nt")) {
+                    try {
+                        vpp->ivtc.nt = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("cthresh")) {
+                    try {
+                        vpp->ivtc.cthresh = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("combpel")) {
+                    try {
+                        vpp->ivtc.combPel = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("scthresh")) {
+                    try {
+                        vpp->ivtc.scThresh = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("cadlock")) {
+                    // Accept: auto|-1 (auto), on/true/1 (on), off/false/0 (off).
+                    if (param_val == _T("auto") || param_val == _T("-1")) {
+                        vpp->ivtc.cadenceLock = -1;
+                        continue;
+                    }
+                    bool bb = false;
+                    if (!cmd_string_to_bool(&bb, param_val)) {
+                        vpp->ivtc.cadenceLock = bb ? 1 : 0;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: auto, on, off (auto enables when guide >= 1)."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("hysteresis")) {
+                    try {
+                        vpp->ivtc.hysteresis = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("gthresh")) {
+                    try {
+                        const int g = std::stoi(param_val);
+                        if (g < 0 || g > 100) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported range: 0..100 (percent). 0 disables cadence override."));
+                            return 1;
+                        }
+                        vpp->ivtc.gthresh = g;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("vthresh")) {
+                    try {
+                        const int v = std::stoi(param_val);
+                        if (v < 0 || v > 256) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported range: 0..256 (per-WG zigzag pixel count). 0 disables post-assembly combing gate."));
+                            return 1;
+                        }
+                        vpp->ivtc.vthresh = v;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("expand")) {
+                    // Accept: auto|-1 (auto), on/true/1 (on), off/false/0 (off).
+                    if (param_val == _T("auto") || param_val == _T("-1")) {
+                        vpp->ivtc.expand = -1;
+                        continue;
+                    }
+                    bool bb = false;
+                    if (!cmd_string_to_bool(&bb, param_val)) {
+                        vpp->ivtc.expand = bb ? 1 : 0;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: auto, on, off (auto enables DGDecode-style RFF expansion when guide >= 1 and input is soft-telecine)."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mixed")) {
+                    bool bb = false;
+                    if (!cmd_string_to_bool(&bb, param_val)) {
+                        vpp->ivtc.mixed = bb ? 1 : 0;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: on, off."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tff")) {
+                    if (param_val == _T("auto") || param_val == _T("-1")) {
+                        vpp->ivtc.tff = -1;
+                    } else {
+                        bool bb = false;
+                        if (!cmd_string_to_bool(&bb, param_val)) {
+                            vpp->ivtc.tff = bb ? 1 : 0;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+                if (param_arg == _T("log")) {
+                    bool bb = false;
+                    if (!cmd_string_to_bool(&bb, param_val)) {
+                        vpp->ivtc.log = bb;
+                        if (bb) {
+                            vpp->ivtc.logPath = _T("");
+                        }
+                    } else {
+                        vpp->ivtc.log = true;
+                        vpp->ivtc.logPath = param_val;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                if (param == _T("log")) {
+                    vpp->ivtc.log = true;
+                    vpp->ivtc.logPath = _T("");
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-bwdif") && ENABLE_VPP_FILTER_BWDIF) {
+        vpp->bwdif.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "order", "thr", "deint", "log" };
+
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->bwdif.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("log")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->bwdif.log = b;
+                        if (b) {
+                            vpp->bwdif.logPath = _T("");
+                        }
+                    } else {
+                        vpp->bwdif.log = true;
+                        vpp->bwdif.logPath = param_val;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    if (param_val == _T("frame")) {
+                        vpp->bwdif.mode = VppBwdifMode::Frame;
+                    } else if (param_val == _T("bob")) {
+                        vpp->bwdif.mode = VppBwdifMode::Bob;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: frame, bob."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("order")) {
+                    if (param_val == _T("auto") || param_val == _T("-1")) {
+                        vpp->bwdif.order = VppBwdifOrder::Auto;
+                    } else if (param_val == _T("tff")) {
+                        vpp->bwdif.order = VppBwdifOrder::TFF;
+                    } else if (param_val == _T("bff")) {
+                        vpp->bwdif.order = VppBwdifOrder::BFF;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: auto, tff, bff."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thr")) {
+                    try {
+                        vpp->bwdif.thr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("deint")) {
+                    if (param_val == _T("all")) {
+                        vpp->bwdif.deint = VppBwdifDeint::All;
+                    } else if (param_val == _T("interlaced")) {
+                        vpp->bwdif.deint = VppBwdifDeint::Interlaced;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: all, interlaced."));
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                if (param == _T("log")) {
+                    vpp->bwdif.log = true;
+                    vpp->bwdif.logPath = _T("");
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-maa") && ENABLE_VPP_FILTER_MAA) {
+        vpp->maa.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "ss", "aa", "aac", "mask", "mthresh", "chroma", "show", "edge" };
+
+        // Track whether the user explicitly set aac so we can default it to
+        // max(0, aa - 8) per analysis/maa2_investigation/05_parameter_design.md § 2
+        // when only aa is specified.
+        bool aacUserSet = false;
+        bool aaUserSet  = false;
+
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->maa.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ss")) {
+                    try {
+                        vpp->maa.ss = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("aa")) {
+                    try {
+                        vpp->maa.aa = std::stoi(param_val);
+                        aaUserSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("aac")) {
+                    try {
+                        vpp->maa.aac = std::stoi(param_val);
+                        aacUserSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mask")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->maa.mask = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: on, off, true, false."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mthresh")) {
+                    try {
+                        vpp->maa.mthresh = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->maa.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: on, off, true, false."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("show")) {
+                    try {
+                        vpp->maa.show = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("edge")) {
+                    const auto edge = check_str_list(option_name, param_arg, param_val,
+                        { _T("sobel"), _T("prewitt"), _T("sobel_full"), _T("scharr"), _T("kirsch"), _T("laplacian") });
+                    if (!edge) return 1;
+                    vpp->maa.edge = *edge;
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+
+        // Default aac = max(0, aa - 8) when the user set aa but not aac.
+        // Matches the reference MAA2 script's `aac = aa - 8` default behaviour.
+        if (aaUserSet && !aacUserSet) {
+            vpp->maa.aac = std::max(0, vpp->maa.aa - 8);
+        }
+        return 0;
+    }
+
+
+    if (IS_OPTION("vpp-rtgmc") && ENABLE_VPP_FILTER_RTGMC) {
+        VppRtgmc parsedRtgmc;
+        parsedRtgmc.enable = true;
+
+        const auto paramList = std::vector<std::string>{
+            "enable", "preset", "tuning", "border", "lossless", "input_type", "prog_sad_mask", "prog_sad_mask_gamma", "source_match", "match_tr1", "match_tr2",
+            "match_preset", "match_preset2", "match_edi", "match_enhance",
+            "order", "tr0", "rep0-thin", "rep0-pad", "search_refine", "edi",
+            "nnsize", "nneurons", "ediqual", "chroma_edi",
+            "mv_spatial_refine",
+            "tv_range", "chroma_motion",
+            "noise_process", "ezdenoise", "ezkeepgrain", "denoiser", "sigma", "chroma_noise",
+            "noise_deint", "denoise_mc", "noise_tr", "grain_restore", "noise_restore",
+            "sharpness", "limit", "smode", "slmode", "slrad", "sovs", "svthin", "sbb", "precise",
+            "rep1-thin", "rep1-pad",
+            "rep2-thin", "rep2-pad", "rep_chroma",
+            "blksize", "search", "thsad", "thsad1", "thsad2", "thscd1", "thscd2", "pel", "levels", "overlap", "delta",
+            "subpelinterp", "searchparam", "pelsearch", "search_early_sad", "spatial_early_sad",
+            "truemotion", "lambda", "lsad", "pnew", "plevel", "globalmotion", "dct", "useflag",
+            "delta_analyze", "delta_tr1", "delta_tr2"
+        };
+        bool userSetTr2 = false;
+        bool userSetSharpness = false;
+        bool userSetSlmode = false;
+        bool userSetNoiseProcess = false;
+        bool userSetNoiseSigma = false;
+        bool userSetMatchEdi = false;
+        int rtgmcPresetNum = (int)parsedRtgmc.preset;
+        int rtgmcMatchPresetNum = -1;
+        struct RtgmcPresetOverride {
+            bool tr0 = false;
+            bool rep0Thin = false;
+            bool rep0Pad = false;
+            bool searchRefine = false;
+            bool chromaMotion = false;
+            bool edi = false;
+            bool nnsize = false;
+            bool nneurons = false;
+            bool ediqual = false;
+            bool matchEdi = false;
+            bool analyzeDelta = false;
+            bool tr1Delta = false;
+            bool tr2Delta = false;
+            bool rep1Thin = false;
+            bool rep1Pad = false;
+            bool rep2Thin = false;
+            bool rep2Pad = false;
+            bool smode = false;
+            bool slmode = false;
+            bool slrad = false;
+            bool sbb = false;
+            bool precise = false;
+            bool blksize = false;
+            bool overlap = false;
+            bool search = false;
+            bool pel = false;
+            bool searchParam = false;
+            bool pelSearch = false;
+            bool searchEarlySad = false;
+            bool lambda = false;
+            bool noiseProcess = false;
+            bool denoiser = false;
+            bool noiseDeint = false;
+            bool denoiseMC = false;
+            bool noiseTR = false;
+            bool grainRestore = false;
+            bool noiseRestore = false;
+            bool progSADMask = false;
+        } presetOverride;
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        const auto parse_float = [&](float *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stof(param_val, &idx);
+                if (idx != param_val.length() || !std::isfinite(*dst)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        const auto check_fixed_int = [&](const tstring& param_arg, const tstring& param_val, const int fixedValue) {
+            int value = 0;
+            if (parse_int(&value, param_arg, param_val)) return 1;
+            if (value != fixedValue) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                    strsprintf(_T("%s is fixed to %d in --vpp-rtgmc; use --vpp-degrain for standalone debug."), param_arg.c_str(), fixedValue).c_str());
+                return 1;
+            }
+            return 0;
+        };
+        const auto check_fixed_bool = [&](const tstring& param_arg, const tstring& param_val, const bool fixedValue) {
+            bool value = false;
+            if (cmd_string_to_bool(&value, param_val)) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            if (value != fixedValue) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                    strsprintf(_T("%s is fixed to %s in --vpp-rtgmc; use --vpp-degrain for standalone debug."),
+                        param_arg.c_str(), fixedValue ? _T("true") : _T("false")).c_str());
+                return 1;
+            }
+            return 0;
+        };
+        const auto apply_rtgmc_motion_common = [&]() {
+            parsedRtgmc.analyze.tr0 = parsedRtgmc.searchPrefilter.tr0;
+            parsedRtgmc.tr1.tr0 = parsedRtgmc.searchPrefilter.tr0;
+            parsedRtgmc.tr2.tr0 = parsedRtgmc.searchPrefilter.tr0;
+            parsedRtgmc.analyze.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+            parsedRtgmc.tr1.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+            parsedRtgmc.tr2.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+            parsedRtgmc.analyze.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+            parsedRtgmc.tr1.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+            parsedRtgmc.tr2.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+            parsedRtgmc.analyze.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+            parsedRtgmc.tr1.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+            parsedRtgmc.tr2.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+        };
+        const auto apply_rtgmc_preset = [&](const VppRtgmcPreset preset, const VppRtgmcTuning tuning, const RtgmcPresetOverride& override) {
+            static const int tr0[]         = { 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 0 };
+            static const int tr1[]         = { 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1 };
+            static const int tr2[]         = { 3, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+            static const int rep0Thin[]    = { 4, 4, 4, 4, 3, 3, 0, 0, 0, 0, 0 };
+            static const int rep1Thin[]    = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            static const int rep2Thin[]    = { 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 0 };
+            static const VppRtgmcEdiMode edi[] = {
+                VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3,
+                VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3,
+                VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3, VppRtgmcEdiMode::NNEDI3,
+                VppRtgmcEdiMode::RepYadif, VppRtgmcEdiMode::Bob
+            };
+            static const int nnsize[]      = { 1, 1, 1, 1, 5, 5, 4, 4, 4, 4, 4 };
+            static const int nneurons[]    = { 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+            static const int ediqual[]     = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+            static const int smode[]       = { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0 };
+            static const int slmode[]      = { 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0 };
+            static const int slrad[]       = { 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+            static const int sbb[]         = { 3, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+            static const int searchRefine[]  = { 3, 3, 3, 3, 3, 2, 2, 2, 1, 1, 0 };
+            static const int subpel[]      = { 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1 };
+            static const int search[]      = { 5, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0 };
+            static const int searchparam[] = { 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1 };
+            static const int pelsearch[]   = { 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1 };
+            static const bool chroma[]     = { true, true, true, false, false, false, false, false, false, false, false };
+            static const bool precise[]    = { true, true, false, false, false, false, false, false, false, false, false };
+            static const float progSADMask[] = { 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+            const int p = (int)preset;
+            const int bs = tuning == VppRtgmcTuning::DVHD ? 32 : 16;
+            const int bs2 = 32;
+            const int blocksize = (p <= (int)VppRtgmcPreset::Fast) ? bs : bs2;
+            const int overlap = (p <= (int)VppRtgmcPreset::Faster) ? blocksize / 2 : blocksize / 4;
+            const int searchEarlySad = get_vpp_rtgmc_search_early_sad(preset);
+            const auto defaultLambda = [](const VppDegrain& prm) {
+                return ((prm.trueMotion ? 1000 : 100) * prm.blksize * prm.blksize) / (8 * 8);
+            };
+            parsedRtgmc.preset = preset;
+            parsedRtgmc.tuning = tuning;
+            if (!override.progSADMask) {
+                parsedRtgmc.progSADMask = progSADMask[p];
+            }
+            if (!override.tr0) {
+                parsedRtgmc.searchPrefilter.tr0 = tr0[p];
+            }
+            if (!override.rep0Thin) {
+                parsedRtgmc.searchPrefilter.rep0Thin = rep0Thin[p];
+            }
+            if (!override.rep0Pad) {
+                parsedRtgmc.searchPrefilter.rep0Pad = 0;
+            }
+            if (!override.searchRefine) {
+                parsedRtgmc.searchPrefilter.searchRefine = searchRefine[p];
+            }
+            if (!override.chromaMotion) {
+                parsedRtgmc.searchPrefilter.chromaMotion = chroma[p];
+            }
+            if (override.tr0 && !override.rep0Thin && parsedRtgmc.searchPrefilter.tr0 < 1) {
+                parsedRtgmc.searchPrefilter.rep0Thin = 0;
+                if (!override.rep0Pad) {
+                    parsedRtgmc.searchPrefilter.rep0Pad = 0;
+                }
+            }
+            apply_rtgmc_motion_common();
+            if (!override.edi) {
+                parsedRtgmc.edi.mode = edi[p];
+            }
+            if (!override.nnsize) {
+                parsedRtgmc.edi.nnsize = nnsize[p];
+            }
+            if (!override.nneurons) {
+                parsedRtgmc.edi.nneurons = nneurons[p];
+            }
+            if (!override.ediqual) {
+                parsedRtgmc.edi.ediqual = ediqual[p];
+            }
+            if (!override.matchEdi) {
+                parsedRtgmc.matchEdi.mode = parsedRtgmc.edi.mode;
+            }
+            parsedRtgmc.matchEdi.nnsize = parsedRtgmc.edi.nnsize;
+            parsedRtgmc.matchEdi.nneurons = parsedRtgmc.edi.nneurons;
+            parsedRtgmc.matchEdi.ediqual = parsedRtgmc.edi.ediqual;
+            if (!override.analyzeDelta) {
+                parsedRtgmc.analyze.delta = tr0[p];
+            }
+            if (!override.tr1Delta) {
+                parsedRtgmc.tr1.delta = tr1[p];
+            }
+            if (!override.tr2Delta) {
+                parsedRtgmc.tr2.delta = tr2[p];
+            }
+            if (!override.rep1Thin) {
+                parsedRtgmc.rep1.repThin = rep1Thin[p];
+            }
+            if (!override.rep1Pad) {
+                parsedRtgmc.rep1.repPad = 0;
+            }
+            if (!override.rep2Thin) {
+                parsedRtgmc.rep2.repThin = rep2Thin[p];
+            }
+            if (!override.rep2Pad) {
+                parsedRtgmc.rep2.repPad = 0;
+            }
+            if (!override.smode) {
+                parsedRtgmc.retouch.smode = smode[p];
+            }
+            if (!override.slmode) {
+                parsedRtgmc.retouch.slmode = slmode[p];
+            }
+            if (!override.slrad) {
+                parsedRtgmc.retouch.slrad = slrad[p];
+            }
+            if (!override.sbb) {
+                parsedRtgmc.retouch.sbb = sbb[p];
+            }
+            if (!override.precise) {
+                parsedRtgmc.retouch.precise = precise[p];
+            }
+            for (auto *stagePrm : { &parsedRtgmc.analyze, &parsedRtgmc.tr1, &parsedRtgmc.tr2 }) {
+                if (!override.blksize) {
+                    stagePrm->blksize = blocksize;
+                }
+                if (!override.overlap) {
+                    stagePrm->overlap = overlap;
+                }
+                if (!override.search) {
+                    stagePrm->search = search[p];
+                }
+                if (!override.pel) {
+                    stagePrm->pel = subpel[p];
+                }
+                if (!override.searchParam) {
+                    stagePrm->searchParam = searchparam[p];
+                }
+                if (!override.pelSearch) {
+                    stagePrm->pelSearch = pelsearch[p];
+                }
+                if (!override.searchEarlySad) {
+                    stagePrm->searchEarlySad = searchEarlySad;
+                }
+                if (!override.lambda) {
+                    stagePrm->lambda = defaultLambda(*stagePrm);
+                }
+            }
+            if (!override.denoiser) {
+                parsedRtgmc.noise.denoiser = VppRtgmcNoiseDenoiser::FFT3D;
+            }
+            if (!override.denoiseMC) {
+                parsedRtgmc.noise.denoiseMC = false;
+            }
+            if (!override.noiseTR) {
+                parsedRtgmc.noise.noiseTR = 1;
+            }
+            if (!override.noiseDeint) {
+                parsedRtgmc.noise.noiseDeint = VppRtgmcNoiseDeint::None;
+            }
+            if (!override.noiseProcess) {
+                parsedRtgmc.noise.noiseProcess = (preset == VppRtgmcPreset::Placebo || preset == VppRtgmcPreset::VerySlow) ? 2 : 0;
+            }
+            if (!override.grainRestore) {
+                parsedRtgmc.noise.grainRestore = parsedRtgmc.noise.noiseProcess == 2 ? 0.3f : 0.0f;
+            }
+            if (!override.noiseRestore) {
+                parsedRtgmc.noise.noiseRestore = parsedRtgmc.noise.noiseProcess == 2 ? 0.1f : 0.0f;
+            }
+        };
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            vpp->rtgmc = parsedRtgmc;
+            return 0;
+        }
+        i++;
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("preset")) {
+                    int value = 0;
+                    const auto preset = tolowercase(trim(param_val, _T("\"")));
+                    if (get_list_value(list_vpp_rtgmc_preset, preset.c_str(), &value)) {
+                        rtgmcPresetNum = value;
+                        parsedRtgmc.preset = (VppRtgmcPreset)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_preset);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tuning")) {
+                    int value = 0;
+                    const auto tuning = tolowercase(trim(param_val, _T("\"")));
+                    if (get_list_value(list_vpp_rtgmc_tuning, tuning.c_str(), &value)) {
+                        parsedRtgmc.tuning = (VppRtgmcTuning)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_tuning);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("border")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.border = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("lossless")) {
+                    if (parse_int(&parsedRtgmc.lossless, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.lossless < 0 || parsedRtgmc.lossless > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("lossless should be 0 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("input_type")) {
+                    if (parse_int(&parsedRtgmc.inputType, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.inputType < 0 || parsedRtgmc.inputType > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("input_type should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("prog_sad_mask")) {
+                    if (parse_float(&parsedRtgmc.progSADMask, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.progSADMask < 0.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("prog_sad_mask should be 0.0 or larger."));
+                        return 1;
+                    }
+                    presetOverride.progSADMask = true;
+                    continue;
+                }
+                if (param_arg == _T("prog_sad_mask_gamma")) {
+                    if (parse_float(&parsedRtgmc.progSADMaskGamma, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.progSADMaskGamma <= 0.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("prog_sad_mask_gamma should be larger than 0.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("source_match")) {
+                    if (parse_int(&parsedRtgmc.sourceMatch, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.sourceMatch < 0 || parsedRtgmc.sourceMatch > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("source_match should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("match_tr1")) {
+                    if (parse_int(&parsedRtgmc.matchTR1, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.matchTR1 < 0 || parsedRtgmc.matchTR1 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("match_tr1 should be 0 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("match_tr2")) {
+                    if (parse_int(&parsedRtgmc.matchTR2, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.matchTR2 < 0 || parsedRtgmc.matchTR2 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("match_tr2 should be 0 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("match_preset") || param_arg == _T("match_preset2")) {
+                    int value = 0;
+                    const auto preset = tolowercase(trim(param_val, _T("\"")));
+                    if (!get_list_value(list_vpp_rtgmc_preset, preset.c_str(), &value)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_preset);
+                        return 1;
+                    }
+                    if ((VppRtgmcPreset)value == VppRtgmcPreset::Draft) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("Draft MatchPreset is unsupported in the current source refinement path."));
+                        return 1;
+                    }
+                    rtgmcMatchPresetNum = (rtgmcMatchPresetNum < 0) ? value : std::min(rtgmcMatchPresetNum, value);
+                    if (value < rtgmcPresetNum) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("MatchPreset cannot use a slower setting than Preset."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("match_edi")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_edi_mode, param_val.c_str(), &value)) {
+                        parsedRtgmc.matchEdi.mode = (VppRtgmcEdiMode)value;
+                        userSetMatchEdi = true;
+                        presetOverride.matchEdi = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_edi_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("match_enhance")) {
+                    try {
+                        parsedRtgmc.matchEnhance = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (parsedRtgmc.matchEnhance < 0.0f || parsedRtgmc.matchEnhance > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("match_enhance should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("order")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_bob_order, param_val.c_str(), &value)) {
+                        parsedRtgmc.bob.order = (VppRtgmcBobOrder)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_bob_order);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr0")) {
+                    if (parse_int(&parsedRtgmc.searchPrefilter.tr0, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.searchPrefilter.tr0 < -1 || parsedRtgmc.searchPrefilter.tr0 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr0 should be -1, 0, 1, or 2."));
+                        return 1;
+                    }
+                    const int analyzeTr0 = std::max(parsedRtgmc.searchPrefilter.tr0, 0);
+                    parsedRtgmc.analyze.tr0 = analyzeTr0;
+                    parsedRtgmc.tr1.tr0 = analyzeTr0;
+                    parsedRtgmc.tr2.tr0 = analyzeTr0;
+                    presetOverride.tr0 = true;
+                    continue;
+                }
+                if (param_arg == _T("rep0-thin")) {
+                    if (parse_int(&parsedRtgmc.searchPrefilter.rep0Thin, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_thin(parsedRtgmc.searchPrefilter.rep0Thin)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep0-thin should be 0 - 7."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+                    parsedRtgmc.tr1.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+                    parsedRtgmc.tr2.rep0 = parsedRtgmc.searchPrefilter.rep0Thin;
+                    presetOverride.rep0Thin = true;
+                    continue;
+                }
+                if (param_arg == _T("rep0-pad")) {
+                    if (parse_int(&parsedRtgmc.searchPrefilter.rep0Pad, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_pad(parsedRtgmc.searchPrefilter.rep0Pad)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep0-pad should be 0 - 3."));
+                        return 1;
+                    }
+                    presetOverride.rep0Pad = true;
+                    continue;
+                }
+                if (param_arg == _T("search_refine")) {
+                    if (parse_int(&parsedRtgmc.searchPrefilter.searchRefine, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.searchPrefilter.searchRefine < 0 || parsedRtgmc.searchPrefilter.searchRefine > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("search_refine should be 0 - 3."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+                    parsedRtgmc.tr1.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+                    parsedRtgmc.tr2.searchRefine = parsedRtgmc.searchPrefilter.searchRefine;
+                    presetOverride.searchRefine = true;
+                    continue;
+                }
+                if (param_arg == _T("mv_spatial_refine")) {
+                    if (tolowercase(param_val) == _T("auto")) {
+                        parsedRtgmc.mvSpatialRefine = FILTER_DEFAULT_RTGMC_MV_SPATIAL_REFINE;
+                    } else if (parse_int(&parsedRtgmc.mvSpatialRefine, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedRtgmc.mvSpatialRefine < -1) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("mv_spatial_refine should be auto, -1, or greater."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+                    parsedRtgmc.tr1.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+                    parsedRtgmc.tr2.mvSpatialRefine = parsedRtgmc.mvSpatialRefine;
+                    continue;
+                }
+                if (param_arg == _T("tv_range")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.searchPrefilter.tvRange = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma_motion")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.searchPrefilter.chromaMotion = b;
+                        presetOverride.chromaMotion = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("noise_process")) {
+                    if (parse_int(&parsedRtgmc.noise.noiseProcess, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.noiseProcess < 0 || parsedRtgmc.noise.noiseProcess > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("noise_process should be 0 - 2."));
+                        return 1;
+                    }
+                    userSetNoiseProcess = true;
+                    presetOverride.noiseProcess = true;
+                    continue;
+                }
+                if (param_arg == _T("ezdenoise")) {
+                    if (parse_float(&parsedRtgmc.noise.ezDenoise, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.ezDenoise < 0.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("ezdenoise should be 0.0 or larger."));
+                        return 1;
+                    }
+                    if (!userSetNoiseProcess) {
+                        parsedRtgmc.noise.noiseProcess = 1;
+                    }
+                    presetOverride.noiseProcess = true;
+                    if (!userSetNoiseSigma) {
+                        parsedRtgmc.noise.sigma = parsedRtgmc.noise.ezDenoise;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ezkeepgrain")) {
+                    if (parse_float(&parsedRtgmc.noise.ezKeepGrain, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.ezKeepGrain < 0.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("ezkeepgrain should be 0.0 or larger."));
+                        return 1;
+                    }
+                    if (!userSetNoiseProcess) {
+                        parsedRtgmc.noise.noiseProcess = 2;
+                    }
+                    presetOverride.noiseProcess = true;
+                    continue;
+                }
+                if (param_arg == _T("denoiser")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_noise_denoiser, param_val.c_str(), &value)) {
+                        parsedRtgmc.noise.denoiser = (VppRtgmcNoiseDenoiser)value;
+                        presetOverride.denoiser = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_noise_denoiser);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("noise_deint")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_noise_deint, param_val.c_str(), &value)) {
+                        parsedRtgmc.noise.noiseDeint = (VppRtgmcNoiseDeint)value;
+                        presetOverride.noiseDeint = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_noise_deint);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma")) {
+                    if (parse_float(&parsedRtgmc.noise.sigma, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.sigma < 0.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sigma should be 0.0 or larger."));
+                        return 1;
+                    }
+                    userSetNoiseSigma = true;
+                    continue;
+                }
+                if (param_arg == _T("chroma_noise")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.noise.chromaNoise = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("denoise_mc")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.noise.denoiseMC = b;
+                        presetOverride.denoiseMC = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("noise_tr")) {
+                    if (parse_int(&parsedRtgmc.noise.noiseTR, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.noiseTR < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("noise_tr should be 0 or larger."));
+                        return 1;
+                    }
+                    presetOverride.noiseTR = true;
+                    continue;
+                }
+                if (param_arg == _T("grain_restore")) {
+                    if (parse_float(&parsedRtgmc.noise.grainRestore, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.grainRestore < 0.0f || parsedRtgmc.noise.grainRestore > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("grain_restore should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    presetOverride.grainRestore = true;
+                    continue;
+                }
+                if (param_arg == _T("noise_restore")) {
+                    if (parse_float(&parsedRtgmc.noise.noiseRestore, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.noise.noiseRestore < 0.0f || parsedRtgmc.noise.noiseRestore > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("noise_restore should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    presetOverride.noiseRestore = true;
+                    continue;
+                }
+                if (param_arg == _T("edi")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_edi_mode, param_val.c_str(), &value)) {
+                        parsedRtgmc.edi.mode = (VppRtgmcEdiMode)value;
+                        presetOverride.edi = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_edi_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("nnsize")) {
+                    if (parse_int(&parsedRtgmc.edi.nnsize, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.edi.nnsize < 0 || parsedRtgmc.edi.nnsize > 6) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("nnsize should be 0 - 6."));
+                        return 1;
+                    }
+                    presetOverride.nnsize = true;
+                    continue;
+                }
+                if (param_arg == _T("nneurons")) {
+                    if (parse_int(&parsedRtgmc.edi.nneurons, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.edi.nneurons < 0 || parsedRtgmc.edi.nneurons > 4) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("nneurons should be 0 - 4."));
+                        return 1;
+                    }
+                    presetOverride.nneurons = true;
+                    continue;
+                }
+                if (param_arg == _T("ediqual")) {
+                    if (parse_int(&parsedRtgmc.edi.ediqual, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.edi.ediqual < 1 || parsedRtgmc.edi.ediqual > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("ediqual should be 1 - 2."));
+                        return 1;
+                    }
+                    presetOverride.ediqual = true;
+                    continue;
+                }
+                if (param_arg == _T("chroma_edi")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_chroma_edi_mode, param_val.c_str(), &value)) {
+                        parsedRtgmc.edi.chromaEdi = (VppRtgmcChromaEdiMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_chroma_edi_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sharpness")) {
+                    userSetSharpness = true;
+                    try {
+                        parsedRtgmc.retouch.sharpness = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (parsedRtgmc.retouch.sharpness < 0.0f || parsedRtgmc.retouch.sharpness > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sharpness should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("limit")) {
+                    try {
+                        parsedRtgmc.retouch.limit = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (parsedRtgmc.retouch.limit < 0.0f || parsedRtgmc.retouch.limit > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("limit should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("smode")) {
+                    if (parse_int(&parsedRtgmc.retouch.smode, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.retouch.smode < 0 || parsedRtgmc.retouch.smode > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("smode should be 0 - 2."));
+                        return 1;
+                    }
+                    presetOverride.smode = true;
+                    continue;
+                }
+                if (param_arg == _T("slmode")) {
+                    userSetSlmode = true;
+                    if (parse_int(&parsedRtgmc.retouch.slmode, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.retouch.slmode < 0 || parsedRtgmc.retouch.slmode > 4) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("slmode should be 0 - 4."));
+                        return 1;
+                    }
+                    presetOverride.slmode = true;
+                    continue;
+                }
+                if (param_arg == _T("slrad")) {
+                    if (parse_int(&parsedRtgmc.retouch.slrad, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.retouch.slrad < 0 || parsedRtgmc.retouch.slrad > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("slrad should be 0 - 3."));
+                        return 1;
+                    }
+                    presetOverride.slrad = true;
+                    continue;
+                }
+                if (param_arg == _T("sovs")) {
+                    if (parse_int(&parsedRtgmc.retouch.sovs, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.retouch.sovs < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sovs should be 0 or greater."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("svthin")) {
+                    try {
+                        parsedRtgmc.retouch.svthin = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (parsedRtgmc.retouch.svthin < 0.0f || parsedRtgmc.retouch.svthin > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("svthin should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sbb")) {
+                    if (parse_int(&parsedRtgmc.retouch.sbb, param_arg, param_val)) return 1;
+                    if (parsedRtgmc.retouch.sbb < 0 || parsedRtgmc.retouch.sbb > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sbb should be 0 - 3."));
+                        return 1;
+                    }
+                    presetOverride.sbb = true;
+                    continue;
+                }
+                if (param_arg == _T("precise")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.retouch.precise = b;
+                        presetOverride.precise = true;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep1-thin")) {
+                    if (parse_int(&parsedRtgmc.rep1.repThin, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_thin(parsedRtgmc.rep1.repThin)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep1-thin should be 0 - 7."));
+                        return 1;
+                    }
+                    presetOverride.rep1Thin = true;
+                    continue;
+                }
+                if (param_arg == _T("rep1-pad")) {
+                    if (parse_int(&parsedRtgmc.rep1.repPad, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_pad(parsedRtgmc.rep1.repPad)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep1-pad should be 0 - 3."));
+                        return 1;
+                    }
+                    presetOverride.rep1Pad = true;
+                    continue;
+                }
+                if (param_arg == _T("rep2-thin")) {
+                    if (parse_int(&parsedRtgmc.rep2.repThin, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_thin(parsedRtgmc.rep2.repThin)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep2-thin should be 0 - 7."));
+                        return 1;
+                    }
+                    presetOverride.rep2Thin = true;
+                    continue;
+                }
+                if (param_arg == _T("rep2-pad")) {
+                    if (parse_int(&parsedRtgmc.rep2.repPad, param_arg, param_val)) return 1;
+                    if (!is_valid_rtgmc_rep_pad(parsedRtgmc.rep2.repPad)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep2-pad should be 0 - 3."));
+                        return 1;
+                    }
+                    presetOverride.rep2Pad = true;
+                    continue;
+                }
+                if (param_arg == _T("rep_chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedRtgmc.rep1.repChroma = b;
+                        parsedRtgmc.rep2.repChroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thsad1") || param_arg == _T("thsad2")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    if (param_arg == _T("thsad1")) {
+                        parsedRtgmc.tr1.thsad = value;
+                    } else {
+                        parsedRtgmc.tr2.thsad = value;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("searchparam")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    if (value < 1 || value > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("searchparam should be 1 or 2 in --vpp-rtgmc."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.searchParam = value;
+                    parsedRtgmc.tr1.searchParam = value;
+                    parsedRtgmc.tr2.searchParam = value;
+                    presetOverride.searchParam = true;
+                    continue;
+                }
+                if (param_arg == _T("pelsearch")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    if (value < 1 || value > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("pelsearch should be 1 or 2 in --vpp-rtgmc."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.pelSearch = value;
+                    parsedRtgmc.tr1.pelSearch = value;
+                    parsedRtgmc.tr2.pelSearch = value;
+                    presetOverride.pelSearch = true;
+                    continue;
+                }
+                if (param_arg == _T("search_early_sad")) {
+                    int value = 0;
+                    if (parse_degrain_search_early_sad(&value, param_val, false)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("search_early_sad should be off or -1 - 65535."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.searchEarlySad = value;
+                    parsedRtgmc.tr1.searchEarlySad = value;
+                    parsedRtgmc.tr2.searchEarlySad = value;
+                    presetOverride.searchEarlySad = true;
+                    continue;
+                }
+                if (param_arg == _T("spatial_early_sad")) {
+                    int value = 0;
+                    if (parse_degrain_search_early_sad(&value, param_val, false)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("spatial_early_sad should be off or -1 - 65535."));
+                        return 1;
+                    }
+                    parsedRtgmc.analyze.spatialEarlySad = value;
+                    parsedRtgmc.tr1.spatialEarlySad = value;
+                    parsedRtgmc.tr2.spatialEarlySad = value;
+                    continue;
+                }
+                if (param_arg == _T("subpelinterp")) {
+                    if (check_fixed_int(param_arg, param_val, 2)) return 1;
+                    continue;
+                }
+                if (param_arg == _T("dct")) {
+                    if (check_fixed_int(param_arg, param_val, 0)) return 1;
+                    continue;
+                }
+                if (param_arg == _T("truemotion")) {
+                    if (check_fixed_bool(param_arg, param_val, false)) return 1;
+                    continue;
+                }
+                if (param_arg == _T("blksize") || param_arg == _T("search") || param_arg == _T("thsad")
+                    || param_arg == _T("thscd1") || param_arg == _T("thscd2") || param_arg == _T("pel")
+                    || param_arg == _T("levels") || param_arg == _T("overlap") || param_arg == _T("delta")
+                    || param_arg == _T("lambda") || param_arg == _T("lsad")
+                    || param_arg == _T("pnew") || param_arg == _T("plevel")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    auto set_degrain_value = [&](VppDegrain& target) {
+                        if (param_arg == _T("blksize")) target.blksize = value;
+                        if (param_arg == _T("search")) target.search = value;
+                        if (param_arg == _T("thsad")) target.thsad = value;
+                        if (param_arg == _T("thscd1")) target.thscd1 = value;
+                        if (param_arg == _T("thscd2")) target.thscd2 = value;
+                        if (param_arg == _T("pel")) target.pel = value;
+                        if (param_arg == _T("levels")) target.levels = value;
+                        if (param_arg == _T("overlap")) target.overlap = value;
+                        if (param_arg == _T("delta")) target.delta = value;
+                        if (param_arg == _T("lambda")) target.lambda = value;
+                        if (param_arg == _T("lsad")) target.lsad = value;
+                        if (param_arg == _T("pnew")) target.pnew = value;
+                        if (param_arg == _T("plevel")) target.plevel = value;
+                    };
+                    set_degrain_value(parsedRtgmc.analyze);
+                    set_degrain_value(parsedRtgmc.tr1);
+                    set_degrain_value(parsedRtgmc.tr2);
+                    if (param_arg == _T("blksize")) presetOverride.blksize = true;
+                    if (param_arg == _T("search")) presetOverride.search = true;
+                    if (param_arg == _T("pel")) presetOverride.pel = true;
+                    if (param_arg == _T("overlap")) presetOverride.overlap = true;
+                    if (param_arg == _T("lambda")) presetOverride.lambda = true;
+                    if (param_arg == _T("delta")) {
+                        presetOverride.analyzeDelta = true;
+                        presetOverride.tr1Delta = true;
+                        presetOverride.tr2Delta = true;
+                        userSetTr2 = true;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("useflag")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    if (value < 0 || value > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("useFlag should be 0 - 2."));
+                        return 1;
+                    }
+                    parsedRtgmc.tr1.useFlag = value;
+                    parsedRtgmc.tr2.useFlag = value;
+                    continue;
+                }
+                if (param_arg == _T("globalmotion")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        auto set_degrain_flag = [&](VppDegrain& target) {
+                            target.globalMotion = b;
+                        };
+                        set_degrain_flag(parsedRtgmc.analyze);
+                        set_degrain_flag(parsedRtgmc.tr1);
+                        set_degrain_flag(parsedRtgmc.tr2);
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("delta_analyze")
+                    || param_arg == _T("delta_tr1")
+                    || param_arg == _T("delta_tr2")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) return 1;
+                    if (param_arg == _T("delta_analyze")) {
+                        parsedRtgmc.analyze.delta = value;
+                        presetOverride.analyzeDelta = true;
+                    } else if (param_arg == _T("delta_tr1")) {
+                        parsedRtgmc.tr1.delta = value;
+                        presetOverride.tr1Delta = true;
+                    } else {
+                        parsedRtgmc.tr2.delta = value;
+                        userSetTr2 = true;
+                        presetOverride.tr2Delta = true;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        apply_rtgmc_preset(parsedRtgmc.preset, parsedRtgmc.tuning, presetOverride);
+        if (rtgmcMatchPresetNum >= 0 && rtgmcMatchPresetNum < rtgmcPresetNum) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" match_preset="),
+                get_cx_desc(list_vpp_rtgmc_preset, rtgmcMatchPresetNum),
+                _T("MatchPreset cannot use a slower setting than Preset."));
+            return 1;
+        }
+        if (parsedRtgmc.sourceMatch > 0) {
+            if (!userSetMatchEdi) {
+                parsedRtgmc.matchEdi.mode = parsedRtgmc.edi.mode;
+            }
+            if (!userSetTr2) {
+                parsedRtgmc.tr2.delta = std::max(parsedRtgmc.tr2.delta, 1);
+            }
+            if (!userSetSharpness) {
+                parsedRtgmc.retouch.sharpness = 0.2f;
+            }
+            if (!userSetSlmode) {
+                parsedRtgmc.retouch.slmode = 0;
+            }
+            parsedRtgmc.analyze.delta = std::max(parsedRtgmc.analyze.delta, std::max(parsedRtgmc.matchTR1, parsedRtgmc.matchTR2));
+        }
+        parsedRtgmc.matchEdi.nnsize = parsedRtgmc.edi.nnsize;
+        parsedRtgmc.matchEdi.nneurons = parsedRtgmc.edi.nneurons;
+        parsedRtgmc.matchEdi.ediqual = parsedRtgmc.edi.ediqual;
+        parsedRtgmc.retouch.tr1 = parsedRtgmc.tr1.delta;
+        parsedRtgmc.retouch.tr2 = parsedRtgmc.tr2.delta;
+        if ((parsedRtgmc.retouch.smode == 0 || parsedRtgmc.retouch.sharpness == 0.0f || parsedRtgmc.retouch.slrad <= 0)
+            && parsedRtgmc.retouch.slmode < 3) {
+            parsedRtgmc.retouch.slmode = 0;
+        }
+        if (!userSetNoiseProcess) {
+            if (parsedRtgmc.noise.ezKeepGrain > 0.0f) {
+                parsedRtgmc.noise.noiseProcess = 2;
+            } else if (parsedRtgmc.noise.noiseProcess != 2
+                && (parsedRtgmc.noise.ezDenoise > 0.0f
+                || parsedRtgmc.noise.grainRestore > 0.0f || parsedRtgmc.noise.noiseRestore > 0.0f)) {
+                parsedRtgmc.noise.noiseProcess = 1;
+            }
+        }
+        if (!userSetNoiseSigma && parsedRtgmc.noise.ezDenoise > 0.0f) {
+            parsedRtgmc.noise.sigma = parsedRtgmc.noise.ezDenoise;
+        }
+        if (parsedRtgmc.noise.noiseProcess == 0) {
+            if (!presetOverride.noiseTR) {
+                parsedRtgmc.noise.noiseTR = 0;
+            }
+            if (!presetOverride.grainRestore) {
+                parsedRtgmc.noise.grainRestore = 0.0f;
+            }
+            if (!presetOverride.noiseRestore) {
+                parsedRtgmc.noise.noiseRestore = 0.0f;
+            }
+        }
+        for (auto *stagePrm : { &parsedRtgmc.analyze, &parsedRtgmc.tr1, &parsedRtgmc.tr2 }) {
+            stagePrm->chroma = parsedRtgmc.searchPrefilter.chromaMotion;
+        }
+        vpp->rtgmc = parsedRtgmc;
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-kfm") && ENABLE_VPP_FILTER_KFM) {
+        vpp->kfm.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{
+            "enable", "mode", "preset", "timing", "past_cycles",
+            "thswitch", "ucf", "nr", "is120", "rff", "debug", "debug_stage", "timecode", "search_early_sad", "spatial_early_sad"
+        };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != tstring::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    const auto value = get_value_from_chr(list_vpp_kfm_mode, param_val.c_str());
+                    if (value == PARSE_ERROR_FLAG) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_kfm_mode);
+                        return 1;
+                    }
+                    vpp->kfm.mode = (VppKfmMode)value;
+                    continue;
+                }
+                if (param_arg == _T("preset")) {
+                    const auto value = get_value_from_chr(list_vpp_rtgmc_preset, param_val.c_str());
+                    if (value == PARSE_ERROR_FLAG) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_preset);
+                        return 1;
+                    }
+                    vpp->kfm.preset = (VppRtgmcPreset)value;
+                    continue;
+                }
+                if (param_arg == _T("search_early_sad")) {
+                    if (parse_degrain_search_early_sad(&vpp->kfm.searchEarlySadOverride, param_val, true)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("search_early_sad should be auto, off, or -1 - 65535."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("spatial_early_sad")) {
+                    if (parse_degrain_search_early_sad(&vpp->kfm.spatialEarlySadOverride, param_val, true)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("spatial_early_sad should be auto, off, or -1 - 65535."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("timing")) {
+                    const auto value = get_value_from_chr(list_vpp_kfm_timing, param_val.c_str());
+                    if (value == PARSE_ERROR_FLAG) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_kfm_timing);
+                        return 1;
+                    }
+                    vpp->kfm.timing = (VppKfmTiming)value;
+                    continue;
+                }
+                if (param_arg == _T("past_cycles")) {
+                    try {
+                        vpp->kfm.pastCycles = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->kfm.pastCycles < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thswitch")) {
+                    try {
+                        vpp->kfm.thswitch = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ucf")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.ucf = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("nr")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.nr = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("is120")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.is120 = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rff")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.rff = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("debug")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->kfm.debug = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("debug_stage")) {
+                    const auto value = get_value_from_chr(list_vpp_kfm_debug_stage, param_val.c_str());
+                    if (value == PARSE_ERROR_FLAG) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_kfm_debug_stage);
+                        return 1;
+                    }
+                    vpp->kfm.debugStage = (VppKfmDebugStage)value;
+                    continue;
+                }
+                if (param_arg == _T("timecode")) {
+                    vpp->kfm.timecode = param_val;
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-bob") && ENABLE_VPP_FILTER_RTGMC_BOB) {
+        vpp->rtgmc_bob.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "enable", "order" };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_bob.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("order")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_bob_order, param_val.c_str(), &value)) {
+                        vpp->rtgmc_bob.order = (VppRtgmcBobOrder)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_bob_order);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-search-prefilter") && ENABLE_VPP_FILTER_RTGMC_SEARCH_PREFILTER) {
+        vpp->rtgmc_search_prefilter.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{
+            "enable", "tr0", "rep0-thin", "rep0-pad",
+            "search_refine", "tv_range", "chroma_motion",
+            "dump_y4m", "dump_stage", "dump_max_frames"
+        };
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_search_prefilter.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr0")) {
+                    if (parse_int(&vpp->rtgmc_search_prefilter.tr0, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (vpp->rtgmc_search_prefilter.tr0 < -1 || vpp->rtgmc_search_prefilter.tr0 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr0 should be -1, 0, 1, or 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep0-thin")) {
+                    if (parse_int(&vpp->rtgmc_search_prefilter.rep0Thin, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (!is_valid_rtgmc_rep_thin(vpp->rtgmc_search_prefilter.rep0Thin)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep0-thin should be 0 - 7."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep0-pad")) {
+                    if (parse_int(&vpp->rtgmc_search_prefilter.rep0Pad, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (!is_valid_rtgmc_rep_pad(vpp->rtgmc_search_prefilter.rep0Pad)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep0-pad should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_refine")) {
+                    if (parse_int(&vpp->rtgmc_search_prefilter.searchRefine, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (vpp->rtgmc_search_prefilter.searchRefine < 0 || vpp->rtgmc_search_prefilter.searchRefine > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("search_refine should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tv_range")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_search_prefilter.tvRange = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma_motion")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_search_prefilter.chromaMotion = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("dump_y4m")) {
+                    vpp->rtgmc_search_prefilter.dumpY4m = param_val;
+                    continue;
+                }
+                if (param_arg == _T("dump_stage")) {
+                    const auto stage = check_str_list(option_name, param_arg, param_val,
+                        { _T("final"), _T("search_refine"), _T("finalyuv"), _T("temporal_candidate"), _T("deshimmered_search"),
+                          _T("search_correction_delta"), _T("positive_correction_gate"), _T("negative_correction_gate"),
+                          _T("corrected_search_base"), _T("half_search_base"), _T("half_search_smoothed"),
+                          _T("search_smoothed3x3"), _T("edge_softened_search"), _T("softened_search_blend"),
+                          _T("pre_stabilized_search"), _T("stabilized_search") });
+                    if (!stage) return 1;
+                    vpp->rtgmc_search_prefilter.dumpStage = *stage;
+                    continue;
+                }
+                if (param_arg == _T("dump_max_frames")) {
+                    if (parse_int(&vpp->rtgmc_search_prefilter.dumpMaxFrames, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (vpp->rtgmc_search_prefilter.dumpMaxFrames < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("dump_max_frames should be >= 0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-edi") && ENABLE_VPP_FILTER_RTGMC_EDI) {
+        vpp->rtgmc_edi.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "nnsize", "nneurons", "ediqual", "chroma_edi" };
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_edi.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_edi_mode, param_val.c_str(), &value)) {
+                        vpp->rtgmc_edi.mode = (VppRtgmcEdiMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_edi_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("nnsize")) {
+                    if (parse_int(&vpp->rtgmc_edi.nnsize, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_edi.nnsize < 0 || vpp->rtgmc_edi.nnsize > 6) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("nnsize should be 0 - 6."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("nneurons")) {
+                    if (parse_int(&vpp->rtgmc_edi.nneurons, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_edi.nneurons < 0 || vpp->rtgmc_edi.nneurons > 4) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("nneurons should be 0 - 4."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ediqual")) {
+                    if (parse_int(&vpp->rtgmc_edi.ediqual, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_edi.ediqual < 1 || vpp->rtgmc_edi.ediqual > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("ediqual should be 1 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma_edi")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_chroma_edi_mode, param_val.c_str(), &value)) {
+                        vpp->rtgmc_edi.chromaEdi = (VppRtgmcChromaEdiMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_chroma_edi_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-retouch") && ENABLE_VPP_FILTER_RTGMC_RETOUCH) {
+        vpp->rtgmc_retouch.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "enable", "sharpness", "limit", "smode", "slmode", "slrad", "sovs", "svthin", "sbb", "precise", "tr1", "tr2" };
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_retouch.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sharpness")) {
+                    try {
+                        vpp->rtgmc_retouch.sharpness = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->rtgmc_retouch.sharpness < 0.0f || vpp->rtgmc_retouch.sharpness > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sharpness should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("limit")) {
+                    try {
+                        vpp->rtgmc_retouch.limit = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->rtgmc_retouch.limit < 0.0f || vpp->rtgmc_retouch.limit > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("limit should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("smode")) {
+                    if (parse_int(&vpp->rtgmc_retouch.smode, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.smode < 0 || vpp->rtgmc_retouch.smode > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("smode should be 0 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("slmode")) {
+                    if (parse_int(&vpp->rtgmc_retouch.slmode, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.slmode < 0 || vpp->rtgmc_retouch.slmode > 4) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("slmode should be 0 - 4."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("slrad")) {
+                    if (parse_int(&vpp->rtgmc_retouch.slrad, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.slrad < 0 || vpp->rtgmc_retouch.slrad > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("slrad should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sovs")) {
+                    if (parse_int(&vpp->rtgmc_retouch.sovs, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.sovs < 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sovs should be 0 or greater."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("svthin")) {
+                    try {
+                        vpp->rtgmc_retouch.svthin = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->rtgmc_retouch.svthin < 0.0f || vpp->rtgmc_retouch.svthin > 1.0f) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("svthin should be 0.0 - 1.0."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sbb")) {
+                    if (parse_int(&vpp->rtgmc_retouch.sbb, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.sbb < 0 || vpp->rtgmc_retouch.sbb > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("sbb should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("precise")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->rtgmc_retouch.precise = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr1")) {
+                    if (parse_int(&vpp->rtgmc_retouch.tr1, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.tr1 < 0 || vpp->rtgmc_retouch.tr1 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr1 should be 0 - 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr2")) {
+                    if (parse_int(&vpp->rtgmc_retouch.tr2, param_arg, param_val)) return 1;
+                    if (vpp->rtgmc_retouch.tr2 < 0 || vpp->rtgmc_retouch.tr2 > 5) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr2 should be 0 - 5."));
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-shimmer-repair") && ENABLE_VPP_FILTER_RTGMC_SHIMMER_REPAIR) {
+        VppRtgmcShimmerRepair parsedShimmerRepair;
+        parsedShimmerRepair.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            vpp->rtgmc_shimmer_repair = parsedShimmerRepair;
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{
+            "enable", "stage", "mode", "rep-thin", "rep-pad", "rep_chroma"
+        };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedShimmerRepair.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("stage")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_shimmer_repair_stage, param_val.c_str(), &value)) {
+                        parsedShimmerRepair.stage = (VppRtgmcShimmerRepairStage)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_shimmer_repair_stage);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    // Step2 では passthrough のみ対応
+                    if (!check_str_list(option_name, param_arg, param_val, { _T("passthrough") })) return 1;
+                    continue;
+                }
+                if (param_arg == _T("rep-thin")) {
+                    try {
+                        size_t idx = 0;
+                        parsedShimmerRepair.repThin = std::stoi(param_val, &idx);
+                        if (idx != param_val.length()) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (!is_valid_rtgmc_rep_thin(parsedShimmerRepair.repThin)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep-thin should be 0 - 7."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep-pad")) {
+                    try {
+                        size_t idx = 0;
+                        parsedShimmerRepair.repPad = std::stoi(param_val, &idx);
+                        if (idx != param_val.length()) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (!is_valid_rtgmc_rep_pad(parsedShimmerRepair.repPad)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep-pad should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep_chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedShimmerRepair.repChroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        if (parsedShimmerRepair.stage == VppRtgmcShimmerRepairStage::Rep1) {
+            vpp->rtgmc_shimmer_repairRep1 = parsedShimmerRepair;
+        } else {
+            vpp->rtgmc_shimmer_repairRep2 = parsedShimmerRepair;
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-rtgmc-primitive") && ENABLE_VPP_FILTER_RTGMC_PRIMITIVE) {
+        VppRtgmcPrimitive parsedPrimitive;
+        parsedPrimitive.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            vpp->rtgmc_primitive = parsedPrimitive;
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "enable", "op", "ref", "mode", "weight", "chroma" };
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        const auto parse_float = [&](float *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stof(param_val, &idx);
+                if (idx != param_val.length() || !std::isfinite(*dst)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedPrimitive.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("op")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_primitive_op, param_val.c_str(), &value)) {
+                        parsedPrimitive.op = (VppRtgmcPrimitiveOp)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_primitive_op);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ref")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_rtgmc_primitive_ref, param_val.c_str(), &value)) {
+                        parsedPrimitive.ref = (VppRtgmcPrimitiveRef)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_rtgmc_primitive_ref);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    if (parse_int(&parsedPrimitive.mode, param_arg, param_val)) return 1;
+                    continue;
+                }
+                if (param_arg == _T("weight")) {
+                    if (parse_float(&parsedPrimitive.weight, param_arg, param_val)) return 1;
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedPrimitive.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        if (parsedPrimitive.op == VppRtgmcPrimitiveOp::Merge
+            && (parsedPrimitive.weight < 0.0f || parsedPrimitive.weight > 1.0f)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" weight="), strsprintf(_T("%.3f"), parsedPrimitive.weight),
+                _T("merge weight should be 0.0 - 1.0."));
+            return 1;
+        }
+        if (parsedPrimitive.op == VppRtgmcPrimitiveOp::AddWeightedDiff
+            && (parsedPrimitive.weight < -1.0f || parsedPrimitive.weight > 1.0f)) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" weight="), strsprintf(_T("%.3f"), parsedPrimitive.weight),
+                _T("addweighteddiff weight should be -1.0 - 1.0."));
+            return 1;
+        }
+        vpp->rtgmc_primitive = parsedPrimitive;
+        return 0;
+    }
+
 
     if (IS_OPTION("vpp-decomb") && ENABLE_VPP_FILTER_DECOMB) {
         vpp->decomb.enable = true;
@@ -2343,7 +5159,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
             return 0;
         }
         i++;
-        const auto paramList = std::vector<std::string>{ "lo", "hi", "max", "frac", "log" };
+        const auto paramList = std::vector<std::string>{ "lo", "hi", "max", "keep", "frac", "log" };
 
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
@@ -2388,6 +5204,15 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
+                if (param_arg == _T("keep")) {
+                    try {
+                        vpp->mpdecimate.keep = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 if (param_arg == _T("frac")) {
                     try {
                         vpp->mpdecimate.frac = std::stof(param_val);
@@ -2411,7 +5236,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 return 1;
             } else {
                 if (param == _T("log")) {
-                    vpp->decimate.log = true;
+                    vpp->mpdecimate.log = true;
                     continue;
                 }
                 print_cmd_error_unknown_opt_param(option_name, param, paramList);
@@ -2529,7 +5354,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (get_list_value(list_vpp_convolution3d_matrix, param_val.c_str(), &value)) {
                         vpp->convolution3d.matrix = (VppConvolution3dMatrix)value;
                     } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_fp_prec);
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_convolution3d_matrix);
                         return 1;
                     }
                     continue;
@@ -2597,7 +5422,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
 
-        const auto paramList = std::vector<std::string>{ "radius", "strength", "lerp", "th_weight", "th_lerp" };
+        const auto paramList = std::vector<std::string>{ "radius", "d", "strength", "lerp", "th_weight", "th_lerp" };
 
         int radius = FILTER_DEFAULT_KNN_RADIUS;
         if (1 != _stscanf_s(strInput[i], _T("%d"), &radius)) {
@@ -2620,6 +5445,15 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (param_arg == _T("radius")) {
                         try {
                             vpp->knn.radius = std::stoi(param_val);
+                        } catch (...) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if (param_arg == _T("d")) {
+                        try {
+                            vpp->knn.d = std::stoi(param_val);
                         } catch (...) {
                             print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                             return 1;
@@ -2681,7 +5515,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
 
-        const auto paramList = std::vector<std::string>{ "sigma", "patch", "search", "h", "fp16", "shared_mem" };
+        const auto paramList = std::vector<std::string>{ "sigma", "patch", "search", "h", "d", "search_t", "fp16", "shared_mem" };
 
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
@@ -2729,6 +5563,24 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (param_arg == _T("h")) {
                     try {
                         vpp->nlmeans.h = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("d")) {
+                    try {
+                        vpp->nlmeans.d = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_t")) {
+                    try {
+                        vpp->nlmeans.searchSizeT = std::stoi(param_val);
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -2839,6 +5691,858 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-bm3d") && ENABLE_VPP_FILTER_DENOISE_BM3D) {
+        vpp->bm3d.enable = true;
+        if (i+1 >= nArgNum || strInput[i+1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "profile", "sigma", "block_step", "group_size", "bm_range", "radius", "chroma" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos+1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->bm3d.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("profile")) {
+                    // Presets for block_step / group_size / bm_range. Anything
+                    // given after profile= overrides the preset.
+                    static const CX_DESC bm3d_profile_list[] = {
+                        { _T("fast"), 0 }, { _T("lc"), 1 }, { _T("np"), 2 }, { _T("high"), 3 }, { NULL, 0 }
+                    };
+                    int p = 0;
+                    if (!get_list_value(bm3d_profile_list, param_val.c_str(), &p)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, bm3d_profile_list);
+                        return 1;
+                    }
+                    switch (p) {
+                    case 1: vpp->bm3d.block_step = 6; vpp->bm3d.group_size = 8;  vpp->bm3d.bm_range = 9;  break;
+                    case 2: vpp->bm3d.block_step = 4; vpp->bm3d.group_size = 16; vpp->bm3d.bm_range = 16; break;
+                    case 3: vpp->bm3d.block_step = 3; vpp->bm3d.group_size = 16; vpp->bm3d.bm_range = 16; break;
+                    default: vpp->bm3d.block_step = 8; vpp->bm3d.group_size = 8; vpp->bm3d.bm_range = 9;  break;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma")) {
+                    try {
+                        size_t parsed = 0;
+                        const float value = std::stof(param_val, &parsed);
+                        if (parsed != param_val.length() || !std::isfinite(value)) {
+                            throw std::invalid_argument("invalid float");
+                        }
+                        vpp->bm3d.sigma = value;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->bm3d.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                int *ivalue = nullptr;
+                if      (param_arg == _T("block_step")) ivalue = &vpp->bm3d.block_step;
+                else if (param_arg == _T("group_size")) ivalue = &vpp->bm3d.group_size;
+                else if (param_arg == _T("bm_range"))   ivalue = &vpp->bm3d.bm_range;
+                else if (param_arg == _T("radius"))     ivalue = &vpp->bm3d.radius;
+                if (ivalue != nullptr) {
+                    try {
+                        size_t parsed = 0;
+                        const int value = std::stoi(param_val, &parsed);
+                        if (parsed != param_val.length()) {
+                            throw std::invalid_argument("trailing characters");
+                        }
+                        *ivalue = value;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+            print_cmd_error_unknown_opt_param(option_name, param, paramList);
+            return 1;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-hqdn3d") && ENABLE_VPP_FILTER_HQDN3D) {
+        vpp->hqdn3d.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "luma_spatial", "chroma_spatial", "luma_temporal", "chroma_temporal" };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->hqdn3d.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("luma_spatial")) {
+                    try {
+                        vpp->hqdn3d.luma_spatial = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma_spatial")) {
+                    try {
+                        vpp->hqdn3d.chroma_spatial = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("luma_temporal")) {
+                    try {
+                        vpp->hqdn3d.luma_temporal = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma_temporal")) {
+                    try {
+                        vpp->hqdn3d.chroma_temporal = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-descale") && ENABLE_VPP_FILTER_DESCALE) {
+        vpp->descale.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{
+            "enable", "kernel", "width", "height", "b", "c", "src_left", "src_top", "src_width", "src_height",
+            "border_handling", "border", "auto", "search_min", "search_max", "search_step",
+            "detect_frames", "show_scores"
+        };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos == std::string::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            auto param_arg = tolowercase(param.substr(0, pos));
+            auto param_val = param.substr(pos + 1);
+            if (param_arg == _T("enable")) {
+                bool b = false;
+                if (!cmd_string_to_bool(&b, param_val)) {
+                    vpp->descale.enable = b;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("kernel")) {
+                int value = 0;
+                if (get_list_value(list_vpp_descale_kernel, param_val.c_str(), &value)) {
+                    vpp->descale.kernel = (VppDescaleKernel)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_descale_kernel);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("border_handling") || param_arg == _T("border")) {
+                int value = 0;
+                if (get_list_value(list_vpp_descale_border, param_val.c_str(), &value)) {
+                    vpp->descale.border = (VppDescaleBorder)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_descale_border);
+                    return 1;
+                }
+                continue;
+            }
+            int *int_target = nullptr;
+            float *float_target = nullptr;
+            bool *bool_target = nullptr;
+            if      (param_arg == _T("width"))         int_target = &vpp->descale.width;
+            else if (param_arg == _T("height"))        int_target = &vpp->descale.height;
+            else if (param_arg == _T("search_min"))    int_target = &vpp->descale.search_min;
+            else if (param_arg == _T("search_max"))    int_target = &vpp->descale.search_max;
+            else if (param_arg == _T("search_step"))   int_target = &vpp->descale.search_step;
+            else if (param_arg == _T("detect_frames")) int_target = &vpp->descale.detect_frames;
+            else if (param_arg == _T("b"))             float_target = &vpp->descale.b;
+            else if (param_arg == _T("c"))             float_target = &vpp->descale.c;
+            else if (param_arg == _T("src_left"))      float_target = &vpp->descale.src_left;
+            else if (param_arg == _T("src_top"))       float_target = &vpp->descale.src_top;
+            else if (param_arg == _T("src_width"))     float_target = &vpp->descale.src_width;
+            else if (param_arg == _T("src_height"))    float_target = &vpp->descale.src_height;
+            else if (param_arg == _T("auto"))          bool_target = &vpp->descale.autoDetect;
+            else if (param_arg == _T("show_scores"))   bool_target = &vpp->descale.show_scores;
+            if (int_target) {
+                try { *int_target = std::stoi(param_val); }
+                catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                continue;
+            }
+            if (float_target) {
+                try { *float_target = std::stof(param_val); }
+                catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                continue;
+            }
+            if (bool_target) {
+                bool b = false;
+                if (!cmd_string_to_bool(&b, param_val)) {
+                    *bool_target = b;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+            return 1;
+        }
+        if (vpp->descale.autoDetect) {
+            vpp->descale.kernel = VppDescaleKernel::Auto;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-anime4k-shader") && ENABLE_VPP_FILTER_ANIME4K) {
+        vpp->anime4k.enable = true;
+        // Whether strength= was given explicitly. The deblur default below is
+        // derived after the whole option string is parsed, so it cannot depend
+        // on the order the parameters happen to be written in.
+        bool anime4kStrengthGiven = false;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{
+            "enable", "mode", "scale", "strength", "chroma_resize", "chroma",
+            "darken", "thin",
+            "denoise", "denoise_intensity", "denoise_spatial", "denoise_curve", "denoise_hist_reg",
+            "prefilter_denoise", "clamp_highlights", "antiring",
+            "out_res", "resize" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos == std::string::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            auto param_arg = param.substr(0, pos);
+            auto param_val = param.substr(pos + 1);
+            param_arg = tolowercase(param_arg);
+            if (param_arg == _T("enable")) {
+                bool b = false;
+                if (!cmd_string_to_bool(&b, param_val)) {
+                    vpp->anime4k.enable = b;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("mode")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_mode, param_val.c_str(), &value)) {
+                    vpp->anime4k.mode = (VppAnime4kMode)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_mode);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("scale")) {
+                try {
+                    vpp->anime4k.scale = std::stoi(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("strength")) {
+                try {
+                    vpp->anime4k.strength = std::stof(param_val);
+                    anime4kStrengthGiven = true;
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("chroma_resize")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_chroma_resize, param_val.c_str(), &value)) {
+                    vpp->anime4k.chromaResize = (VppAnime4kChromaResize)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_chroma_resize);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("chroma")) {
+                bool b = false;
+                if (!cmd_string_to_bool(&b, param_val)) {
+                    vpp->anime4k.chroma = b;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("out_res")) {
+                auto xpos = param_val.find_first_of(_T("xX"));
+                int w = 0, h = 0;
+                bool ok = false;
+                if (xpos != tstring::npos) {
+                    try {
+                        w = std::stoi(param_val.substr(0, xpos));
+                        h = std::stoi(param_val.substr(xpos + 1));
+                        ok = true;
+                    } catch (...) {
+                        ok = false;
+                    }
+                }
+                // A negative value on ONE axis keeps the source aspect (magnitude =
+                // rounding step), matching --output-res (e.g. -2x1080 -> auto-even width).
+                // Both negative, or any zero, is invalid.
+                if (!ok || w == 0 || h == 0 || (w < 0 && h < 0)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                        _T("expected WxH; a negative value keeps aspect (e.g. -2x1080); both cannot be negative"));
+                    return 1;
+                }
+                vpp->anime4k.postResizeW = w;
+                vpp->anime4k.postResizeH = h;
+                continue;
+            }
+            if (param_arg == _T("resize")) {
+                int value = 0;
+                if (get_list_value(list_vpp_resize, param_val.c_str(), &value)) {
+                    vpp->anime4k.postResizeAlgo = (RGY_VPP_RESIZE_ALGO)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_resize);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("darken")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_darken, param_val.c_str(), &value)) {
+                    vpp->anime4k.darken = (VppAnime4kDarken)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_darken);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("thin")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_thin, param_val.c_str(), &value)) {
+                    vpp->anime4k.thin = (VppAnime4kThin)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_thin);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("denoise")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_denoise, param_val.c_str(), &value)) {
+                    vpp->anime4k.denoise = (VppAnime4kDenoise)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_denoise);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("denoise_intensity")) {
+                try {
+                    vpp->anime4k.denoiseIntensity = std::stof(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("denoise_spatial")) {
+                try {
+                    vpp->anime4k.denoiseSpatial = std::stof(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("denoise_curve")) {
+                try {
+                    vpp->anime4k.denoiseCurve = std::stof(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("denoise_hist_reg")) {
+                try {
+                    vpp->anime4k.denoiseHistReg = std::stof(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("prefilter_denoise")) {
+                int value = 0;
+                if (get_list_value(list_vpp_anime4k_denoise, param_val.c_str(), &value)) {
+                    vpp->anime4k.prefilterDenoise = (VppAnime4kDenoise)value;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_anime4k_denoise);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("clamp_highlights")) {
+                bool b = false;
+                if (!cmd_string_to_bool(&b, param_val)) {
+                    vpp->anime4k.clampHighlights = b;
+                } else {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            if (param_arg == _T("antiring")) {
+                try {
+                    vpp->anime4k.antiring = std::stof(param_val);
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                continue;
+            }
+            print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+            return 1;
+        }
+        // deblur uses REFINE_STRENGTH=1.0 in the reference shader while original
+        // uses 0.5. Applied here, once the final mode is known, so that
+        // strength=0.5,mode=ani4k_deblur keeps the 0.5 the user asked for.
+        if (vpp->anime4k.mode == VppAnime4kMode::Deblur && !anime4kStrengthGiven) {
+            vpp->anime4k.strength = 1.0f;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-onnx") && ENABLE_VPP_FILTER_ONNX) {
+        vpp->onnx.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{
+            "enable", "model", "modelfile", "provider", "device",
+#if ENCODER_NVENC
+            "interop", "prec",
+#endif
+            "precision",
+            "colormatrix", "colormatrix_out", "colorrange", "colorspace", "noise", "frames", "mask", "out_res", "resize"
+        };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->onnx.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("model") || param_arg == _T("modelfile")) {
+                    vpp->onnx.modelFile = param_val;
+                    continue;
+                }
+                if (param_arg == _T("provider")) {
+                    const tstring v = tolowercase(param_val);
+                    if (v == _T("auto") || v == _T("cuda") || v == _T("tensorrt") || v == _T("trt")) {
+                        vpp->onnx.provider = (v == _T("trt")) ? _T("tensorrt") : v;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("device")) {
+                    //OpenVINOのデバイス名は大文字 (GPU.0/GPU/CPU/AUTO/NPU) - 小文字入力も受け付ける
+                    vpp->onnx.device = touppercase(param_val);
+                    continue;
+                }
+#if ENCODER_NVENC
+                if (param_arg == _T("interop")) {
+                    const tstring v = tolowercase(param_val);
+                    if (v == _T("auto") || v == _T("ocl") || v == _T("host")) {
+                        vpp->onnx.interop = v;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+#endif
+                if (param_arg == _T("prec") || param_arg == _T("precision")) {
+                    const tstring v = tolowercase(param_val);
+                    if (v == _T("auto") || v == _T("fp16") || v == _T("f16") || v == _T("fp32") || v == _T("f32")) {
+                        vpp->onnx.precision = (v == _T("f16")) ? _T("fp16") : (v == _T("f32")) ? _T("fp32") : v;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("colormatrix")) {
+                    int value = 0;
+                    if (get_list_value(list_colormatrix, param_val.c_str(), &value)) {
+                        vpp->onnx.colormatrix = (CspMatrix)value;
+                    } else {
+                        const auto compatMatrix = tolowercase(param_val);
+                        // 互換性のため、公開済みの旧指定名だけは --vpp-onnx colormatrix で吸収する。
+                        if (compatMatrix == _T("bt601")) {
+                            vpp->onnx.colormatrix = RGY_MATRIX_ST170_M;
+                        } else if (compatMatrix == _T("bt2020")) {
+                            vpp->onnx.colormatrix = RGY_MATRIX_BT2020_NCL;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_colormatrix);
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+                if (param_arg == _T("colormatrix_out")) {
+                    int value = 0;
+                    if (get_list_value(list_colormatrix, param_val.c_str(), &value)) {
+                        vpp->onnx.colormatrixOut = (CspMatrix)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_colormatrix);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("colorrange")) {
+                    int value = 0;
+                    if (get_list_value(list_colorrange, param_val.c_str(), &value)) {
+                        vpp->onnx.colorrange = (CspColorRange)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_colorrange);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("colorspace")) {
+                    const auto v = check_str_list(option_name, param_arg, param_val, { _T("rgb"), _T("ycbcr") });
+                    if (!v) return 1;
+                    vpp->onnx.colorspace = *v;
+                    continue;
+                }
+                if (param_arg == _T("noise")) {
+                    try {
+                        vpp->onnx.noise = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("frames")) {
+                    try {
+                        vpp->onnx.frames = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->onnx.frames < 1 || (vpp->onnx.frames % 2) == 0) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("frames must be a positive odd number"));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mask")) {
+                    vpp->onnx.maskFile = param_val;
+                    continue;
+                }
+                if (param_arg == _T("out_res")) {
+                    auto xpos = param_val.find_first_of(_T("xX"));
+                    int w = 0, h = 0;
+                    bool ok = false;
+                    if (xpos != tstring::npos) {
+                        try {
+                            w = std::stoi(param_val.substr(0, xpos));
+                            h = std::stoi(param_val.substr(xpos + 1));
+                            ok = true;
+                        } catch (...) {
+                            ok = false;
+                        }
+                    }
+                    if (!ok || w == 0 || h == 0 || (w < 0 && h < 0)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("expected WxH; a negative value keeps aspect (e.g. -2x1080); both cannot be negative"));
+                        return 1;
+                    }
+                    vpp->onnx.postResizeW = w;
+                    vpp->onnx.postResizeH = h;
+                    continue;
+                }
+                if (param_arg == _T("resize")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_resize, param_val.c_str(), &value)) {
+                        vpp->onnx.postResizeAlgo = (RGY_VPP_RESIZE_ALGO)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_resize);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                if (tolowercase(param) == _T("list")) {
+                    vpp->onnxListModels = true;
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-onnx-model-dir") && ENABLE_VPP_FILTER_ONNX) {
+        i++;
+        vpp->onnxModelDir = tstring(strInput[i]);
+        return 0;
+    }
+    if (IS_OPTION("vpp-rife-ov") && ENABLE_VPP_FILTER_RIFE_OV) {
+        vpp->rife_ov.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "model", "device", "multi", "fps", "colormatrix", "colorrange" };
+        bool multiSpecified = false;
+        bool fpsSpecified = false;
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto name = tolowercase(param.substr(0, pos));
+            const auto value = param.substr(pos + 1);
+            if (name == _T("enable")) {
+                if (cmd_string_to_bool(&vpp->rife_ov.enable, value)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value);
+                    return 1;
+                }
+            } else if (name == _T("model")) {
+                vpp->rife_ov.modelFile = value;
+            } else if (name == _T("device")) {
+                vpp->rife_ov.device = touppercase(value);
+            } else if (name == _T("multi")) {
+                multiSpecified = true;
+                try {
+                    vpp->rife_ov.multi = std::stoi(value);
+                } catch (...) {
+                    vpp->rife_ov.multi = 0;
+                }
+                if (vpp->rife_ov.multi < 2) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value, _T("multi must be an integer >= 2"));
+                    return 1;
+                }
+            } else if (name == _T("fps")) {
+                fpsSpecified = true;
+                int fpsN = 0, fpsD = 0;
+                const auto parseInt = [](const tstring& str, int& result) {
+                    size_t parsed = 0;
+                    try {
+                        result = std::stoi(str, &parsed);
+                    } catch (...) {
+                        return false;
+                    }
+                    return parsed == str.size();
+                };
+                const auto slash = value.find(_T('/'));
+                if (slash != tstring::npos) {
+                    if (slash == 0 || slash + 1 >= value.size() || value.find(_T('/'), slash + 1) != tstring::npos
+                        || !parseInt(value.substr(0, slash), fpsN) || !parseInt(value.substr(slash + 1), fpsD)) {
+                        fpsN = 0;
+                        fpsD = 0;
+                    }
+                } else {
+                    double fpsValue = 0.0;
+                    size_t parsed = 0;
+                    try {
+                        fpsValue = std::stod(value, &parsed);
+                    } catch (...) {
+                        fpsValue = 0.0;
+                    }
+                    if (parsed == value.size() && std::isfinite(fpsValue) && fpsValue > 0.0
+                        && fpsValue <= (double)std::numeric_limits<int>::max() / 1000.0) {
+                        if (std::abs(fpsValue - 24000.0 / 1001.0) < 0.01) { fpsN = 24000; fpsD = 1001; }
+                        else if (std::abs(fpsValue - 30000.0 / 1001.0) < 0.01) { fpsN = 30000; fpsD = 1001; }
+                        else if (std::abs(fpsValue - 60000.0 / 1001.0) < 0.01) { fpsN = 60000; fpsD = 1001; }
+                        else if (std::abs(fpsValue - 120000.0 / 1001.0) < 0.01) { fpsN = 120000; fpsD = 1001; }
+                        else { fpsN = (int)(fpsValue * 1000.0 + 0.5); fpsD = 1000; }
+                    }
+                }
+                if (fpsN <= 0 || fpsD <= 0) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value,
+                        _T("fps must be a positive rate, given as a ratio or a decimal"));
+                    return 1;
+                }
+                vpp->rife_ov.fps = rgy_rational<int>(fpsN, fpsD);
+            } else if (name == _T("colormatrix")) {
+                const auto normalized = tolowercase(value);
+                if (normalized != _T("auto") && normalized != _T("bt601") && normalized != _T("bt709") && normalized != _T("bt2020")) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value);
+                    return 1;
+                }
+                vpp->rife_ov.colormatrix = normalized;
+            } else if (name == _T("colorrange")) {
+                const auto normalized = tolowercase(value);
+                if (normalized != _T("auto") && normalized != _T("tv") && normalized != _T("limited") && normalized != _T("pc") && normalized != _T("full")) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value);
+                    return 1;
+                }
+                vpp->rife_ov.colorrange = (normalized == _T("limited")) ? _T("tv") : (normalized == _T("full")) ? _T("pc") : normalized;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, name, paramList);
+                return 1;
+            }
+        }
+        if (multiSpecified && fpsSpecified) {
+            _ftprintf(stderr, _T("Warning: --vpp-rife-ov fps= overrides multi=.\n"));
+        }
+        return 0;
+    }
+    if ((IS_OPTION("vpp-onnx-deint") || IS_OPTION("vpp-vhs-restore")) && ENABLE_VPP_FILTER_ONNX_DEINT) {
+        const auto operation = IS_OPTION("vpp-vhs-restore") ? VppOnnxDeintOperation::VhsRestore : VppOnnxDeintOperation::Deinterlace;
+        // enable=falseの指定も含めて併記を拒否し、後の指定で他方の設定を流用しない。
+        if (vpp->onnxDeint.operation != VppOnnxDeintOperation::Unspecified && vpp->onnxDeint.operation != operation) {
+            _ftprintf(stderr, _T("--vpp-onnx-deintと--vpp-vhs-restoreは同時に指定できません。\n"));
+            return 1;
+        }
+        vpp->onnxDeint.operation = operation;
+        vpp->onnxDeint.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "model", "device", "precision", "mode", "colormatrix", "colorrange" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto name = tolowercase(param.substr(0, pos));
+            const auto value = param.substr(pos + 1);
+            if (name == _T("enable")) {
+                if (cmd_string_to_bool(&vpp->onnxDeint.enable, value)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value);
+                    return 1;
+                }
+            } else if (name == _T("model")) {
+                vpp->onnxDeint.modelFile = value;
+            } else if (name == _T("device")) {
+                vpp->onnxDeint.device = touppercase(value);
+            } else if (name == _T("precision")) {
+                const auto normalized = tolowercase(value);
+                if (normalized != _T("fp32") && normalized != _T("auto")) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value);
+                    return 1;
+                }
+                vpp->onnxDeint.precision = normalized;
+            } else if (name == _T("mode")) {
+                int mode = 0;
+                if (!get_list_value(list_vpp_onnx_deint_mode, value.c_str(), &mode)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value, list_vpp_onnx_deint_mode);
+                    return 1;
+                }
+                vpp->onnxDeint.mode = (VppOnnxDeintMode)mode;
+            } else if (name == _T("colormatrix")) {
+                int matrix = 0;
+                if (!get_list_value(list_colormatrix, value.c_str(), &matrix)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value, list_colormatrix);
+                    return 1;
+                }
+                vpp->onnxDeint.colormatrix = (CspMatrix)matrix;
+            } else if (name == _T("colorrange")) {
+                int range = 0;
+                if (!get_list_value(list_colorrange, value.c_str(), &range)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + name + _T("="), value, list_colorrange);
+                    return 1;
+                }
+                vpp->onnxDeint.colorrange = (CspColorRange)range;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, name, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-onnx-cache-dir")
+        && (ENABLE_VPP_FILTER_ONNX || ENABLE_VPP_FILTER_ONNX_DEINT)
+        && (ENABLE_OPENVINO || ENCODER_NVENC)) {
+        i++;
+        // autoは既定のキャッシュ先(ユーザーごとのフォルダ)を使う。helpの既定値と同じ指定を受け付ける
+        vpp->onnx.cacheDir = (_tcsicmp(strInput[i], _T("auto")) == 0) ? tstring() : tstring(strInput[i]);
+        return 0;
+    }
     if (IS_OPTION("vpp-denoise-dct") && ENABLE_VPP_FILTER_DENOISE_DCT) {
         vpp->dct.enable = true;
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
@@ -2846,7 +6550,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
         const auto paramList = std::vector<std::string>{
-            "sigma", "overlap", "block_size" };
+            "sigma", "sigma2", "sigma3", "sigma4", "step", "block_size" };
         for (const auto &param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
@@ -2867,6 +6571,33 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (param_arg == _T("sigma")) {
                     try {
                         vpp->dct.sigma = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma2")) {
+                    try {
+                        vpp->dct.sigma2 = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma3")) {
+                    try {
+                        vpp->dct.sigma3 = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma4")) {
+                    try {
+                        vpp->dct.sigma4 = std::stof(param_val);
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -3011,7 +6742,9 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
         const auto paramList = std::vector<std::string>{
-            "sigma", "amount", "block_size", "overlap",/*"overlap2",*/ "method", "temporal", "tbsize", "prec", "sigma_curve", "slocation"};
+            "sigma", "sigma2", "sigma3", "sigma4", "amount", "block_size", "overlap",/*"overlap2",*/ "method", "temporal",
+            "bt", "sharpen", "scutoff", "svr", "smin", "smax", "degrid", "signorm", "prec",
+            "tbsize", "sigma_curve", "slocation"};
         for (const auto &param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
@@ -3061,6 +6794,33 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     vpp->fft3d.sigma_curve = std::move(curve);
                     vpp->fft3d.sigma_curve_dfttest = (param_arg == _T("slocation"));
+                    continue;
+                }
+                if (param_arg == _T("sigma2")) {
+                    try {
+                        vpp->fft3d.sigma2 = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma3")) {
+                    try {
+                        vpp->fft3d.sigma3 = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma4")) {
+                    try {
+                        vpp->fft3d.sigma4 = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
                     continue;
                 }
                 if (param_arg == _T("amount")) {
@@ -3128,6 +6888,79 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         }
                         vpp->fft3d.tbsize = tb;
                     } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("bt")) {
+                    try {
+                        vpp->fft3d.bt = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sharpen")) {
+                    try {
+                        vpp->fft3d.sharpen = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("scutoff")) {
+                    try {
+                        vpp->fft3d.scutoff = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("svr")) {
+                    try {
+                        vpp->fft3d.svr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("smin")) {
+                    try {
+                        vpp->fft3d.smin = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("smax")) {
+                    try {
+                        vpp->fft3d.smax = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("degrid")) {
+                    try {
+                        vpp->fft3d.degrid = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("signorm")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->fft3d.signorm = b;
+                    } else {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
@@ -3281,13 +7114,438 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-degrain") && ENABLE_VPP_FILTER_DEGRAIN) {
+        VppDegrain parsedDegrain;
+        parsedDegrain.enable = true;
+        const auto apply_auto_preset = [](VppDegrain& target) {
+            target.preset = VppDegrainPreset::Auto;
+            target.mode = VppDegrainMode::Degrain;
+            target.stage = VppDegrainStage::TR2;
+            target.delta = 2;
+            target.search = 4;
+            target.thsad = 300;
+            target.thsadc = 150;
+            target.thscd1 = 1600;
+            target.thscd2 = 130;
+            target.pel = 1;
+            target.blksize = 16;
+            target.overlap = 8;
+            target.levels = 2;
+            target.chroma = true;
+            target.binomial = 0;
+            target.tvRange = true;
+        };
+        const auto apply_tr = [&](VppDegrain& target, const int tr, const tstring& param_arg, const tstring& param_val) {
+            if (tr != 1 && tr != 2) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr should be 1 or 2."));
+                return 1;
+            }
+            target.mode = VppDegrainMode::Degrain;
+            target.stage = (tr == 1) ? VppDegrainStage::TR1 : VppDegrainStage::TR2;
+            target.delta = tr;
+            return 0;
+        };
+        const auto set_degrain = [&](const VppDegrain& value) {
+            if (value.mode == VppDegrainMode::Analyze) {
+                auto parsed = value;
+                if (parsed.stage == VppDegrainStage::Auto) {
+                    parsed.stage = VppDegrainStage::TR1;
+                }
+                vpp->degrainAnalyze = parsed;
+            } else if (value.mode == VppDegrainMode::Degrain && value.stage == VppDegrainStage::TR1) {
+                vpp->degrainTR1 = value;
+            } else if (value.mode == VppDegrainMode::Degrain && value.stage == VppDegrainStage::TR2) {
+                vpp->degrainTR2 = value;
+            } else {
+                vpp->degrain = value;
+            }
+        };
+        int parsedTr = 0;
+        bool parsedOverlap = false;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            set_degrain(parsedDegrain);
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{
+            "enable", "preset", "mode", "stage", "tr", "blksize", "search", "thsad", "thsadc", "thscd1", "thscd2", "pel", "levels", "overlap", "delta", "tr0", "rep0", "search_refine",
+            "subpelinterp", "searchparam", "pelsearch", "search_early_sad", "spatial_early_sad",
+            "truemotion", "lambda", "lsad", "pnew", "plevel", "globalmotion", "dct", "useflag",
+            "mv_spatial_refine", "chroma", "binomial", "tv_range"
+        };
+        const auto parse_int = [&](int *dst, const tstring& param_arg, const tstring& param_val) {
+            try {
+                size_t idx = 0;
+                *dst = std::stoi(param_val, &idx);
+                if (idx != param_val.length()) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } catch (...) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            }
+            return 0;
+        };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedDegrain.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("preset")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_degrain_preset, param_val.c_str(), &value)) {
+                        parsedDegrain.preset = (VppDegrainPreset)value;
+                        if (parsedDegrain.preset == VppDegrainPreset::Auto) {
+                            apply_auto_preset(parsedDegrain);
+                        }
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_degrain_preset);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_degrain_mode, param_val.c_str(), &value)) {
+                        parsedDegrain.mode = (VppDegrainMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_degrain_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("stage")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_degrain_stage, param_val.c_str(), &value)) {
+                        parsedDegrain.stage = (VppDegrainStage)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_degrain_stage);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr")) {
+                    int value = 0;
+                    if (parse_int(&value, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (apply_tr(parsedDegrain, value, param_arg, param_val)) {
+                        return 1;
+                    }
+                    parsedTr = value;
+                    continue;
+                }
+                if (param_arg == _T("blksize")) {
+                    if (parse_int(&parsedDegrain.blksize, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search")) {
+                    if (parse_int(&parsedDegrain.search, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thsad")) {
+                    if (parse_int(&parsedDegrain.thsad, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thsadc")) {
+                    if (parse_int(&parsedDegrain.thsadc, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thscd1")) {
+                    if (parse_int(&parsedDegrain.thscd1, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thscd2")) {
+                    if (parse_int(&parsedDegrain.thscd2, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("pel")) {
+                    if (parse_int(&parsedDegrain.pel, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("levels")) {
+                    if (parse_int(&parsedDegrain.levels, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("overlap")) {
+                    if (parse_int(&parsedDegrain.overlap, param_arg, param_val)) {
+                        return 1;
+                    }
+                    parsedOverlap = true;
+                    continue;
+                }
+                if (param_arg == _T("delta")) {
+                    if (parse_int(&parsedDegrain.delta, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tr0")) {
+                    if (parse_int(&parsedDegrain.tr0, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedDegrain.tr0 < 0 || parsedDegrain.tr0 > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("tr0 should be 0, 1, or 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rep0")) {
+                    if (parse_int(&parsedDegrain.rep0, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedDegrain.rep0 < 0 || parsedDegrain.rep0 > 7) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("rep0 should be 0 - 7."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_refine")) {
+                    if (parse_int(&parsedDegrain.searchRefine, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedDegrain.searchRefine < 0 || parsedDegrain.searchRefine > 3) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("search_refine should be 0 - 3."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("subpelinterp")) {
+                    if (parse_int(&parsedDegrain.subpelInterp, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedDegrain.subpelInterp < 0 || parsedDegrain.subpelInterp > 2) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("subpelinterp should be 0, 1, or 2."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("searchparam")) {
+                    if (parse_int(&parsedDegrain.searchParam, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("pelsearch")) {
+                    if (parse_int(&parsedDegrain.pelSearch, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_early_sad")) {
+                    if (parse_degrain_search_early_sad(&parsedDegrain.searchEarlySad, param_val, false)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("search_early_sad should be off or -1 - 65535."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("spatial_early_sad")) {
+                    if (parse_degrain_search_early_sad(&parsedDegrain.spatialEarlySad, param_val, false)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("spatial_early_sad should be off or -1 - 65535."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("truemotion")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedDegrain.trueMotion = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("lambda")) {
+                    if (parse_int(&parsedDegrain.lambda, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("lsad")) {
+                    if (parse_int(&parsedDegrain.lsad, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("pnew")) {
+                    if (parse_int(&parsedDegrain.pnew, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("plevel")) {
+                    if (parse_int(&parsedDegrain.plevel, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("globalmotion")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedDegrain.globalMotion = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedDegrain.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("binomial")) {
+                    if (tolowercase(param_val) == _T("auto")) {
+                        parsedDegrain.binomial = -1;
+                    } else {
+                        bool b = false;
+                        if (!cmd_string_to_bool(&b, param_val)) {
+                            parsedDegrain.binomial = b ? 1 : 0;
+                        } else {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("binomial should be true, false, or auto."));
+                            return 1;
+                        }
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mv_spatial_refine")) {
+                    if (tolowercase(param_val) == _T("auto")) {
+                        parsedDegrain.mvSpatialRefine = -1;
+                    } else if (parse_int(&parsedDegrain.mvSpatialRefine, param_arg, param_val)) {
+                        return 1;
+                    }
+                    if (parsedDegrain.mvSpatialRefine < -1) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("mv_spatial_refine should be auto, -1, or greater."));
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("tv_range")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        parsedDegrain.tvRange = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("dct")) {
+                    if (parse_int(&parsedDegrain.dct, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("useflag")) {
+                    if (parse_int(&parsedDegrain.useFlag, param_arg, param_val)) {
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        if (parsedTr > 0) {
+            const auto expectedStage = (parsedTr == 1) ? VppDegrainStage::TR1 : VppDegrainStage::TR2;
+            if (parsedDegrain.mode != VppDegrainMode::Degrain
+                || parsedDegrain.stage != expectedStage
+                || parsedDegrain.delta != parsedTr) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" tr="), strsprintf(_T("%d"), parsedTr),
+                    _T("tr requires matching mode=degrain, stage, and delta."));
+                return 1;
+            }
+        }
+        if (parsedDegrain.preset == VppDegrainPreset::Auto) {
+            if (!parsedOverlap) {
+                parsedDegrain.overlap = parsedDegrain.blksize / 2;
+            }
+            const auto print_auto_error = [&](const TCHAR *message) {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" preset=auto"), _T(""), message);
+            };
+            if (parsedDegrain.mode != VppDegrainMode::Degrain
+                || (parsedDegrain.stage != VppDegrainStage::TR1 && parsedDegrain.stage != VppDegrainStage::TR2)
+                || (parsedDegrain.delta != 1 && parsedDegrain.delta != 2)) {
+                print_auto_error(_T("Auto preset supports only tr=1/2 degrain output."));
+                return 1;
+            }
+            if ((parsedDegrain.stage == VppDegrainStage::TR1) != (parsedDegrain.delta == 1)) {
+                print_auto_error(_T("Auto preset requires stage and delta to match tr=1/2."));
+                return 1;
+            }
+            if (parsedDegrain.search != 4) {
+                print_auto_error(_T("Auto preset requires search=4."));
+                return 1;
+            }
+            if (parsedDegrain.levels != 2) {
+                print_auto_error(_T("Auto preset requires levels=2."));
+                return 1;
+            }
+            if (parsedDegrain.blksize != 8 && parsedDegrain.blksize != 16 && parsedDegrain.blksize != 32) {
+                print_auto_error(_T("Auto preset supports blksize=8, 16, or 32."));
+                return 1;
+            }
+            if (parsedDegrain.overlap != parsedDegrain.blksize / 2) {
+                print_auto_error(_T("Auto preset requires overlap=blksize/2."));
+                return 1;
+            }
+            if (parsedDegrain.pel != 1 && parsedDegrain.pel != 2) {
+                print_auto_error(_T("Auto preset supports pel=1 or 2."));
+                return 1;
+            }
+            if (!parsedDegrain.tvRange) {
+                print_auto_error(_T("Auto preset requires tv_range=true for the search reference."));
+                return 1;
+            }
+        }
+        set_degrain(parsedDegrain);
+        return 0;
+    }
     if (IS_OPTION("vpp-msmooth") && ENABLE_VPP_FILTER_MSMOOTH) {
         vpp->msmooth.enable = true;
         if (i+1 >= nArgNum || strInput[i+1][0] == _T('-')) {
             return 0;
         }
         i++;
-        const auto paramList = std::vector<std::string>{ "strength", "threshold", "highq", "mask" };
+        const auto paramList = std::vector<std::string>{ "strength", "threshold", "threshold_c", "highq", "mask" };
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
@@ -3316,6 +7574,15 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (param_arg == _T("threshold")) {
                     try {
                         vpp->msmooth.threshold = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("threshold_c")) {
+                    try {
+                        vpp->msmooth.threshold_c = std::stof(param_val);
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -3510,7 +7777,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         i++;
         const auto paramList = std::vector<std::string>{
             "shader", "res", "width", "height", "csp", "chromaloc", "colorsystem", "transfer", "resampler",
-            "radius", "clamp", "taper", "blur", "antiring", "linear", "sigmoid", "sigmoid_center", "sigmoid_slope"
+            "radius", "clamp", "taper", "blur", "antiring", "linear", "sigmoid", "sigmoid_center", "sigmoid_slope", "custom"
         };
         for (const auto &param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
@@ -3697,7 +7964,16 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
-                shader.params.push_back(std::make_pair(param_arg, param_val));
+                if (param_arg == _T("custom")) {
+                    auto eqpos = param_val.find_first_of(_T("="));
+                    if (eqpos == tstring::npos) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" custom="), param_val);
+                        return 1;
+                    }
+                    shader.custom_params.push_back(std::make_pair(param_val.substr(0, eqpos), param_val.substr(eqpos + 1)));
+                    continue;
+                }
+                shader.params.push_back(std::make_pair(param.substr(0, pos), param_val));
                 continue;
             } else {
                 print_cmd_error_unknown_opt_param(option_name, param, paramList);
@@ -3753,6 +8029,701 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (param_arg == _T("threshold")) {
                     try {
                         vpp->unsharp.threshold = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-vinverse") && ENABLE_VPP_FILTER_VINVERSE) {
+        vpp->vinverse.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "sstr", "amnt", "scl", "thr", "chroma" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->vinverse.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_vinverse_mode, param_val.c_str(), &value)) {
+                        vpp->vinverse.mode = (VppVinverseMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_vinverse_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->vinverse.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sstr")) {
+                    try {
+                        vpp->vinverse.sstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("amnt")) {
+                    try {
+                        vpp->vinverse.amnt = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("scl")) {
+                    try {
+                        vpp->vinverse.scl = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thr")) {
+                    try {
+                        vpp->vinverse.thr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-chromashift") && ENABLE_VPP_FILTER_CHROMASHIFT) {
+        vpp->chromashift.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "x", "y", "show", "auto", "auto_detect", "auto_frames", "auto_min_pairs" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->chromashift.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("x")) {
+                    try {
+                        vpp->chromashift.x = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("y")) {
+                    try {
+                        vpp->chromashift.y = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("show")) {
+                    const auto show = tolowercase(param_val);
+                    if (show == _T("normal") || show == _T("none") || show == _T("0")) {
+                        vpp->chromashift.show = 0;
+                    } else if (show == _T("laplacian") || show == _T("lap") || show == _T("1")) {
+                        vpp->chromashift.show = 1;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("auto") || param_arg == _T("auto_detect")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->chromashift.auto_detect = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("auto_frames")) {
+                    try {
+                        vpp->chromashift.auto_frames = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("auto_min_pairs")) {
+                    try {
+                        vpp->chromashift.auto_min_pairs = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-deblock") && ENABLE_VPP_FILTER_DEBLOCK) {
+        vpp->deblock.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "qp", "alpha", "beta", "chroma", "grid" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->deblock.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("qp")) {
+                    try {
+                        vpp->deblock.qp = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("alpha")) {
+                    try {
+                        vpp->deblock.alpha = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("beta")) {
+                    try {
+                        vpp->deblock.beta = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("grid")) {
+                    static const CX_DESC deblock_grid_list[] = {
+                        { _T("4"), 4 }, { _T("8"), 8 },
+                        { _T("h264"), 4 }, { _T("avc"), 4 },
+                        { _T("mpeg2"), 8 }, { _T("mpeg4"), 8 },
+                        { NULL, 0 }
+                    };
+                    int v = 0;
+                    if (!get_list_value(deblock_grid_list, param_val.c_str(), &v)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, deblock_grid_list);
+                        return 1;
+                    }
+                    vpp->deblock.grid = v;
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->deblock.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-deflicker") && ENABLE_VPP_FILTER_DEFLICKER) {
+        vpp->deflicker.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "strength", "damping", "scene_threshold", "frames", "predictor", "chroma" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->deflicker.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("strength")) {
+                    try {
+                        vpp->deflicker.strength = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("damping")) {
+                    try {
+                        vpp->deflicker.damping = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("scene_threshold")) {
+                    try {
+                        vpp->deflicker.scene_threshold = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("frames")) {
+                    try {
+                        vpp->deflicker.frames = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("predictor")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->deflicker.predictor = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->deflicker.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-autolevels") && ENABLE_VPP_FILTER_AUTOLEVELS) {
+        auto settings = vpp->autolevels;
+        settings.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            vpp->autolevels = settings;
+            return 0;
+        }
+        i++;
+        double ignore = -1.0;
+        bool hasIgnoreLow = false;
+        bool hasIgnoreHigh = false;
+        const auto paramList = std::vector<std::string>{
+            "enable", "autolevel", "autogamma", "gamma", "midpoint", "gammax", "gammin",
+            "radius", "scene_thresh", "sc2_thresh", "sc2_perc", "ignore", "ignore_low", "ignore_high",
+            "border", "border_l", "border_r", "border_t", "border_b", "min_range",
+            "input_low", "input_high", "output_low", "output_high"
+        };
+        const struct {
+            const TCHAR *name;
+            bool *value;
+        } boolParams[] = {
+            { _T("enable"), &settings.enable },
+            { _T("autolevel"), &settings.autolevel },
+            { _T("autogamma"), &settings.autogamma },
+        };
+        const struct {
+            const TCHAR *name;
+            int *value;
+            int min;
+            int max;
+        } intParams[] = {
+            { _T("radius"), &settings.radius, 0, std::numeric_limits<int>::max() - 2 },
+            { _T("scene_thresh"), &settings.scene_thresh, 0, 255 },
+            { _T("sc2_thresh"), &settings.sc2_thresh, 0, 256 },
+            { _T("border"), &settings.border, 0, std::numeric_limits<int>::max() },
+            { _T("border_l"), &settings.border_l, 0, std::numeric_limits<int>::max() },
+            { _T("border_r"), &settings.border_r, 0, std::numeric_limits<int>::max() },
+            { _T("border_t"), &settings.border_t, 0, std::numeric_limits<int>::max() },
+            { _T("border_b"), &settings.border_b, 0, std::numeric_limits<int>::max() },
+            { _T("min_range"), &settings.min_range, 0, 128 },
+            { _T("input_low"), &settings.input_low, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("input_high"), &settings.input_high, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("output_low"), &settings.output_low, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+            { _T("output_high"), &settings.output_high, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, 255 },
+        };
+        const struct {
+            const TCHAR *name;
+            double *value;
+            double min;
+            double max;
+        } floatParams[] = {
+            { _T("gamma"), &settings.gamma, 0.0, std::numeric_limits<double>::max() },
+            { _T("midpoint"), &settings.midpoint, 0.0, 1.0 },
+            { _T("gammax"), &settings.gammax, 1.0, 10.0 },
+            { _T("gammin"), &settings.gammin, 0.1, 1.0 },
+            { _T("sc2_perc"), &settings.sc2_perc, 0.0, 100.0 },
+            { _T("ignore"), &ignore, 0.0, 0.45 },
+            { _T("ignore_low"), &settings.ignore_low, 0.0, 0.45 },
+            { _T("ignore_high"), &settings.ignore_high, 0.0, 0.45 },
+        };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            const auto pos = param.find(_T('='));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            const auto invalidValue = [&]() {
+                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                return 1;
+            };
+            const auto matchesName = [&](const auto &entry) { return param_arg == entry.name; };
+            try {
+                size_t parsed = 0;
+                if (const auto entry = std::find_if(std::begin(boolParams), std::end(boolParams), matchesName);
+                    entry != std::end(boolParams)) {
+                    if (cmd_string_to_bool(entry->value, param_val)) {
+                        return invalidValue();
+                    }
+                } else if (const auto entryInt = std::find_if(std::begin(intParams), std::end(intParams), matchesName);
+                    entryInt != std::end(intParams)) {
+                    const auto value = std::stoi(param_val, &parsed);
+                    if (parsed != param_val.size() || value < entryInt->min || value > entryInt->max
+                        || (entryInt->value == &settings.min_range && value > 0 && value < 64)) {
+                        return invalidValue();
+                    }
+                    *entryInt->value = value;
+                } else if (const auto entryFloat = std::find_if(std::begin(floatParams), std::end(floatParams), matchesName);
+                    entryFloat != std::end(floatParams)) {
+                    const auto value = std::stod(param_val, &parsed);
+                    if (parsed != param_val.size() || !std::isfinite(value) || value < entryFloat->min || value > entryFloat->max
+                        || (entryFloat->value == &settings.gamma && value == 0.0)
+                        || (entryFloat->value == &settings.midpoint && (value == 0.0 || value == 1.0))
+                        || (entryFloat->value == &settings.sc2_perc && value == 100.0)) {
+                        return invalidValue();
+                    }
+                    *entryFloat->value = value;
+                    hasIgnoreLow |= entryFloat->value == &settings.ignore_low;
+                    hasIgnoreHigh |= entryFloat->value == &settings.ignore_high;
+                } else {
+                    print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                    return 1;
+                }
+            } catch (const std::exception &) {
+                return invalidValue();
+            }
+        }
+        if (ignore >= 0.0) {
+            if (!hasIgnoreLow) {
+                settings.ignore_low = ignore;
+            }
+            if (!hasIgnoreHigh) {
+                settings.ignore_high = ignore;
+            }
+        }
+        if (settings.input_low >= 0 && settings.input_high >= 0 && settings.input_low >= settings.input_high) {
+            print_cmd_error_invalid_value(tstring(option_name) + _T(" input_high="),
+                strsprintf(_T("%d (must exceed input_low)"), settings.input_high));
+            return 1;
+        }
+        vpp->autolevels = settings;
+        return 0;
+    }
+    if (IS_OPTION("vpp-stab") && ENABLE_VPP_FILTER_STAB) {
+        vpp->stab.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "strength", "damping", "trust", "trust_threshold", "max_shift", "border" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->stab.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("strength")) {
+                    try {
+                        vpp->stab.strength = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("damping")) {
+                    try {
+                        vpp->stab.damping = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("trust") || param_arg == _T("trust_threshold")) {
+                    try {
+                        vpp->stab.trust_threshold = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("max_shift")) {
+                    try {
+                        vpp->stab.max_shift = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("border")) {
+                    const auto value = tolowercase(param_val);
+                    if (value == _T("black")) {
+                        vpp->stab.border = VPP_STAB_BORDER_BLACK;
+                    } else if (value == _T("clamp")) {
+                        vpp->stab.border = VPP_STAB_BORDER_CLAMP;
+                    } else if (value == _T("mirror")) {
+                        vpp->stab.border = VPP_STAB_BORDER_MIRROR;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val,
+                            _T("Supported values: black, clamp, mirror."));
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-colorfix") && ENABLE_VPP_FILTER_COLORFIX) {
+        vpp->colorfix.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "space", "matrix", "white", "black", "white_r", "white_g", "white_b", "black_r", "black_g", "black_b", "frames", "strength", "variance_threshold", "temperature" };
+        auto parse_color = [&](const tstring& value, int& r, int& g, int& b) {
+            auto v = tolowercase(value);
+            if (v.size() == 7 && v[0] == _T('#')) {
+                v = v.substr(1);
+            }
+            if (v.size() == 6 && v.find_first_not_of(_T("0123456789abcdef")) == tstring::npos) {
+                const int rgb = std::stoi(v, nullptr, 16);
+                r = (rgb >> 16) & 0xff;
+                g = (rgb >> 8) & 0xff;
+                b = rgb & 0xff;
+                return true;
+            }
+            const auto values = split(value, _T(":"));
+            if (values.size() == 3) {
+                try {
+                    r = std::stoi(values[0]);
+                    g = std::stoi(values[1]);
+                    b = std::stoi(values[2]);
+                } catch (...) {
+                    return false;
+                }
+                return 0 <= r && r <= 255 && 0 <= g && g <= 255 && 0 <= b && b <= 255;
+            }
+            return false;
+        };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->colorfix.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    const auto mode = tolowercase(param_val);
+                    if (mode == _T("manual") || mode == _T("0")) {
+                        vpp->colorfix.mode = VPP_COLORFIX_MODE_MANUAL;
+                    } else if (mode == _T("auto") || mode == _T("1")) {
+                        vpp->colorfix.mode = VPP_COLORFIX_MODE_AUTO;
+                    } else if (mode == _T("gray") || mode == _T("grayworld") || mode == _T("2")) {
+                        vpp->colorfix.mode = VPP_COLORFIX_MODE_GRAY;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("space")) {
+                    const auto space = tolowercase(param_val);
+                    if (space == _T("auto") || space == _T("0")) {
+                        vpp->colorfix.space = VPP_COLORFIX_SPACE_AUTO;
+                    } else if (space == _T("rgb") || space == _T("1")) {
+                        vpp->colorfix.space = VPP_COLORFIX_SPACE_RGB;
+                    } else if (space == _T("yuv") || space == _T("2")) {
+                        vpp->colorfix.space = VPP_COLORFIX_SPACE_YUV;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("matrix")) {
+                    const auto matrix = tolowercase(param_val);
+                    if (matrix == _T("auto") || matrix == _T("0")) {
+                        vpp->colorfix.matrix = VPP_COLORFIX_MATRIX_AUTO;
+                    } else if (matrix == _T("bt601") || matrix == _T("601") || matrix == _T("1")) {
+                        vpp->colorfix.matrix = VPP_COLORFIX_MATRIX_BT601;
+                    } else if (matrix == _T("bt709") || matrix == _T("709") || matrix == _T("2")) {
+                        vpp->colorfix.matrix = VPP_COLORFIX_MATRIX_BT709;
+                    } else if (matrix == _T("bt2020") || matrix == _T("2020") || matrix == _T("3")) {
+                        vpp->colorfix.matrix = VPP_COLORFIX_MATRIX_BT2020;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("white")) {
+                    if (!parse_color(param_val, vpp->colorfix.whiteR, vpp->colorfix.whiteG, vpp->colorfix.whiteB)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("black")) {
+                    if (!parse_color(param_val, vpp->colorfix.blackR, vpp->colorfix.blackG, vpp->colorfix.blackB)) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("white_r") || param_arg == _T("white_g") || param_arg == _T("white_b")
+                    || param_arg == _T("black_r") || param_arg == _T("black_g") || param_arg == _T("black_b")
+                    || param_arg == _T("frames") || param_arg == _T("temperature")) {
+                    try {
+                        size_t idx = 0;
+                        const auto value = std::stoi(param_val, &idx);
+                        if (idx != param_val.length()
+                            || (param_arg == _T("temperature") && value != FILTER_DEFAULT_COLORFIX_TEMPERATURE
+                                && (value < FILTER_MIN_COLORFIX_TEMPERATURE || value > FILTER_MAX_COLORFIX_TEMPERATURE))) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        if (param_arg == _T("white_r")) vpp->colorfix.whiteR = value;
+                        if (param_arg == _T("white_g")) vpp->colorfix.whiteG = value;
+                        if (param_arg == _T("white_b")) vpp->colorfix.whiteB = value;
+                        if (param_arg == _T("black_r")) vpp->colorfix.blackR = value;
+                        if (param_arg == _T("black_g")) vpp->colorfix.blackG = value;
+                        if (param_arg == _T("black_b")) vpp->colorfix.blackB = value;
+                        if (param_arg == _T("frames"))  vpp->colorfix.frames = value;
+                        if (param_arg == _T("temperature")) vpp->colorfix.temperature = value;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("strength")) {
+                    try {
+                        vpp->colorfix.strength = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("variance_threshold")) {
+                    try {
+                        vpp->colorfix.varianceThreshold = std::stof(param_val);
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -3830,13 +8801,677 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-dehalo") && ENABLE_VPP_FILTER_DEHALO) {
+        vpp->dehalo.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "rx", "ry", "darkstr", "brightstr", "lowsens", "highsens", "ss", "search_rade", "search_radi" };
+        bool searchRadeSet = false;
+        bool searchRadiSet = false;
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->dehalo.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_dehalo_mode, param_val.c_str(), &value)) {
+                        vpp->dehalo.mode = (VppDehaloMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_dehalo_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rx")) {
+                    try {
+                        vpp->dehalo.rx = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ry")) {
+                    try {
+                        vpp->dehalo.ry = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("darkstr")) {
+                    try {
+                        vpp->dehalo.darkstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("brightstr")) {
+                    try {
+                        vpp->dehalo.brightstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("lowsens")) {
+                    try {
+                        vpp->dehalo.lowsens = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("highsens")) {
+                    try {
+                        vpp->dehalo.highsens = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ss")) {
+                    try {
+                        vpp->dehalo.ss = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_rade")) {
+                    try {
+                        vpp->dehalo.searchRade = (tolowercase(param_val) == _T("auto")) ? FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO : std::stoi(param_val);
+                        searchRadeSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_radi")) {
+                    try {
+                        vpp->dehalo.searchRadi = (tolowercase(param_val) == _T("auto")) ? FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO : std::stoi(param_val);
+                        searchRadiSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        if (searchRadeSet && !searchRadiSet) {
+            vpp->dehalo.searchRadi = vpp->dehalo.searchRade;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-finedehalo") && ENABLE_VPP_FILTER_FINEDEHALO) {
+        vpp->finedehalo.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "rx", "ry", "darkstr", "brightstr", "lowsens", "highsens", "ss", "search_rade", "search_radi", "thmi", "thma", "thlimi", "thlima", "showmask", "excl", "edgeproc", "edge" };
+        bool searchRadeSet = false;
+        bool searchRadiSet = false;
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->finedehalo.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_dehalo_mode, param_val.c_str(), &value)) {
+                        vpp->finedehalo.mode = (VppDehaloMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_dehalo_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("rx")) {
+                    try {
+                        vpp->finedehalo.rx = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ry")) {
+                    try {
+                        vpp->finedehalo.ry = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("darkstr")) {
+                    try {
+                        vpp->finedehalo.darkstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("brightstr")) {
+                    try {
+                        vpp->finedehalo.brightstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("lowsens")) {
+                    try {
+                        vpp->finedehalo.lowsens = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("highsens")) {
+                    try {
+                        vpp->finedehalo.highsens = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ss")) {
+                    try {
+                        vpp->finedehalo.ss = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_rade")) {
+                    try {
+                        vpp->finedehalo.searchRade = (tolowercase(param_val) == _T("auto")) ? FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO : std::stoi(param_val);
+                        searchRadeSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("search_radi")) {
+                    try {
+                        vpp->finedehalo.searchRadi = (tolowercase(param_val) == _T("auto")) ? FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO : std::stoi(param_val);
+                        searchRadiSet = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thmi")) {
+                    try {
+                        vpp->finedehalo.thmi = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thma")) {
+                    try {
+                        vpp->finedehalo.thma = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thlimi")) {
+                    try {
+                        vpp->finedehalo.thlimi = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("thlima")) {
+                    try {
+                        vpp->finedehalo.thlima = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("showmask")) {
+                    try {
+                        vpp->finedehalo.showmask = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("excl")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->finedehalo.excl = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("edgeproc")) {
+                    try {
+                        vpp->finedehalo.edgeproc = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("edge")) {
+                    const auto edge = check_str_list(option_name, param_arg, param_val,
+                        { _T("prewitt"), _T("sobel"), _T("scharr"), _T("kirsch"), _T("laplacian") });
+                    if (!edge) return 1;
+                    vpp->finedehalo.edge = *edge;
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        if (searchRadeSet && !searchRadiSet) {
+            vpp->finedehalo.searchRadi = vpp->finedehalo.searchRade;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-guidedfilter") && ENABLE_VPP_FILTER_GUIDEDFILTER) {
+        vpp->guidedfilter.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "radius", "eps", "chroma" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            if (param_arg == _T("enable")) {
+                bool value = false;
+                if (cmd_string_to_bool(&value, param_val)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                vpp->guidedfilter.enable = value;
+            } else if (param_arg == _T("radius")) {
+                try {
+                    size_t parsed = 0;
+                    vpp->guidedfilter.radius = std::stoi(param_val, &parsed);
+                    if (parsed != param_val.length()) {
+                        throw std::invalid_argument("trailing characters");
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } else if (param_arg == _T("eps")) {
+                try {
+                    size_t parsed = 0;
+                    vpp->guidedfilter.eps = std::stof(param_val, &parsed);
+                    if (parsed != param_val.length() || !std::isfinite(vpp->guidedfilter.eps)) {
+                        throw std::invalid_argument("invalid float");
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } else if (param_arg == _T("chroma")) {
+                bool value = false;
+                if (cmd_string_to_bool(&value, param_val)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                vpp->guidedfilter.chroma = value;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-clahe") && ENABLE_VPP_FILTER_CLAHE) {
+        vpp->clahe.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "tiles_x", "tiles_y", "slope" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto param_arg = tolowercase(param.substr(0, pos));
+            const auto param_val = param.substr(pos + 1);
+            if (param_arg == _T("enable")) {
+                bool value = false;
+                if (cmd_string_to_bool(&value, param_val)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+                vpp->clahe.enable = value;
+            } else if (param_arg == _T("tiles_x") || param_arg == _T("tiles_y")) {
+                try {
+                    size_t parsed = 0;
+                    const int value = std::stoi(param_val, &parsed);
+                    if (parsed != param_val.length()) {
+                        throw std::invalid_argument("trailing characters");
+                    }
+                    if (param_arg == _T("tiles_x")) {
+                        vpp->clahe.tiles_x = value;
+                    } else {
+                        vpp->clahe.tiles_y = value;
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } else if (param_arg == _T("slope")) {
+                try {
+                    size_t parsed = 0;
+                    vpp->clahe.slope = std::stof(param_val, &parsed);
+                    if (parsed != param_val.length() || !std::isfinite(vpp->clahe.slope)) {
+                        throw std::invalid_argument("invalid float");
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                    return 1;
+                }
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-dehaze") && ENABLE_VPP_FILTER_DEHAZE) {
+        vpp->dehaze.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "patch_radius", "omega", "t_floor", "atm_light" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            const auto pos = param.find_first_of(_T("="));
+            if (pos == tstring::npos) {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+            const auto paramArg = tolowercase(param.substr(0, pos));
+            const auto paramValue = param.substr(pos + 1);
+            if (paramArg == _T("enable")) {
+                bool value = false;
+                if (cmd_string_to_bool(&value, paramValue)) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + paramArg + _T("="), paramValue);
+                    return 1;
+                }
+                vpp->dehaze.enable = value;
+            } else if (paramArg == _T("patch_radius")) {
+                try {
+                    size_t parsed = 0;
+                    vpp->dehaze.patch_radius = std::stoi(paramValue, &parsed);
+                    if (parsed != paramValue.length()) {
+                        throw std::invalid_argument("trailing characters");
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + paramArg + _T("="), paramValue);
+                    return 1;
+                }
+            } else if (paramArg == _T("omega") || paramArg == _T("t_floor") || paramArg == _T("atm_light")) {
+                float value = 0.0f;
+                try {
+                    size_t parsed = 0;
+                    value = std::stof(paramValue, &parsed);
+                    if (parsed != paramValue.length() || !std::isfinite(value)) {
+                        throw std::invalid_argument("invalid float");
+                    }
+                } catch (...) {
+                    print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + paramArg + _T("="), paramValue);
+                    return 1;
+                }
+                if (paramArg == _T("omega")) {
+                    vpp->dehaze.omega = value;
+                } else if (paramArg == _T("t_floor")) {
+                    vpp->dehaze.t_floor = value;
+                } else {
+                    vpp->dehaze.atm_light = value;
+                }
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, paramArg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-hqdering") && ENABLE_VPP_FILTER_HQDERING) {
+        vpp->dering.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "mrad", "mthr", "sigma", "showmask", "protect", "edge" , "thr", "elast", "darkthr", "minp", "msmooth", "drrep", "sharp", "planes" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->dering.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mrad")) {
+                    try {
+                        vpp->dering.mrad = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mthr")) {
+                    try {
+                        vpp->dering.mthr = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sigma")) {
+                    try {
+                        vpp->dering.sigma = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("showmask")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->dering.showmask = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("protect")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->dering.protect = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("edge")) {
+                    const auto edge = check_str_list(option_name, param_arg, param_val,
+                        { _T("log"), _T("sobel"), _T("prewitt"), _T("scharr"), _T("kirsch"), _T("laplacian") });
+                    if (!edge) return 1;
+                    vpp->dering.edge = *edge;
+                    continue;
+                }
+                if (param_arg == _T("thr")) {
+                    try {
+                        vpp->dering.thr = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("darkthr")) {
+                    try {
+                        vpp->dering.darkthr = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("minp")) {
+                    try {
+                        vpp->dering.minp = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("msmooth")) {
+                    try {
+                        vpp->dering.msmooth = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("drrep")) {
+                    try {
+                        vpp->dering.drrep = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sharp")) {
+                    try {
+                        vpp->dering.sharp = std::stoi(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("planes")) {
+                    vpp->dering.planes = { false, false, false };
+                    if (param_val == _T("all")) {
+                        vpp->dering.planes = { true, true, true };
+                    } else {
+                        for (const auto& plane : split(param_val, _T(":"))) {
+                            if      (plane == _T("y")) vpp->dering.planes[0] = true;
+                            else if (plane == _T("u")) vpp->dering.planes[1] = true;
+                            else if (plane == _T("v")) vpp->dering.planes[2] = true;
+                            else {
+                                print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, _T("Supported values: all, or \":\"-separated list of y, u, v (e.g. y:u:v)."));
+                                return 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (param_arg == _T("elast")) {
+                    try {
+                        vpp->dering.elast = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
     if (IS_OPTION("vpp-msharpen") && ENABLE_VPP_FILTER_MSHARPEN) {
         vpp->msharpen.enable = true;
         if (i+1 >= nArgNum || strInput[i+1][0] == _T('-')) {
             return 0;
         }
         i++;
-        const auto paramList = std::vector<std::string>{ "strength", "threshold", "highq", "mask" };
+        const auto paramList = std::vector<std::string>{ "strength", "threshold", "slope", "luma_limit", "block_protect", "highq", "mask" };
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
@@ -3871,6 +9506,33 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
+                if (param_arg == _T("slope")) {
+                    try {
+                        vpp->msharpen.slope = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("luma_limit")) {
+                    try {
+                        vpp->msharpen.luma_limit = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("block_protect")) {
+                    try {
+                        vpp->msharpen.block_protect = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 if (param_arg == _T("highq")) {
                     bool b = false;
                     if (!cmd_string_to_bool(&b, param_val)) {
@@ -3897,13 +9559,73 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         return 0;
     }
+    if (IS_OPTION("vpp-cas") && ENABLE_VPP_FILTER_CAS) {
+        vpp->cas.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "sharpness", "chroma", "hdr" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = tolowercase(param.substr(0, pos));
+                auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->cas.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sharpness")) {
+                    try {
+                        vpp->cas.sharpness = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("chroma")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->cas.chroma = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("hdr")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->cas.hdr = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
     if (IS_OPTION("vpp-warpsharp") && ENABLE_VPP_FILTER_WARPSHARP) {
         vpp->warpsharp.enable = true;
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
             return 0;
         }
         i++;
-        const auto paramList = std::vector<std::string>{ "threshold", "blur", "type", "depth", "chroma" };
+        const auto paramList = std::vector<std::string>{ "threshold", "blur", "type", "depth", "chroma", "depth_min", "depth_max", "edge_thr", "gamma" };
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
@@ -3965,6 +9687,135 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
+                if (param_arg == _T("depth_min")) {
+                    try {
+                        vpp->warpsharp.depth_min = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("depth_max")) {
+                    try {
+                        vpp->warpsharp.depth_max = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("edge_thr")) {
+                    try {
+                        vpp->warpsharp.edge_thr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("gamma")) {
+                    try {
+                        vpp->warpsharp.gamma = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-detailsharpen") && ENABLE_VPP_FILTER_DETAILSHARPEN) {
+        vpp->detailsharpen.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "enable", "z", "sstr", "power", "ldmp", "mode", "med" };
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->detailsharpen.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("z")) {
+                    try {
+                        vpp->detailsharpen.z = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("sstr")) {
+                    try {
+                        vpp->detailsharpen.sstr = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("power")) {
+                    try {
+                        vpp->detailsharpen.power = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("ldmp")) {
+                    try {
+                        vpp->detailsharpen.ldmp = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    try {
+                        size_t parsed = 0;
+                        vpp->detailsharpen.mode = std::stoi(param_val, &parsed);
+                        if (parsed != param_val.length()) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    if (vpp->detailsharpen.mode != 0 && vpp->detailsharpen.mode != 1) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("med")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->detailsharpen.med = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
                 return 1;
             }
@@ -3979,7 +9830,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
 
-        const auto paramList = std::vector<std::string>{ "r", "g", "b", "m", "red", "green", "blue", "master", "all", "preset" };
+        const auto paramList = std::vector<std::string>{ "r", "g", "b", "m", "red", "green", "blue", "master", "all", "preset", "interp" };
 
         for (const auto& param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
@@ -4014,7 +9865,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     continue;
                 }
                 if (param_arg == _T("all")) {
-                    vpp->curves.prm.m = param_val;
+                    vpp->curves.all = param_val;
                     continue;
                 }
                 if (param_arg == _T("preset")) {
@@ -4023,6 +9874,83 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                         vpp->curves.preset = (VppCurvesPreset)value;
                     } else {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_curves_preset);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("interp")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_curves_interp, param_val.c_str(), &value)) {
+                        vpp->curves.interp = (VppCurvesInterp)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_curves_interp);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (IS_OPTION("vpp-softlight") && ENABLE_VPP_FILTER_SOFTLIGHT) {
+        vpp->softlight.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+
+        const auto paramList = std::vector<std::string>{ "enable", "mode", "formula", "skipblack" };
+
+        for (const auto& param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->softlight.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("mode")) {
+                    int value = 0;
+                    param_val = tolowercase(param_val);
+                    if (get_list_value(list_vpp_softlight_mode, param_val.c_str(), &value)) {
+                        vpp->softlight.mode = (VppSoftLightMode)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_softlight_mode);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("formula")) {
+                    int value = 0;
+                    param_val = tolowercase(param_val);
+                    if (get_list_value(list_vpp_softlight_formula, param_val.c_str(), &value)) {
+                        vpp->softlight.formula = (VppSoftLightFormula)value;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_softlight_formula);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("skipblack")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->softlight.skipblack = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
                     continue;
@@ -4044,11 +9972,13 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         }
         i++;
 
-        auto paramList = std::vector<std::string>{ "contrast", "brightness", "gamma", "saturation", "swapuv", "hue" };
+        auto paramList = std::vector<std::string>{ "contrast", "brightness", "gamma", "saturation", "vibrance", "swapuv", "hue", "coring", "start_hue", "end_hue" };
         for (auto& channel : { "y", "cb", "cr", "r", "g", "b" }) {
-            paramList.push_back(std::string(channel) + "offset");
-            paramList.push_back(std::string(channel) + "gain");
-            paramList.push_back(std::string(channel) + "gamma");
+            paramList.push_back(std::string(channel) + "_offset");
+            paramList.push_back(std::string(channel) + "_gain");
+        }
+        for (auto& channel : { "r", "g", "b" }) { // gammaに対応するのは r, g, b のみ
+            paramList.push_back(std::string(channel) + "_gamma");
         }
 
         for (const auto& param : split(strInput[i], _T(","))) {
@@ -4103,6 +10033,22 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     }
                     continue;
                 }
+                if (param_arg == _T("vibrance")) {
+                    try {
+                        size_t idx = 0;
+                        vpp->tweak.vibrance = std::stof(param_val, &idx);
+                        if (idx != param_val.length() || !std::isfinite(vpp->tweak.vibrance)
+                            || vpp->tweak.vibrance < FILTER_MIN_TWEAK_VIBRANCE
+                            || vpp->tweak.vibrance > FILTER_MAX_TWEAK_VIBRANCE) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 if (param_arg == _T("hue")) {
                     try {
                         vpp->tweak.hue = std::stof(param_val);
@@ -4117,6 +10063,34 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (!cmd_string_to_bool(&b, param_val)) {
                         vpp->tweak.swapuv = b;
                     } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("coring")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->tweak.coring = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("start_hue")) {
+                    try {
+                        vpp->tweak.startHue = std::stof(param_val);
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("end_hue")) {
+                    try {
+                        vpp->tweak.endHue = std::stof(param_val);
+                    } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
                     }
@@ -4169,13 +10143,17 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                             return 1;
                         }
                         continue;
-                    }   
+                    }
                 }
                 print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
                 return 1;
             } else {
                 if (param == _T("swapuv")) {
                     vpp->tweak.swapuv = true;
+                    continue;
+                }
+                if (param == _T("coring")) {
+                    vpp->tweak.coring = true;
                     continue;
                 }
                 print_cmd_error_unknown_opt_param(option_name, param, paramList);
@@ -4233,6 +10211,137 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         } else {
             print_cmd_error_invalid_value(option_name, strInput[i], list_vpp_mirroring);
             return 1;
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-v360")) {
+        vpp->v360.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "in", "out", "yaw", "pitch", "roll", "in_hfov", "h_fov", "w", "h" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) { vpp->v360.enable = b; }
+                    else { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("in")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_v360_proj, param_val.c_str(), &value)) { vpp->v360.in_proj = value; }
+                    else { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_v360_proj); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("out")) {
+                    int value = 0;
+                    if (get_list_value(list_vpp_v360_proj, param_val.c_str(), &value)) { vpp->v360.out_proj = value; }
+                    else { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_v360_proj); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("yaw")) {
+                    try { vpp->v360.yaw = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("pitch")) {
+                    try { vpp->v360.pitch = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("roll")) {
+                    try { vpp->v360.roll = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("h_fov")) {
+                    try { vpp->v360.out_hfov = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("in_hfov")) {
+                    try { vpp->v360.in_hfov = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("w")) {
+                    try { vpp->v360.w = std::stoi(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("h")) {
+                    try { vpp->v360.h = std::stoi(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (IS_OPTION("vpp-lenscorrection")) {
+        vpp->lenscorrection.enable = true;
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+            return 0;
+        }
+        i++;
+        const auto paramList = std::vector<std::string>{ "k1", "k2", "cx", "cy", "vignette" };
+        for (const auto &param : split(strInput[i], _T(","))) {
+            auto pos = param.find_first_of(_T("="));
+            if (pos != std::string::npos) {
+                auto param_arg = param.substr(0, pos);
+                auto param_val = param.substr(pos + 1);
+                param_arg = tolowercase(param_arg);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        vpp->lenscorrection.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("k1")) {
+                    try { vpp->lenscorrection.k1 = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("k2")) {
+                    try { vpp->lenscorrection.k2 = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("cx")) {
+                    try { vpp->lenscorrection.cx = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("cy")) {
+                    try { vpp->lenscorrection.cy = std::stof(param_val); } catch (...) { print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val); return 1; }
+                    continue;
+                }
+                if (param_arg == _T("vignette")) {
+                    try {
+                        size_t idx = 0;
+                        vpp->lenscorrection.vignette = std::stof(param_val, &idx);
+                        if (idx != param_val.length() || !std::isfinite(vpp->lenscorrection.vignette)
+                            || vpp->lenscorrection.vignette < -1.0f || vpp->lenscorrection.vignette > 4.0f) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                print_cmd_error_unknown_opt_param(option_name, param_arg, paramList);
+                return 1;
+            } else {
+                print_cmd_error_unknown_opt_param(option_name, param, paramList);
+                return 1;
+            }
         }
         return 0;
     }
@@ -4477,7 +10586,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         i++;
 
         const auto paramList = std::vector<std::string>{
-            "iterations", "threshold", "radius", "thre_cb",
+            "iterations", "threshold", "radius",
             "grain_y", "grain_c", "dither", "lut_size" };
 
         for (const auto& param : split(strInput[i], _T(","))) {
@@ -4546,7 +10655,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                     if (get_list_value(list_vpp_libplacebo_deband_dither_mode, param_val.c_str(), &value)) {
                         vpp->libplacebo_deband.dither = (VppLibplaceboDebandDitherMode)value;
                     } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_ass_shaping);
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_vpp_libplacebo_deband_dither_mode);
                         return 1;
                     }
                     continue;
@@ -5021,7 +11130,7 @@ int parse_one_input_option(const TCHAR *option_name, const TCHAR *strInput[], in
     if (IS_OPTION("avsw")) {
 #if ENABLE_AVSW_READER
         input->type = RGY_INPUT_FMT_AVSW;
-        if (i + 1 <= nArgNum && strInput[i+1][0] != _T('-')) {
+        if (i + 1 < nArgNum && strInput[i+1][0] != _T('-')) {
             i++;
             inprm->avswDecoder = strInput[i];
         }
@@ -5388,10 +11497,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         i++;
         int ret = 0;
         int hh = 0, mm = 0;
-        float sec = 0.0f;
-        if (   3 != (ret = _stscanf_s(strInput[i], _T("%d:%d:%f"),    &hh, &mm, &sec))
-            && 2 != (ret = _stscanf_s(strInput[i],    _T("%d:%f"),         &mm, &sec))
-            && 1 != (ret = _stscanf_s(strInput[i],       _T("%f"),              &sec))) {
+        double sec = 0.0;
+        if (   3 != (ret = _stscanf_s(strInput[i], _T("%d:%d:%lf"),    &hh, &mm, &sec))
+            && 2 != (ret = _stscanf_s(strInput[i],    _T("%d:%lf"),         &mm, &sec))
+            && 1 != (ret = _stscanf_s(strInput[i],       _T("%lf"),              &sec))) {
             print_cmd_error_invalid_value(option_name, strInput[i]);
             return 1;
         }
@@ -5417,7 +11526,7 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         if (seekTo) {
             common->seekToSec = sec + mm * 60;
         } else {
-            common->seekSec = sec + mm * 60;
+            common->seekSec = sec + (double)mm * 60.0;
         }
         return 0;
     }
@@ -5454,8 +11563,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                         src.format = channel.substr(option_split + 1);
                         continue;
                     } else if (channel.substr(0, option_split) == _T("input_opt")) {
-                        src.inputOpt.push_back(std::make_pair<tstring, tstring>(tstring(channel.substr(option_split + 1)), tstring(channel_select_list[ichannel + 1])));
-                        ichannel++;
+                        if (ichannel + 1 < channel_select_list.size()) {
+                            src.inputOpt.push_back(std::make_pair<tstring, tstring>(tstring(channel.substr(option_split + 1)), tstring(channel_select_list[ichannel + 1])));
+                            ichannel++;
+                        }
                         continue;
                     }
                 }
@@ -5555,6 +11666,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     }
+    if (IS_OPTION("y4m-timestamp")) {
+        common->y4mTimestamp = true;
+        return 0;
+    }
     if (IS_OPTION("input-format")) {
         if (i+1 < nArgNum && strInput[i+1][0] != _T('-')) {
             i++;
@@ -5565,12 +11680,15 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     }
-    auto set_audio_prm = [&](std::function<void(AudioSelect *pAudioSelect, int trackId, const TCHAR *prmstr)> func_set) {
+    // allowNoValue: 値が省略された場合に func_set へ nullptr を渡してよいかどうか
+    auto set_audio_prm = [&](std::function<void(AudioSelect *pAudioSelect, int trackId, const TCHAR *prmstr)> func_set, const bool allowNoValue = false) {
         const TCHAR *ptr = nullptr;
         const TCHAR *ptrDelim = nullptr;
         int trackId = 0;
         std::string lang;
         std::string selectCodec;
+        std::vector<int> excludeTrackIDs;
+        bool invalidTrackSelector = false;
         if (i+1 < nArgNum) {
             int test_val = 0;
             if ((strInput[i+1][0] != _T('-') || (_stscanf_s(strInput[i+1], _T("%d"), &test_val) == 1 && test_val < 0)) && strInput[i+1][0] != _T('\0')) {
@@ -5584,15 +11702,38 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                     trackId = std::stoi(temp);
                 } catch (...) {
                     auto tempc = tchar_to_string(temp);
-                    if (rgy_lang_exist(tempc)) {
-                        trackId = TRACK_SELECT_BY_LANG;
-                        lang = tempc;
+                    const bool excludeLang = !tempc.empty() && tempc[0] == '!';
+                    auto langCode = excludeLang ? tempc.substr(1) : tempc;
+                    if (excludeLang) {
+                        langCode = str_replace(langCode, ",!", ",");
+                    }
+                    const auto langList = split(langCode, ",");
+                    if (std::all_of(langList.begin(), langList.end(), [](const auto& lang) { return rgy_lang_exist(lang); })) {
+                        trackId = excludeLang ? TRACK_SELECT_BY_LANG_EXCLUDE : TRACK_SELECT_BY_LANG;
+                        lang = langCode;
+                    } else if (parseTrackExclusion(tempc, excludeTrackIDs)) {
+                        trackId = TRACK_SELECT_BY_TRACK_EXCLUDE;
                     } else if (avcodec_exists_audio(tempc)) {
                         trackId = TRACK_SELECT_BY_CODEC;
                         selectCodec = tempc;
+                    } else if (excludeLang) {
+                        invalidTrackSelector = true;
                     }
                 }
             }
+        }
+        if (invalidTrackSelector) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        if ((trackId == TRACK_SELECT_BY_TRACK_EXCLUDE && getAudioTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0)
+            || (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && getAudioTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0)) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
+        if (ptr == nullptr && !allowNoValue) {
+            print_cmd_error_invalid_value(option_name, tstring(), _T("value not specified"));
+            return 1;
         }
         AudioSelect *pAudioSelect = nullptr;
         int audioIdx = getAudioTrackIdx(common, trackId, lang, selectCodec);
@@ -5615,7 +11756,14 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         } else {
             pAudioSelect = common->ppAudioSelectList[audioIdx];
         }
-        pAudioSelect->lang = lang;
+        if (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && !pAudioSelect->lang.empty()) {
+            pAudioSelect->lang += "," + lang;
+        } else {
+            pAudioSelect->lang = lang;
+        }
+        if (trackId == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+            mergeTrackExclusions(pAudioSelect->excludeTrackIDs, excludeTrackIDs);
+        }
         func_set(pAudioSelect, trackId, ptr);
         if (trackId == 0) {
             for (int itrack = 0; itrack < common->nAudioSelectCount; itrack++) {
@@ -5632,12 +11780,15 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     };
-    auto set_sub_prm = [&](std::function<void(SubtitleSelect *pSubSelect, int trackId, const TCHAR *prmstr)> func_set) {
+    // allowNoValue: 値が省略された場合に func_set へ nullptr を渡してよいかどうか
+    auto set_sub_prm = [&](std::function<void(SubtitleSelect *pSubSelect, int trackId, const TCHAR *prmstr)> func_set, const bool allowNoValue = false) {
         const TCHAR *ptr = nullptr;
         const TCHAR *ptrDelim = nullptr;
         int trackId = 0;
         std::string lang;
         std::string selectCodec;
+        std::vector<int> excludeTrackIDs;
+        bool invalidTrackSelector = false;
         if (i+1 < nArgNum) {
             if (strInput[i+1][0] != _T('-') && strInput[i+1][0] != _T('\0')) {
                 i++;
@@ -5650,15 +11801,38 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                     trackId = std::stoi(temp);
                 } catch (...) {
                     auto tempc = tchar_to_string(temp);
-                    if (rgy_lang_exist(tempc)) {
-                        trackId = TRACK_SELECT_BY_LANG;
-                        lang = tempc;
+                    const bool excludeLang = !tempc.empty() && tempc[0] == '!';
+                    auto langCode = excludeLang ? tempc.substr(1) : tempc;
+                    if (excludeLang) {
+                        langCode = str_replace(langCode, ",!", ",");
+                    }
+                    const auto langList = split(langCode, ",");
+                    if (std::all_of(langList.begin(), langList.end(), [](const auto& lang) { return rgy_lang_exist(lang); })) {
+                        trackId = excludeLang ? TRACK_SELECT_BY_LANG_EXCLUDE : TRACK_SELECT_BY_LANG;
+                        lang = langCode;
+                    } else if (parseTrackExclusion(tempc, excludeTrackIDs)) {
+                        trackId = TRACK_SELECT_BY_TRACK_EXCLUDE;
                     } else if (avcodec_exists_subtitle(tempc)) {
                         trackId = TRACK_SELECT_BY_CODEC;
                         selectCodec = tempc;
+                    } else if (excludeLang) {
+                        invalidTrackSelector = true;
                     }
                 }
             }
+        }
+        if (invalidTrackSelector) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        if ((trackId == TRACK_SELECT_BY_TRACK_EXCLUDE && getSubTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0)
+            || (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && getSubTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0)) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
+        if (ptr == nullptr && !allowNoValue) {
+            print_cmd_error_invalid_value(option_name, tstring(), _T("value not specified"));
+            return 1;
         }
         SubtitleSelect *pSubSelect = nullptr;
         int subIdx = getSubTrackIdx(common, trackId, lang, selectCodec);
@@ -5681,7 +11855,14 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         } else {
             pSubSelect = common->ppSubtitleSelectList[subIdx];
         }
-        pSubSelect->lang = lang;
+        if (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && !pSubSelect->lang.empty()) {
+            pSubSelect->lang += "," + lang;
+        } else {
+            pSubSelect->lang = lang;
+        }
+        if (trackId == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+            mergeTrackExclusions(pSubSelect->excludeTrackIDs, excludeTrackIDs);
+        }
         func_set(pSubSelect, trackId, ptr);
         if (trackId == 0) {
             for (int itrack = 0; itrack < common->nSubtitleSelectCount; itrack++) {
@@ -5698,12 +11879,15 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     };
-    auto set_data_prm = [&](std::function<void(DataSelect *pSelect, int trackId, const TCHAR *prmstr)> func_set) {
+    // allowNoValue: 値が省略された場合に func_set へ nullptr を渡してよいかどうか
+    auto set_data_prm = [&](std::function<void(DataSelect *pSelect, int trackId, const TCHAR *prmstr)> func_set, const bool allowNoValue = false) {
         const TCHAR *ptr = nullptr;
         const TCHAR *ptrDelim = nullptr;
         int trackId = 0;
         std::string lang;
         std::string selectCodec;
+        std::vector<int> excludeTrackIDs;
+        bool invalidTrackSelector = false;
         if (i + 1 < nArgNum) {
             if (strInput[i + 1][0] != _T('-') && strInput[i + 1][0] != _T('\0')) {
                 i++;
@@ -5716,15 +11900,38 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                     trackId = std::stoi(temp);
                 } catch (...) {
                     auto tempc = tchar_to_string(temp);
-                    if (rgy_lang_exist(tempc)) {
-                        trackId = TRACK_SELECT_BY_LANG;
-                        lang = tempc;
+                    const bool excludeLang = !tempc.empty() && tempc[0] == '!';
+                    auto langCode = excludeLang ? tempc.substr(1) : tempc;
+                    if (excludeLang) {
+                        langCode = str_replace(langCode, ",!", ",");
+                    }
+                    const auto langList = split(langCode, ",");
+                    if (std::all_of(langList.begin(), langList.end(), [](const auto& lang) { return rgy_lang_exist(lang); })) {
+                        trackId = excludeLang ? TRACK_SELECT_BY_LANG_EXCLUDE : TRACK_SELECT_BY_LANG;
+                        lang = langCode;
+                    } else if (parseTrackExclusion(tempc, excludeTrackIDs)) {
+                        trackId = TRACK_SELECT_BY_TRACK_EXCLUDE;
                     } else if (avcodec_exists_data(tempc)) {
                         trackId = TRACK_SELECT_BY_CODEC;
                         selectCodec = tempc;
+                    } else if (excludeLang) {
+                        invalidTrackSelector = true;
                     }
                 }
             }
+        }
+        if (invalidTrackSelector) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        if ((trackId == TRACK_SELECT_BY_TRACK_EXCLUDE && getDataTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0)
+            || (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && getDataTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0)) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
+        if (ptr == nullptr && !allowNoValue) {
+            print_cmd_error_invalid_value(option_name, tstring(), _T("value not specified"));
+            return 1;
         }
         DataSelect *pSelect = nullptr;
         int dataIdx = getDataTrackIdx(common, trackId, lang, selectCodec);
@@ -5747,7 +11954,14 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         } else {
             pSelect = common->ppDataSelectList[dataIdx];
         }
-        pSelect->lang = lang;
+        if (trackId == TRACK_SELECT_BY_LANG_EXCLUDE && !pSelect->lang.empty()) {
+            pSelect->lang += "," + lang;
+        } else {
+            pSelect->lang = lang;
+        }
+        if (trackId == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+            mergeTrackExclusions(pSelect->excludeTrackIDs, excludeTrackIDs);
+        }
         func_set(pSelect, trackId, ptr);
         if (trackId == 0) {
             for (int itrack = 0; itrack < common->nDataSelectCount; itrack++) {
@@ -5768,14 +11982,24 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         common->AVMuxTarget |= (RGY_MUX_VIDEO | RGY_MUX_AUDIO);
         using trackID_Lang = std::pair<int, std::string>;
         std::set<trackID_Lang> trackSet; //重複しないよう、setを使う
+        std::string excludeLangs;
+        std::vector<int> excludeTrackIDs;
         if (i+1 < nArgNum && (strInput[i+1][0] != _T('-') && strInput[i+1][0] != _T('\0'))) {
             i++;
             auto trackListStr = split(strInput[i], _T(","));
             for (auto str : trackListStr) {
                 int iTrack = 0;
                 if (1 != _stscanf(str.c_str(), _T("%d"), &iTrack) || iTrack < 1) {
-                    if (rgy_lang_exist(tchar_to_string(str))) {
-                        trackSet.insert(std::make_pair(TRACK_SELECT_BY_LANG, tchar_to_string(str)));
+                    const auto strTrack = tchar_to_string(str);
+                    const bool excludeLang = !strTrack.empty() && strTrack[0] == '!';
+                    const auto langCode = excludeLang ? strTrack.substr(1) : strTrack;
+                    if (rgy_lang_exist(langCode)) {
+                        if (excludeLang) {
+                            excludeLangs += (excludeLangs.empty() ? "" : ",") + langCode;
+                        } else {
+                            trackSet.insert(std::make_pair(TRACK_SELECT_BY_LANG, langCode));
+                        }
+                    } else if (parseTrackExclusion(strTrack, excludeTrackIDs)) {
                     } else if (avcodec_exists_audio(tchar_to_string(str))) {
                         trackSet.insert(std::make_pair(TRACK_SELECT_BY_CODEC, tchar_to_string(str)));
                     } else {
@@ -5789,6 +12013,20 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         } else {
             trackSet.insert(std::make_pair(0, ""));
         }
+        if (!excludeLangs.empty()) {
+            trackSet.insert(std::make_pair(TRACK_SELECT_BY_LANG_EXCLUDE, excludeLangs));
+        }
+        if (!excludeTrackIDs.empty()) {
+            if (!excludeLangs.empty() || getAudioTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0) {
+                print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+                return 1;
+            }
+            trackSet.insert(std::make_pair(TRACK_SELECT_BY_TRACK_EXCLUDE, ""));
+        }
+        if (!excludeLangs.empty() && getAudioTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
 
         for (auto it = trackSet.begin(); it != trackSet.end(); it++) {
             AudioSelect *pAudioSelect = nullptr;
@@ -5800,6 +12038,9 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                 pAudioSelect = common->ppAudioSelectList[audioIdx];
             }
             pAudioSelect->lang = it->second;
+            if (it->first == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+                mergeTrackExclusions(pAudioSelect->excludeTrackIDs, excludeTrackIDs);
+            }
             pAudioSelect->encCodec = RGY_AVCODEC_COPY;
 
             if (audioIdx < 0) {
@@ -5832,7 +12073,7 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                     }
                 }
             }
-        });
+        }, true /*値省略時は自動選択とするため許可する*/);
         if (ret) {
             print_cmd_error_invalid_value(option_name, strInput[i]);
             return ret;
@@ -6088,6 +12329,8 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         const auto paramList = std::vector<std::string>{ "asdata" };
         using trackID_Lang = std::pair<int, std::string>;
         std::map<trackID_Lang, SubtitleSelect> trackSet; //重複しないように
+        std::string excludeLangs;
+        std::vector<int> excludeTrackIDs;
         if (i+1 < nArgNum && (strInput[i+1][0] != _T('-') && strInput[i+1][0] != _T('\0'))) {
             i++;
             auto trackListStr = split(strInput[i], _T(","));
@@ -6099,19 +12342,29 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                         trackSet[track].trackID = iTrack;
                         trackSet[track].encCodec = RGY_AVCODEC_COPY;
                         trackSet[track].asdata = true;
-                    } else if (rgy_lang_exist(tchar_to_string(str))) {
-                        auto track = std::make_pair(TRACK_SELECT_BY_LANG, tchar_to_string(str));
-                        trackSet[track].trackID = TRACK_SELECT_BY_LANG;
-                        trackSet[track].encCodec = RGY_AVCODEC_COPY;
-                        trackSet[track].lang = tchar_to_string(str);
-                    } else if (avcodec_exists(tchar_to_string(str), AVMEDIA_TYPE_SUBTITLE)) {
-                        auto track = std::make_pair(TRACK_SELECT_BY_CODEC, tchar_to_string(str));
-                        trackSet[track].trackID = TRACK_SELECT_BY_CODEC;
-                        trackSet[track].encCodec = RGY_AVCODEC_COPY;
-                        trackSet[track].selectCodec = tchar_to_string(str);
                     } else {
-                        print_cmd_error_unknown_opt_param(option_name, str, paramList);
-                        return 1;
+                        const auto strTrack = tchar_to_string(str);
+                        const bool excludeLang = !strTrack.empty() && strTrack[0] == '!';
+                        const auto langCode = excludeLang ? strTrack.substr(1) : strTrack;
+                        if (rgy_lang_exist(langCode)) {
+                            if (excludeLang) {
+                                excludeLangs += (excludeLangs.empty() ? "" : ",") + langCode;
+                            } else {
+                                auto track = std::make_pair(TRACK_SELECT_BY_LANG, langCode);
+                                trackSet[track].trackID = track.first;
+                                trackSet[track].encCodec = RGY_AVCODEC_COPY;
+                                trackSet[track].lang = langCode;
+                            }
+                        } else if (parseTrackExclusion(strTrack, excludeTrackIDs)) {
+                        } else if (avcodec_exists(strTrack, AVMEDIA_TYPE_SUBTITLE)) {
+                            auto track = std::make_pair(TRACK_SELECT_BY_CODEC, strTrack);
+                            trackSet[track].trackID = TRACK_SELECT_BY_CODEC;
+                            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+                            trackSet[track].selectCodec = strTrack;
+                        } else {
+                            print_cmd_error_unknown_opt_param(option_name, str, paramList);
+                            return 1;
+                        }
                     }
                 } else {
                     auto track = std::make_pair(iTrack, "");
@@ -6128,6 +12381,26 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
             trackSet[track].trackID = 0;
             trackSet[track].encCodec = RGY_AVCODEC_COPY;
         }
+        if (!excludeLangs.empty()) {
+            auto track = std::make_pair(TRACK_SELECT_BY_LANG_EXCLUDE, excludeLangs);
+            trackSet[track].trackID = TRACK_SELECT_BY_LANG_EXCLUDE;
+            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+            trackSet[track].lang = excludeLangs;
+        }
+        if (!excludeTrackIDs.empty()) {
+            if (!excludeLangs.empty() || getSubTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0) {
+                print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+                return 1;
+            }
+            auto track = std::make_pair(TRACK_SELECT_BY_TRACK_EXCLUDE, "");
+            trackSet[track].trackID = TRACK_SELECT_BY_TRACK_EXCLUDE;
+            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+            trackSet[track].excludeTrackIDs = excludeTrackIDs;
+        }
+        if (!excludeLangs.empty() && getSubTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
 
         for (auto it = trackSet.begin(); it != trackSet.end(); it++) {
             auto& track = it->first;
@@ -6138,7 +12411,13 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
             } else {
                 pSubtitleSelect = common->ppSubtitleSelectList[subIdx];
             }
-            pSubtitleSelect[0] = it->second;
+            if (track.first == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+                mergeTrackExclusions(pSubtitleSelect->excludeTrackIDs, it->second.excludeTrackIDs);
+                pSubtitleSelect->trackID = track.first;
+                pSubtitleSelect->encCodec = it->second.encCodec;
+            } else {
+                pSubtitleSelect[0] = it->second;
+            }
 
             if (subIdx < 0) {
                 subIdx = common->nSubtitleSelectCount;
@@ -6151,7 +12430,7 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         return 0;
     }
     if (IS_OPTION("sub-codec")) {
-        common->AVMuxTarget |= (RGY_MUX_VIDEO | RGY_MUX_AUDIO);
+        common->AVMuxTarget |= (RGY_MUX_VIDEO | RGY_MUX_SUBTITLE);
         auto ret = set_sub_prm([](SubtitleSelect *pSubSelect, int trackId, const TCHAR *prmstr) {
             if (trackId != 0 || pSubSelect->encCodec.length() == 0) {
                 if (prmstr == nullptr) {
@@ -6169,7 +12448,7 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                     }
                 }
             }
-        });
+        }, true /*値省略時は自動選択とするため許可する*/);
         if (ret) {
             print_cmd_error_invalid_value(option_name, strInput[i]);
             return ret;
@@ -6236,8 +12515,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
                         src.format = channel.substr(option_split + 1);
                         continue;
                     } else if (channel.substr(0, option_split) == _T("input_opt")) {
-                        src.inputOpt.push_back(std::make_pair<tstring, tstring>(tstring(channel.substr(option_split + 1)), tstring(channel_select_list[ichannel + 1])));
-                        ichannel++;
+                        if (ichannel + 1 < channel_select_list.size()) {
+                            src.inputOpt.push_back(std::make_pair<tstring, tstring>(tstring(channel.substr(option_split + 1)), tstring(channel_select_list[ichannel + 1])));
+                            ichannel++;
+                        }
                         continue;
                     }
                 }
@@ -6281,21 +12562,31 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         common->AVMuxTarget |= (RGY_MUX_VIDEO | RGY_MUX_SUBTITLE);
         using trackID_Lang = std::pair<int, std::string>;
         std::map<trackID_Lang, DataSelect> trackSet; //重複しないように
+        std::string excludeLangs;
+        std::vector<int> excludeTrackIDs;
         if (i+1 < nArgNum && (strInput[i+1][0] != _T('-') && strInput[i+1][0] != _T('\0'))) {
             i++;
             auto trackListStr = split(strInput[i], _T(","));
             for (auto str : trackListStr) {
                 int iTrack = 0;
                 if (1 != _stscanf(str.c_str(), _T("%d"), &iTrack) || iTrack < 1) {
-                    if (rgy_lang_exist(tchar_to_string(str))) {
-                        auto track = std::make_pair(TRACK_SELECT_BY_LANG, tchar_to_string(str));
-                        trackSet[track].trackID = TRACK_SELECT_BY_LANG;
-                        trackSet[track].lang = tchar_to_string(str);
-                        trackSet[track].encCodec = RGY_AVCODEC_COPY;
-                    } else if (avcodec_exists(tchar_to_string(str), AVMEDIA_TYPE_DATA)) {
-                        auto track = std::make_pair(TRACK_SELECT_BY_CODEC, tchar_to_string(str));
+                    const auto strTrack = tchar_to_string(str);
+                    const bool excludeLang = !strTrack.empty() && strTrack[0] == '!';
+                    const auto langCode = excludeLang ? strTrack.substr(1) : strTrack;
+                    if (rgy_lang_exist(langCode)) {
+                        if (excludeLang) {
+                            excludeLangs += (excludeLangs.empty() ? "" : ",") + langCode;
+                        } else {
+                            auto track = std::make_pair(TRACK_SELECT_BY_LANG, langCode);
+                            trackSet[track].trackID = TRACK_SELECT_BY_LANG;
+                            trackSet[track].lang = langCode;
+                            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+                        }
+                    } else if (parseTrackExclusion(strTrack, excludeTrackIDs)) {
+                    } else if (avcodec_exists(strTrack, AVMEDIA_TYPE_DATA)) {
+                        auto track = std::make_pair(TRACK_SELECT_BY_CODEC, strTrack);
                         trackSet[track].trackID = TRACK_SELECT_BY_CODEC;
-                        trackSet[track].selectCodec = tchar_to_string(str);
+                        trackSet[track].selectCodec = strTrack;
                         trackSet[track].encCodec = RGY_AVCODEC_COPY;
                     } else {
                         print_cmd_error_invalid_value(option_name, strInput[i], _T("invalid track ID."));
@@ -6311,6 +12602,26 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
             auto track = std::make_pair(0, "");
             trackSet[track].trackID = 0;
         }
+        if (!excludeLangs.empty()) {
+            auto track = std::make_pair(TRACK_SELECT_BY_LANG_EXCLUDE, excludeLangs);
+            trackSet[track].trackID = TRACK_SELECT_BY_LANG_EXCLUDE;
+            trackSet[track].lang = excludeLangs;
+            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+        }
+        if (!excludeTrackIDs.empty()) {
+            if (!excludeLangs.empty() || getDataTrackIdx(common, TRACK_SELECT_BY_LANG_EXCLUDE, "", "") >= 0) {
+                print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+                return 1;
+            }
+            auto track = std::make_pair(TRACK_SELECT_BY_TRACK_EXCLUDE, "");
+            trackSet[track].trackID = TRACK_SELECT_BY_TRACK_EXCLUDE;
+            trackSet[track].excludeTrackIDs = excludeTrackIDs;
+            trackSet[track].encCodec = RGY_AVCODEC_COPY;
+        }
+        if (!excludeLangs.empty() && getDataTrackIdx(common, TRACK_SELECT_BY_TRACK_EXCLUDE, "", "") >= 0) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("language and track exclusions cannot be mixed"));
+            return 1;
+        }
 
         for (auto it = trackSet.begin(); it != trackSet.end(); it++) {
             const auto track = it->first;
@@ -6321,8 +12632,14 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
             } else {
                 pDataSelect = common->ppDataSelectList[dataIdx];
             }
-            pDataSelect[0] = it->second;
-            pDataSelect->encCodec = RGY_AVCODEC_COPY;
+            if (track.first == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+                mergeTrackExclusions(pDataSelect->excludeTrackIDs, it->second.excludeTrackIDs);
+                pDataSelect->trackID = track.first;
+                pDataSelect->encCodec = RGY_AVCODEC_COPY;
+            } else {
+                pDataSelect[0] = it->second;
+                pDataSelect->encCodec = RGY_AVCODEC_COPY;
+            }
 
             if (dataIdx < 0) {
                 dataIdx = common->nDataSelectCount;
@@ -6734,6 +13051,23 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         }
         return 0;
     }
+    if (IS_OPTION("adapt-resolution")) {
+        if (i + 1 >= nArgNum) {
+            print_cmd_error_invalid_value(option_name, _T(""));
+            return 1;
+        }
+        i++;
+        int resolution[2] = { 0, 0 };
+        // 共通パーサでは形式と正数であることだけを確認する。サーフェス型の上限や初期入力との大小関係は、
+        // encoderとヘッダ解析結果に依存するため、reader初期化後のpipeline側で検証する。
+        if (2 != _stscanf_s(strInput[i], _T("%dx%d"), &resolution[0], &resolution[1])
+            || resolution[0] <= 0 || resolution[1] <= 0) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        common->adaptResolution = std::make_pair(resolution[0], resolution[1]);
+        return 0;
+    }
 #if !ENCODER_MPP
     if (IS_OPTION("ssim")) {
         common->metric.ssim = true;
@@ -6759,7 +13093,7 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
     }
     if (IS_OPTION("vmaf")) {
         common->metric.vmaf.enable = true;
-        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('\0') || strInput[i + 1][0] == _T('-')) {
             return 0;
         }
         i++;
@@ -6853,18 +13187,28 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
     }
     if (IS_OPTION("vship-butteraugli")) {
         common->metric.vshipButteraugli.enable = true;
-        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('\0') || strInput[i + 1][0] == _T('-')) {
             return 0;
         }
         i++;
 
-        const auto paramList = std::vector<std::string>{ "Qnorm", "intensity_multiplier" };
+        const auto paramList = std::vector<std::string>{ "enable", "Qnorm", "intensity_multiplier" };
 
         for (const auto &param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
                 auto param_arg = param.substr(0, pos);
                 auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        common->metric.vshipButteraugli.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 if (param_arg == _T("Qnorm")) {
                     try {
                         common->metric.vshipButteraugli.Qnorm = std::stoi(param_val);
@@ -6898,18 +13242,28 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
     }
     if (IS_OPTION("vship-cvvdp")) {
         common->metric.vshipCvvdp.enable = true;
-        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
+        if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('\0') || strInput[i + 1][0] == _T('-')) {
             return 0;
         }
         i++;
 
-        const auto paramList = std::vector<std::string>{ "model", "model_config_json", "resize" };
+        const auto paramList = std::vector<std::string>{ "enable", "model", "model_config_json", "resize" };
 
         for (const auto &param : split(strInput[i], _T(","))) {
             auto pos = param.find_first_of(_T("="));
             if (pos != std::string::npos) {
                 auto param_arg = param.substr(0, pos);
                 auto param_val = param.substr(pos + 1);
+                if (param_arg == _T("enable")) {
+                    bool b = false;
+                    if (!cmd_string_to_bool(&b, param_val)) {
+                        common->metric.vshipCvvdp.enable = b;
+                    } else {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
                 if (param_arg == _T("model")) {
                     common->metric.vshipCvvdp.model = trim(param_val, _T("\""));
                     continue;
@@ -7508,6 +13862,11 @@ int parse_one_ctrl_option(const TCHAR *option_name, const TCHAR *strInput[], int
         ctrl->perfMonitorInterval = std::max(50, v);
         return 0;
     }
+    if (IS_OPTION("python")) {
+        i++;
+        ctrl->pythonPath = strInput[i];
+        return 0;
+    }
     if (IS_OPTION("parent-pid")) {
         i++;
         try {
@@ -7635,6 +13994,64 @@ int parse_one_ctrl_option(const TCHAR *option_name, const TCHAR *strInput[], int
         ctrl->openclBuildThreads = value;
         return 0;
     }
+#if ENCODER_QSV
+    if (IS_OPTION("opencl-task-threads")) {
+        i++;
+        int value = -1;
+        if (_tcsicmp(strInput[i], _T("auto")) == 0) {
+            value = -1;
+        } else if (1 != _stscanf_s(strInput[i], _T("%d"), &value)) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        if (value != -1 && value != 0 && value != 2 && value != 3) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("opencl-task-threads should be auto, 0, 2, or 3."));
+            return 1;
+        }
+        ctrl->openclTaskThreads = value;
+        return 0;
+    }
+#endif
+    if (IS_OPTION("cl-perf-dump")) {
+        i++;
+        ctrl->clPerfDumpDir = strInput[i];
+        return 0;
+    }
+    if (IS_OPTION("cl-perf-timeline")) {
+        if (i + 1 < nArgNum && strInput[i + 1][0] != _T('-')) {
+            i++;
+            try {
+                ctrl->clPerfTimelineSec = std::stod(tchar_to_string(strInput[i]));
+            } catch (...) {
+                print_cmd_error_invalid_value(option_name, strInput[i]);
+                return 1;
+            }
+        } else {
+            ctrl->clPerfTimelineSec = 10.0;
+        }
+        if (ctrl->clPerfTimelineSec == 0.0) ctrl->clPerfTimelineSec = 10.0;
+        return 0;
+    }
+    if (IS_OPTION("cl-perf-disasm-tool")) {
+        i++;
+        const auto value = tolowercase(strInput[i]);
+        if (value != _T("auto") && value != _T("ocloc") && value != _T("rga") && value != _T("none")) {
+            print_cmd_error_invalid_value(option_name, strInput[i]);
+            return 1;
+        }
+        ctrl->clPerfDisasmTool = value;
+        return 0;
+    }
+    if (IS_OPTION("ocloc-path")) {
+        i++;
+        ctrl->clPerfOclocPath = strInput[i];
+        return 0;
+    }
+    if (IS_OPTION("rga-path")) {
+        i++;
+        ctrl->clPerfRgaPath = strInput[i];
+        return 0;
+    }
     if (IS_OPTION("parallel") && ENABLE_PARALLEL_ENC) {
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
             ctrl->parallelEnc.parallelCount = -1;
@@ -7724,6 +14141,10 @@ int parse_one_ctrl_option(const TCHAR *option_name, const TCHAR *strInput[], int
         }
         return 0;
     }
+    if (IS_OPTION("parallel-force-large-memory-filters") && ENABLE_PARALLEL_ENC) {
+        ctrl->parallelEnc.forceLargeMemoryFilters = true;
+        return 0;
+    }
     if (IS_OPTION("process-monitor-dev-usage")) {
         ctrl->processMonitorDevUsage = true;
         return 0;
@@ -7809,14 +14230,54 @@ tstring gen_cmd(const VideoInfo *param, const VideoInfo *defaultPrm, const RGYPa
     return cmd.str();
 }
 
+static tstring printTrackExclusions(const std::vector<int>& trackIDs) {
+    tstring trackList;
+    for (const auto trackID : trackIDs) {
+        trackList += strsprintf(_T(",!%d"), trackID);
+    }
+    return trackList.empty() ? tstring() : trackList.substr(1);
+}
+
 tstring printTrack(const AudioSelect *sel) {
-    return sel->trackID == TRACK_SELECT_BY_LANG ? char_to_tstring(sel->lang) : std::to_tstring(sel->trackID);
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return printTrackExclusions(sel->excludeTrackIDs);
+    }
+    auto lang = char_to_tstring(sel->lang);
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        lang = str_replace(lang, _T(","), _T(",!"));
+        return _T("!") + lang;
+    }
+    return sel->trackID == TRACK_SELECT_BY_LANG ? lang : std::to_tstring(sel->trackID);
 };
 tstring printTrack(const SubtitleSelect *sel) {
-    return sel->trackID == TRACK_SELECT_BY_LANG ? char_to_tstring(sel->lang) : std::to_tstring(sel->trackID);
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return printTrackExclusions(sel->excludeTrackIDs);
+    }
+    auto lang = char_to_tstring(sel->lang);
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        lang = str_replace(lang, _T(","), _T(",!"));
+        return _T("!") + lang;
+    }
+    return sel->trackID == TRACK_SELECT_BY_LANG ? lang : std::to_tstring(sel->trackID);
 };
 tstring printTrack(const DataSelect *sel) {
-    return sel->trackID == TRACK_SELECT_BY_LANG ? char_to_tstring(sel->lang) : std::to_tstring(sel->trackID);
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return printTrackExclusions(sel->excludeTrackIDs);
+    }
+    auto lang = char_to_tstring(sel->lang);
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        lang = str_replace(lang, _T(","), _T(",!"));
+        return _T("!") + lang;
+    }
+    return sel->trackID == TRACK_SELECT_BY_LANG ? lang : std::to_tstring(sel->trackID);
+};
+
+// "<トラック指定>?" を出力する
+// トラックID 0 はトラック指定なしを意味するので、そのまま出力すると
+// パースできない "0?" になってしまう。この場合は何も出力しない
+template<typename T>
+tstring printTrackPrm(const T *sel) {
+    return (sel->trackID == 0) ? tstring() : printTrack(sel) + _T("?");
 };
 
 
@@ -7831,30 +14292,65 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
     if (!tmp.str().empty()) {
         cmd << _T(" --vpp-order ") << tmp.str().substr(1);
     }
+    if (param->deintCsp == VppDeintCsp::Output) {
+        cmd << _T(" --vpp-deint-csp output");
+    }
 
-    if (!isNvvfxResizeFiter(param->resize_algo) && !isNgxResizeFiter(param->resize_algo) && !isQSVMFXResizeFiter(param->resize_algo)) {
+    if (!isNgxResizeFiter(param->resize_algo) && !isQSVMFXResizeFiter(param->resize_algo)) {
         if (isLibplaceboResizeFiter(param->resize_algo)) {
             OPT_LST(_T("--vpp-resize"), resize_algo, list_vpp_resize);
             if (param->resize_libplacebo.radius != defaultPrm->resize_libplacebo.radius) {
-                cmd << _T(",radius=") << std::setprecision(3) << param->resize_libplacebo.radius;
+                cmd << _T(",pl-radius=") << std::setprecision(3) << param->resize_libplacebo.radius;
             }
             if (param->resize_libplacebo.clamp_ != defaultPrm->resize_libplacebo.clamp_) {
-                cmd << _T(",clamp=") << std::setprecision(3) << param->resize_libplacebo.clamp_;
+                cmd << _T(",pl-clamp=") << std::setprecision(3) << param->resize_libplacebo.clamp_;
             }
             if (param->resize_libplacebo.taper != defaultPrm->resize_libplacebo.taper) {
-                cmd << _T(",taper=") << std::setprecision(3) << param->resize_libplacebo.taper;
+                cmd << _T(",pl-taper=") << std::setprecision(3) << param->resize_libplacebo.taper;
             }
             if (param->resize_libplacebo.blur != defaultPrm->resize_libplacebo.blur) {
-                cmd << _T(",blur=") << std::setprecision(3) << param->resize_libplacebo.blur;
+                cmd << _T(",pl-blur=") << std::setprecision(3) << param->resize_libplacebo.blur;
             }
             if (param->resize_libplacebo.antiring != defaultPrm->resize_libplacebo.antiring) {
-                cmd << _T(",antiring=") << std::setprecision(3) << param->resize_libplacebo.antiring;
+                cmd << _T(",pl-antiring=") << std::setprecision(3) << param->resize_libplacebo.antiring;
             }
             if (param->resize_libplacebo.cplace != defaultPrm->resize_libplacebo.cplace) {
-                cmd << _T(",cplace=") << param->resize_libplacebo.cplace;
+                cmd << _T(",pl-cplace=") << param->resize_libplacebo.cplace;
             }
         } else {
             OPT_LST(_T("--vpp-resize"), resize_algo, list_vpp_resize);
+            if (param->resize_algo == RGY_VPP_RESIZE_DPID) {
+                tmp.str(tstring());
+                tmp.clear();
+                ADD_FLOAT2(_T("dpid_lambda"), param->resize_dpid, defaultPrm->resize_dpid, lambda, 3);
+                cmd << tmp.str();
+            }
+            if (param->resize_algo == RGY_VPP_RESIZE_FSR1
+                && param->resize_fsr1.sharpness != defaultPrm->resize_fsr1.sharpness) {
+                cmd << _T(",sharpness=") << std::setprecision(3) << param->resize_fsr1.sharpness;
+            }
+            if (param->resize_algo == RGY_VPP_RESIZE_NIS) {
+                if (param->resize_nis.cascade != defaultPrm->resize_nis.cascade) {
+                    cmd << _T(",cascade=") << get_chr_from_value(list_vpp_resize_nis_cascade, param->resize_nis.cascade);
+                }
+                if (param->resize_nis.sharpness != defaultPrm->resize_nis.sharpness) {
+                    cmd << _T(",sharpness=") << std::setprecision(3) << param->resize_nis.sharpness;
+                }
+                if (param->resize_nis.hdrMode != defaultPrm->resize_nis.hdrMode) {
+                    cmd << _T(",hdr=") << get_chr_from_value(list_vpp_resize_nis_hdr, param->resize_nis.hdrMode);
+                }
+                if (param->resize_nis.opt != defaultPrm->resize_nis.opt) {
+                    cmd << _T(",opt=") << get_chr_from_value(list_vpp_resize_nis_opt, param->resize_nis.opt);
+                }
+            }
+            if (param->resize_algo == RGY_VPP_RESIZE_BICUBIC) {
+                if (param->resize_bicubic.b != defaultPrm->resize_bicubic.b) {
+                    cmd << _T(",b=") << std::setprecision(3) << param->resize_bicubic.b;
+                }
+                if (param->resize_bicubic.c != defaultPrm->resize_bicubic.c) {
+                    cmd << _T(",c=") << std::setprecision(3) << param->resize_bicubic.c;
+                }
+            }
         }
     }
 #if ENCODER_QSV
@@ -7898,11 +14394,11 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                 ColorspaceConv convDefault;
                 if (param->colorspace.convs[i].approx_gamma != convDefault.approx_gamma) {
                     tmp << _T(",approx_gamma=");
-                    tmp << param->colorspace.convs[i].approx_gamma ? _T("true") : _T("false");
+                    tmp << (param->colorspace.convs[i].approx_gamma ? _T("true") : _T("false"));
                 }
                 if (param->colorspace.convs[i].scene_ref != convDefault.scene_ref) {
                     tmp << _T(",scene_ref=");
-                    tmp << param->colorspace.convs[i].scene_ref ? _T("true") : _T("false");
+                    tmp << (param->colorspace.convs[i].scene_ref ? _T("true") : _T("false"));
                 }
             }
             ADD_PATH(_T("lut3d"), colorspace.lut3d.table_file.c_str());
@@ -8050,18 +14546,49 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         }
         if (param->nnedi.enable || save_disabled_prm) {
             ADD_LST(_T("field"), nnedi.field, list_vpp_nnedi_field);
-            ADD_LST(_T("nns"), nnedi.nns, list_vpp_nnedi_nns);
+            if (param->nnedi.planes != defaultPrm->nnedi.planes) {
+                tstring p;
+                if (param->nnedi.planes[0]) p += _T(":y");
+                if (param->nnedi.planes[1]) p += _T(":u");
+                if (param->nnedi.planes[2]) p += _T(":v");
+                tmp << _T(",planes=") << (p.length() > 0 ? p.substr(1) : _T(""));
+            }
             ADD_LST(_T("nsize"), nnedi.nsize, list_vpp_nnedi_nsize);
+            ADD_LST(_T("nns"), nnedi.nns, list_vpp_nnedi_nns);
             ADD_LST(_T("quality"), nnedi.quality, list_vpp_nnedi_quality);
-            ADD_LST(_T("prec"), nnedi.precision, list_vpp_fp_prec);
-            ADD_LST(_T("prescreen"), nnedi.pre_screen, list_vpp_nnedi_pre_screen);
+            ADD_NUM(_T("prescreen"), nnedi.prescreen);
             ADD_LST(_T("errortype"), nnedi.errortype, list_vpp_nnedi_error_type);
+            ADD_NUM(_T("clamp"), nnedi.clamp);
+            ADD_BOOL(_T("double_height"), nnedi.doubleHeight);
             ADD_PATH(_T("weightfile"), nnedi.weightfile.c_str());
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vpp-nnedi ") << tmp.str().substr(1);
         } else if (param->nnedi.enable) {
             cmd << _T(" --vpp-nnedi");
+        }
+    }
+    if (param->nnediUpscale != defaultPrm->nnediUpscale) {
+        tmp.str(tstring());
+        if (!param->nnediUpscale.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->nnediUpscale.enable || save_disabled_prm) {
+            ADD_LST(_T("nsize"), nnediUpscale.nnedi.nsize, list_vpp_nnedi_nsize);
+            ADD_LST(_T("nns"), nnediUpscale.nnedi.nns, list_vpp_nnedi_nns);
+            ADD_LST(_T("quality"), nnediUpscale.nnedi.quality, list_vpp_nnedi_quality);
+            ADD_NUM(_T("prescreen"), nnediUpscale.nnedi.prescreen);
+            ADD_LST(_T("errortype"), nnediUpscale.nnedi.errortype, list_vpp_nnedi_error_type);
+            ADD_NUM(_T("clamp"), nnediUpscale.nnedi.clamp);
+            if (param->nnediUpscale.shiftCubic != defaultPrm->nnediUpscale.shiftCubic) {
+                tmp << _T(",shift=") << (param->nnediUpscale.shiftCubic ? _T("cubic") : _T("linear"));
+            }
+            ADD_PATH(_T("weightfile"), nnediUpscale.nnedi.weightfile.c_str());
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-nnedi-upscale ") << tmp.str().substr(1);
+        } else if (param->nnediUpscale.enable) {
+            cmd << _T(" --vpp-nnedi-upscale");
         }
     }
     if (param->yadif != defaultPrm->yadif) {
@@ -8079,6 +14606,249 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-yadif");
         }
     }
+    if (param->bwdif != defaultPrm->bwdif) {
+        tmp.str(tstring());
+        if (!param->bwdif.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->bwdif.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), bwdif.mode, list_vpp_bwdif_mode);
+            ADD_LST(_T("order"), bwdif.order, list_vpp_bwdif_order);
+            ADD_FLOAT(_T("thr"), bwdif.thr, 1);
+            if (param->bwdif.deint != defaultPrm->bwdif.deint) {
+                tmp << _T(",deint=") << ((param->bwdif.deint == VppBwdifDeint::Interlaced) ? _T("interlaced") : _T("all"));
+            }
+            if (param->bwdif.logPath.length() > 0) {
+                tmp << _T(",log=\"") << param->bwdif.logPath << _T("\"");
+            } else {
+                ADD_BOOL(_T("log"), bwdif.log);
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-bwdif ") << tmp.str().substr(1);
+        } else if (param->bwdif.enable) {
+            cmd << _T(" --vpp-bwdif");
+        }
+    }
+    if (param->rtgmc != defaultPrm->rtgmc) {
+        tmp.str(tstring());
+        if (!param->rtgmc.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc.enable || save_disabled_prm) {
+            ADD_LST(_T("preset"), rtgmc.preset, list_vpp_rtgmc_preset);
+            ADD_LST(_T("tuning"), rtgmc.tuning, list_vpp_rtgmc_tuning);
+            ADD_BOOL(_T("border"), rtgmc.border);
+            ADD_NUM(_T("lossless"), rtgmc.lossless);
+            ADD_NUM(_T("input_type"), rtgmc.inputType);
+            ADD_FLOAT(_T("prog_sad_mask"), rtgmc.progSADMask, 3);
+            ADD_FLOAT(_T("prog_sad_mask_gamma"), rtgmc.progSADMaskGamma, 3);
+            ADD_NUM(_T("source_match"), rtgmc.sourceMatch);
+            ADD_NUM(_T("match_tr1"), rtgmc.matchTR1);
+            ADD_NUM(_T("match_tr2"), rtgmc.matchTR2);
+            ADD_LST(_T("match_edi"), rtgmc.matchEdi.mode, list_vpp_rtgmc_edi_mode);
+            ADD_FLOAT(_T("match_enhance"), rtgmc.matchEnhance, 3);
+            ADD_LST(_T("order"), rtgmc.bob.order, list_vpp_rtgmc_bob_order);
+            ADD_NUM(_T("tr0"), rtgmc.searchPrefilter.tr0);
+            ADD_NUM(_T("rep0-thin"), rtgmc.searchPrefilter.rep0Thin);
+            ADD_NUM(_T("rep0-pad"), rtgmc.searchPrefilter.rep0Pad);
+            ADD_NUM(_T("search_refine"), rtgmc.searchPrefilter.searchRefine);
+            ADD_BOOL(_T("tv_range"), rtgmc.searchPrefilter.tvRange);
+            ADD_BOOL(_T("chroma_motion"), rtgmc.searchPrefilter.chromaMotion);
+            ADD_NUM(_T("mv_spatial_refine"), rtgmc.mvSpatialRefine);
+            ADD_NUM(_T("noise_process"), rtgmc.noise.noiseProcess);
+            ADD_FLOAT(_T("ezdenoise"), rtgmc.noise.ezDenoise, 3);
+            ADD_FLOAT(_T("ezkeepgrain"), rtgmc.noise.ezKeepGrain, 3);
+            ADD_LST(_T("denoiser"), rtgmc.noise.denoiser, list_vpp_rtgmc_noise_denoiser);
+            ADD_LST(_T("noise_deint"), rtgmc.noise.noiseDeint, list_vpp_rtgmc_noise_deint);
+            ADD_FLOAT(_T("sigma"), rtgmc.noise.sigma, 3);
+            ADD_BOOL(_T("chroma_noise"), rtgmc.noise.chromaNoise);
+            ADD_BOOL(_T("denoise_mc"), rtgmc.noise.denoiseMC);
+            ADD_NUM(_T("noise_tr"), rtgmc.noise.noiseTR);
+            ADD_FLOAT(_T("grain_restore"), rtgmc.noise.grainRestore, 3);
+            ADD_FLOAT(_T("noise_restore"), rtgmc.noise.noiseRestore, 3);
+            ADD_LST(_T("edi"), rtgmc.edi.mode, list_vpp_rtgmc_edi_mode);
+            ADD_NUM(_T("nnsize"), rtgmc.edi.nnsize);
+            ADD_NUM(_T("nneurons"), rtgmc.edi.nneurons);
+            ADD_NUM(_T("ediqual"), rtgmc.edi.ediqual);
+            ADD_LST(_T("chroma_edi"), rtgmc.edi.chromaEdi, list_vpp_rtgmc_chroma_edi_mode);
+            ADD_NUM(_T("blksize"), rtgmc.tr1.blksize);
+            ADD_NUM(_T("search"), rtgmc.tr1.search);
+            ADD_NUM(_T("thsad1"), rtgmc.tr1.thsad);
+            ADD_NUM(_T("thsad2"), rtgmc.tr2.thsad);
+            ADD_NUM(_T("thscd1"), rtgmc.tr1.thscd1);
+            ADD_NUM(_T("thscd2"), rtgmc.tr1.thscd2);
+            ADD_NUM(_T("pel"), rtgmc.tr1.pel);
+            ADD_NUM(_T("levels"), rtgmc.tr1.levels);
+            ADD_NUM(_T("overlap"), rtgmc.tr1.overlap);
+            ADD_NUM(_T("lambda"), rtgmc.analyze.lambda);
+            ADD_NUM(_T("lsad"), rtgmc.analyze.lsad);
+            ADD_NUM(_T("pnew"), rtgmc.analyze.pnew);
+            ADD_NUM(_T("plevel"), rtgmc.analyze.plevel);
+            ADD_BOOL(_T("globalmotion"), rtgmc.analyze.globalMotion);
+            ADD_NUM(_T("searchparam"), rtgmc.analyze.searchParam);
+            ADD_NUM(_T("pelsearch"), rtgmc.analyze.pelSearch);
+            if (param->rtgmc.analyze.searchEarlySad != defaultPrm->rtgmc.analyze.searchEarlySad) {
+                tmp << _T(",search_early_sad=");
+                if (param->rtgmc.analyze.searchEarlySad < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << param->rtgmc.analyze.searchEarlySad;
+                }
+            }
+            if (param->rtgmc.analyze.spatialEarlySad != defaultPrm->rtgmc.analyze.spatialEarlySad) {
+                tmp << _T(",spatial_early_sad=");
+                if (param->rtgmc.analyze.spatialEarlySad < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << param->rtgmc.analyze.spatialEarlySad;
+                }
+            }
+            ADD_NUM(_T("delta_analyze"), rtgmc.analyze.delta);
+            ADD_NUM(_T("delta_tr1"), rtgmc.tr1.delta);
+            ADD_NUM(_T("delta_tr2"), rtgmc.tr2.delta);
+            ADD_NUM(_T("useflag"), rtgmc.tr2.useFlag);
+            ADD_NUM(_T("rep1-thin"), rtgmc.rep1.repThin);
+            ADD_NUM(_T("rep1-pad"), rtgmc.rep1.repPad);
+            ADD_FLOAT(_T("sharpness"), rtgmc.retouch.sharpness, 3);
+            ADD_FLOAT(_T("limit"), rtgmc.retouch.limit, 3);
+            ADD_NUM(_T("smode"), rtgmc.retouch.smode);
+            ADD_NUM(_T("slmode"), rtgmc.retouch.slmode);
+            ADD_NUM(_T("slrad"), rtgmc.retouch.slrad);
+            ADD_NUM(_T("sovs"), rtgmc.retouch.sovs);
+            ADD_FLOAT(_T("svthin"), rtgmc.retouch.svthin, 3);
+            ADD_NUM(_T("sbb"), rtgmc.retouch.sbb);
+            ADD_BOOL(_T("precise"), rtgmc.retouch.precise);
+            ADD_NUM(_T("rep2-thin"), rtgmc.rep2.repThin);
+            ADD_NUM(_T("rep2-pad"), rtgmc.rep2.repPad);
+            ADD_BOOL(_T("rep_chroma"), rtgmc.rep1.repChroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc ") << tmp.str().substr(1);
+        } else if (param->rtgmc.enable) {
+            cmd << _T(" --vpp-rtgmc");
+        }
+    }
+    if (param->kfm != defaultPrm->kfm) {
+        tmp.str(tstring());
+        if (!param->kfm.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->kfm.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), kfm.mode, list_vpp_kfm_mode);
+            ADD_LST(_T("preset"), kfm.preset, list_vpp_rtgmc_preset);
+            ADD_LST(_T("timing"), kfm.timing, list_vpp_kfm_timing);
+            ADD_NUM(_T("past_cycles"), kfm.pastCycles);
+            ADD_FLOAT(_T("thswitch"), kfm.thswitch, 3);
+            ADD_BOOL(_T("ucf"), kfm.ucf);
+            ADD_BOOL(_T("nr"), kfm.nr);
+            ADD_BOOL(_T("is120"), kfm.is120);
+            ADD_BOOL(_T("rff"), kfm.rff);
+            ADD_BOOL(_T("debug"), kfm.debug);
+            ADD_LST(_T("debug_stage"), kfm.debugStage, list_vpp_kfm_debug_stage);
+            ADD_PATH(_T("timecode"), kfm.timecode.c_str());
+            if (param->kfm.searchEarlySadOverride != defaultPrm->kfm.searchEarlySadOverride) {
+                tmp << _T(",search_early_sad=");
+                if (param->kfm.searchEarlySadOverride == FILTER_DEFAULT_KFM_SEARCH_EARLY_SAD_OVERRIDE) {
+                    tmp << _T("auto");
+                } else if (param->kfm.searchEarlySadOverride < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << param->kfm.searchEarlySadOverride;
+                }
+            }
+            if (param->kfm.spatialEarlySadOverride != defaultPrm->kfm.spatialEarlySadOverride) {
+                tmp << _T(",spatial_early_sad=");
+                if (param->kfm.spatialEarlySadOverride == FILTER_DEFAULT_KFM_SPATIAL_EARLY_SAD_OVERRIDE) {
+                    tmp << _T("auto");
+                } else if (param->kfm.spatialEarlySadOverride < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << param->kfm.spatialEarlySadOverride;
+                }
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-kfm ") << tmp.str().substr(1);
+        } else if (param->kfm.enable) {
+            cmd << _T(" --vpp-kfm");
+        }
+    }
+    if (param->rtgmc_bob != defaultPrm->rtgmc_bob) {
+        tmp.str(tstring());
+        if (!param->rtgmc_bob.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc_bob.enable || save_disabled_prm) {
+            ADD_LST(_T("order"), rtgmc_bob.order, list_vpp_rtgmc_bob_order);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-bob ") << tmp.str().substr(1);
+        } else if (param->rtgmc_bob.enable) {
+            cmd << _T(" --vpp-rtgmc-bob");
+        }
+    }
+    if (param->rtgmc_search_prefilter != defaultPrm->rtgmc_search_prefilter) {
+        tmp.str(tstring());
+        if (!param->rtgmc_search_prefilter.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc_search_prefilter.enable || save_disabled_prm) {
+            ADD_NUM(_T("tr0"), rtgmc_search_prefilter.tr0);
+            ADD_NUM(_T("rep0-thin"), rtgmc_search_prefilter.rep0Thin);
+            ADD_NUM(_T("rep0-pad"), rtgmc_search_prefilter.rep0Pad);
+            ADD_NUM(_T("search_refine"), rtgmc_search_prefilter.searchRefine);
+            ADD_BOOL(_T("tv_range"), rtgmc_search_prefilter.tvRange);
+            ADD_BOOL(_T("chroma_motion"), rtgmc_search_prefilter.chromaMotion);
+            ADD_STR(_T("dump_y4m"), rtgmc_search_prefilter.dumpY4m);
+            ADD_STR(_T("dump_stage"), rtgmc_search_prefilter.dumpStage);
+            ADD_NUM(_T("dump_max_frames"), rtgmc_search_prefilter.dumpMaxFrames);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-search-prefilter ") << tmp.str().substr(1);
+        } else if (param->rtgmc_search_prefilter.enable) {
+            cmd << _T(" --vpp-rtgmc-search-prefilter");
+        }
+    }
+    if (param->rtgmc_edi != defaultPrm->rtgmc_edi) {
+        tmp.str(tstring());
+        if (!param->rtgmc_edi.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc_edi.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), rtgmc_edi.mode, list_vpp_rtgmc_edi_mode);
+            ADD_NUM(_T("nnsize"), rtgmc_edi.nnsize);
+            ADD_NUM(_T("nneurons"), rtgmc_edi.nneurons);
+            ADD_NUM(_T("ediqual"), rtgmc_edi.ediqual);
+            ADD_LST(_T("chroma_edi"), rtgmc_edi.chromaEdi, list_vpp_rtgmc_chroma_edi_mode);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-edi ") << tmp.str().substr(1);
+        } else if (param->rtgmc_edi.enable) {
+            cmd << _T(" --vpp-rtgmc-edi");
+        }
+    }
+    if (param->maa != defaultPrm->maa) {
+        tmp.str(tstring());
+        if (!param->maa.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->maa.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("ss"), maa.ss, 2);
+            ADD_NUM(_T("aa"), maa.aa);
+            ADD_NUM(_T("aac"), maa.aac);
+            ADD_BOOL(_T("mask"), maa.mask);
+            ADD_NUM(_T("mthresh"), maa.mthresh);
+            ADD_BOOL(_T("chroma"), maa.chroma);
+            ADD_NUM(_T("show"), maa.show);
+            tmp << _T(",edge=") << param->maa.edge;
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-maa ") << tmp.str().substr(1);
+        } else if (param->maa.enable) {
+            cmd << _T(" --vpp-maa");
+        }
+    }
     if (param->decomb != defaultPrm->decomb) {
         tmp.str(tstring());
         if (!param->decomb.enable && save_disabled_prm) {
@@ -8094,6 +14864,54 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-decomb ") << tmp.str().substr(1);
         } else if (param->decomb.enable) {
             cmd << _T(" --vpp-decomb");
+        }
+    }
+    if (param->ivtc != defaultPrm->ivtc) {
+        tmp.str(tstring());
+        if (!param->ivtc.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->ivtc.enable || save_disabled_prm) {
+            ADD_NUM(_T("guide"), ivtc.guide);
+            ADD_NUM(_T("post"), ivtc.post);
+            if (param->ivtc.cycle != defaultPrm->ivtc.cycle) {
+                tmp << _T(",cycle=") << ((param->ivtc.cycle < 0) ? _T("auto") : std::to_tstring(param->ivtc.cycle));
+            }
+            ADD_NUM(_T("drop"), ivtc.drop);
+            ADD_FLOAT(_T("combthresh"), ivtc.combThresh, 3);
+            ADD_FLOAT(_T("cleanfrac"), ivtc.cleanFrac, 3);
+            ADD_NUM(_T("dthresh"), ivtc.dthresh);
+            ADD_BOOL(_T("chroma"), ivtc.chroma);
+            ADD_NUM(_T("back"), ivtc.back);
+            ADD_NUM(_T("y0"), ivtc.y0);
+            ADD_NUM(_T("y1"), ivtc.y1);
+            ADD_NUM(_T("nt"), ivtc.nt);
+            ADD_NUM(_T("cthresh"), ivtc.cthresh);
+            ADD_NUM(_T("combpel"), ivtc.combPel);
+            ADD_FLOAT(_T("scthresh"), ivtc.scThresh, 3);
+            if (param->ivtc.cadenceLock != defaultPrm->ivtc.cadenceLock) {
+                tmp << _T(",cadlock=") << ((param->ivtc.cadenceLock < 0) ? _T("auto") : (param->ivtc.cadenceLock ? _T("on") : _T("off")));
+            }
+            ADD_NUM(_T("gthresh"), ivtc.gthresh);
+            ADD_NUM(_T("vthresh"), ivtc.vthresh);
+            if (param->ivtc.expand != defaultPrm->ivtc.expand) {
+                tmp << _T(",expand=") << ((param->ivtc.expand < 0) ? _T("auto") : (param->ivtc.expand ? _T("on") : _T("off")));
+            }
+            ADD_BOOL(_T("mixed"), ivtc.mixed);
+            ADD_FLOAT(_T("hysteresis"), ivtc.hysteresis, 3);
+            if (param->ivtc.tff != defaultPrm->ivtc.tff) {
+                tmp << _T(",tff=") << ((param->ivtc.tff < 0) ? _T("auto") : (param->ivtc.tff ? _T("on") : _T("off")));
+            }
+            if (param->ivtc.logPath.length() > 0) {
+                tmp << _T(",log=\"") << param->ivtc.logPath << _T("\"");
+            } else {
+                ADD_BOOL(_T("log"), ivtc.log);
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-ivtc ") << tmp.str().substr(1);
+        } else if (param->ivtc.enable) {
+            cmd << _T(" --vpp-ivtc");
         }
     }
     if (param->rff != defaultPrm->rff) {
@@ -8138,8 +14956,9 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_NUM(_T("lo"), mpdecimate.lo);
             ADD_NUM(_T("hi"), mpdecimate.hi);
             ADD_NUM(_T("max"), mpdecimate.max);
+            ADD_NUM(_T("keep"), mpdecimate.keep);
             ADD_FLOAT(_T("frac"), mpdecimate.frac, 3);
-            ADD_BOOL(_T("log"), decimate.log);
+            ADD_BOOL(_T("log"), mpdecimate.log);
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vpp-mpdecimate ") << tmp.str().substr(1);
@@ -8201,6 +15020,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         }
         if (param->knn.enable || save_disabled_prm) {
             ADD_NUM(_T("radius"), knn.radius);
+            ADD_NUM(_T("d"), knn.d);
             ADD_FLOAT(_T("strength"), knn.strength, 3);
             ADD_FLOAT(_T("lerp"), knn.lerpC, 3);
             ADD_FLOAT(_T("th_weight"), knn.weight_threshold, 3);
@@ -8222,6 +15042,8 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_NUM(_T("patch"), nlmeans.patchSize);
             ADD_NUM(_T("search"), nlmeans.searchSize);
             ADD_FLOAT(_T("h"), nlmeans.h, 3);
+            ADD_NUM(_T("d"), nlmeans.d);
+            ADD_NUM(_T("search_t"), nlmeans.searchSizeT);
             ADD_LST(_T("fp16"), nlmeans.fp16, list_vpp_nlmeans_fp16);
             ADD_BOOL(_T("shared_mem"), nlmeans.sharedMem);
         }
@@ -8248,6 +15070,186 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-pmd");
         }
     }
+    if (param->bm3d != defaultPrm->bm3d) {
+        tmp.str(tstring());
+        if (!param->bm3d.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->bm3d.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("sigma"), bm3d.sigma, 3);
+            ADD_NUM(_T("block_step"), bm3d.block_step);
+            ADD_NUM(_T("group_size"), bm3d.group_size);
+            ADD_NUM(_T("bm_range"), bm3d.bm_range);
+            ADD_NUM(_T("radius"), bm3d.radius);
+            ADD_BOOL(_T("chroma"), bm3d.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-bm3d ") << tmp.str().substr(1);
+        } else if (param->bm3d.enable) {
+            cmd << _T(" --vpp-bm3d");
+        }
+    }
+    if (param->hqdn3d != defaultPrm->hqdn3d) {
+        tmp.str(tstring());
+        if (!param->hqdn3d.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->hqdn3d.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("luma_spatial"), hqdn3d.luma_spatial, 3);
+            ADD_FLOAT(_T("chroma_spatial"), hqdn3d.chroma_spatial, 3);
+            ADD_FLOAT(_T("luma_temporal"), hqdn3d.luma_temporal, 3);
+            ADD_FLOAT(_T("chroma_temporal"), hqdn3d.chroma_temporal, 3);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-hqdn3d ") << tmp.str().substr(1);
+        } else if (param->hqdn3d.enable) {
+            cmd << _T(" --vpp-hqdn3d");
+        }
+    }
+    if (param->descale != defaultPrm->descale) {
+        tmp.str(tstring());
+        if (!param->descale.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->descale.enable || save_disabled_prm) {
+            ADD_LST(_T("kernel"), descale.kernel, list_vpp_descale_kernel);
+            ADD_NUM(_T("width"), descale.width);
+            ADD_NUM(_T("height"), descale.height);
+            ADD_FLOAT(_T("b"), descale.b, 3);
+            ADD_FLOAT(_T("c"), descale.c, 3);
+            ADD_FLOAT(_T("src_left"), descale.src_left, 3);
+            ADD_FLOAT(_T("src_top"), descale.src_top, 3);
+            ADD_FLOAT(_T("src_width"), descale.src_width, 3);
+            ADD_FLOAT(_T("src_height"), descale.src_height, 3);
+            ADD_LST(_T("border_handling"), descale.border, list_vpp_descale_border);
+            ADD_BOOL(_T("auto"), descale.autoDetect);
+            ADD_NUM(_T("search_min"), descale.search_min);
+            ADD_NUM(_T("search_max"), descale.search_max);
+            ADD_NUM(_T("search_step"), descale.search_step);
+            ADD_NUM(_T("detect_frames"), descale.detect_frames);
+            ADD_BOOL(_T("show_scores"), descale.show_scores);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-descale ") << tmp.str().substr(1);
+        } else if (param->descale.enable) {
+            cmd << _T(" --vpp-descale");
+        }
+    }
+    if (param->anime4k != defaultPrm->anime4k) {
+        tmp.str(tstring());
+        if (!param->anime4k.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->anime4k.enable || save_disabled_prm) {
+            ADD_LST2(_T("mode"), param->anime4k, defaultPrm->anime4k, mode, list_vpp_anime4k_mode);
+            ADD_NUM2(_T("scale"), param->anime4k, defaultPrm->anime4k, scale);
+            ADD_FLOAT2(_T("strength"), param->anime4k, defaultPrm->anime4k, strength, 3);
+            ADD_LST2(_T("chroma_resize"), param->anime4k, defaultPrm->anime4k, chromaResize, list_vpp_anime4k_chroma_resize);
+            ADD_BOOL2(_T("chroma"), param->anime4k, defaultPrm->anime4k, chroma);
+            ADD_LST2(_T("darken"), param->anime4k, defaultPrm->anime4k, darken, list_vpp_anime4k_darken);
+            ADD_LST2(_T("thin"), param->anime4k, defaultPrm->anime4k, thin, list_vpp_anime4k_thin);
+            ADD_LST2(_T("denoise"), param->anime4k, defaultPrm->anime4k, denoise, list_vpp_anime4k_denoise);
+            ADD_FLOAT2(_T("denoise_intensity"), param->anime4k, defaultPrm->anime4k, denoiseIntensity, 3);
+            ADD_FLOAT2(_T("denoise_spatial"), param->anime4k, defaultPrm->anime4k, denoiseSpatial, 3);
+            ADD_FLOAT2(_T("denoise_curve"), param->anime4k, defaultPrm->anime4k, denoiseCurve, 3);
+            ADD_FLOAT2(_T("denoise_hist_reg"), param->anime4k, defaultPrm->anime4k, denoiseHistReg, 3);
+            ADD_LST2(_T("prefilter_denoise"), param->anime4k, defaultPrm->anime4k, prefilterDenoise, list_vpp_anime4k_denoise);
+            ADD_BOOL2(_T("clamp_highlights"), param->anime4k, defaultPrm->anime4k, clampHighlights);
+            ADD_FLOAT2(_T("antiring"), param->anime4k, defaultPrm->anime4k, antiring, 2);
+            if (param->anime4k.postResizeW != defaultPrm->anime4k.postResizeW
+             || param->anime4k.postResizeH != defaultPrm->anime4k.postResizeH) {
+                tmp << _T(",out_res=") << param->anime4k.postResizeW << _T("x") << param->anime4k.postResizeH;
+            }
+            ADD_LST2(_T("resize"), param->anime4k, defaultPrm->anime4k, postResizeAlgo, list_vpp_resize);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-anime4k-shader ") << tmp.str().substr(1);
+        } else if (param->anime4k.enable) {
+            cmd << _T(" --vpp-anime4k-shader");
+        }
+    }
+    if (param->onnx != defaultPrm->onnx) {
+        tmp.str(tstring());
+        if (!param->onnx.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->onnx.enable || save_disabled_prm) {
+            if (!param->onnx.modelFile.empty()) {
+                tmp << _T(",model=") << param->onnx.modelFile;
+            }
+            tmp << _T(",device=") << param->onnx.device;
+#if ENCODER_NVENC
+            tmp << _T(",interop=") << param->onnx.interop;
+#endif
+            tmp << _T(",prec=") << param->onnx.precision;
+            tmp << _T(",colormatrix=") << get_cx_desc(list_colormatrix, param->onnx.colormatrix);
+            if (param->onnx.colormatrixOut != RGY_MATRIX_AUTO) {
+                tmp << _T(",colormatrix_out=") << get_cx_desc(list_colormatrix, param->onnx.colormatrixOut);
+            }
+            tmp << _T(",colorrange=") << get_cx_desc(list_colorrange, param->onnx.colorrange);
+            tmp << _T(",colorspace=") << param->onnx.colorspace;
+            tmp << _T(",noise=") << param->onnx.noise;
+            if (param->onnx.frames > 1) {
+                tmp << _T(",frames=") << param->onnx.frames;
+            }
+            if (!param->onnx.maskFile.empty()) {
+                tmp << _T(",mask=") << param->onnx.maskFile;
+            }
+            if (param->onnx.postResizeW != 0 && param->onnx.postResizeH != 0) {
+                tmp << _T(",out_res=") << param->onnx.postResizeW << _T("x") << param->onnx.postResizeH;
+                tmp << _T(",resize=") << get_cx_desc(list_vpp_resize, param->onnx.postResizeAlgo);
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-onnx ") << tmp.str().substr(1);
+        } else if (param->onnx.enable) {
+            cmd << _T(" --vpp-onnx");
+        }
+    }
+    if (!param->onnxModelDir.empty()) {
+        cmd << _T(" --vpp-onnx-model-dir ") << param->onnxModelDir;
+    }
+    if (param->rife_ov != defaultPrm->rife_ov) {
+        tmp.str(tstring());
+        if (!param->rife_ov.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rife_ov.enable || save_disabled_prm) {
+            if (!param->rife_ov.modelFile.empty()) tmp << _T(",model=") << param->rife_ov.modelFile;
+            tmp << _T(",device=") << param->rife_ov.device;
+            if (param->rife_ov.fps.is_valid() && param->rife_ov.fps.n() > 0) {
+                tmp << _T(",fps=") << param->rife_ov.fps.n() << _T("/") << param->rife_ov.fps.d();
+            } else {
+                tmp << _T(",multi=") << param->rife_ov.multi;
+            }
+            tmp << _T(",colormatrix=") << param->rife_ov.colormatrix;
+            tmp << _T(",colorrange=") << param->rife_ov.colorrange;
+        }
+        cmd << _T(" --vpp-rife-ov ") << tmp.str().substr(1);
+    }
+    if (param->onnxDeint != defaultPrm->onnxDeint) {
+        const auto option = param->onnxDeint.operation == VppOnnxDeintOperation::VhsRestore ? _T(" --vpp-vhs-restore") : _T(" --vpp-onnx-deint");
+        tmp.str(tstring());
+        if (!param->onnxDeint.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->onnxDeint.enable || save_disabled_prm) {
+            if (!param->onnxDeint.modelFile.empty()) tmp << _T(",model=") << param->onnxDeint.modelFile;
+            tmp << _T(",device=") << param->onnxDeint.device;
+            tmp << _T(",precision=") << param->onnxDeint.precision;
+            tmp << _T(",mode=") << get_cx_desc(list_vpp_onnx_deint_mode, (int)param->onnxDeint.mode);
+            tmp << _T(",colormatrix=") << get_cx_desc(list_colormatrix, param->onnxDeint.colormatrix);
+            tmp << _T(",colorrange=") << get_cx_desc(list_colorrange, param->onnxDeint.colorrange);
+        }
+        if (!tmp.str().empty()) {
+            cmd << option << _T(" ") << tmp.str().substr(1);
+        } else if (param->onnxDeint.enable) {
+            cmd << option;
+        }
+    }
+    if (!param->onnx.cacheDir.empty()) {
+        cmd << _T(" --vpp-onnx-cache-dir ") << param->onnx.cacheDir;
+    }
     if (param->dct != defaultPrm->dct) {
         tmp.str(tstring());
         if (!param->dct.enable && save_disabled_prm) {
@@ -8255,6 +15257,9 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         }
         if (param->dct.enable || save_disabled_prm) {
             ADD_FLOAT(_T("sigma"), dct.sigma, 3);
+            ADD_FLOAT(_T("sigma2"), dct.sigma2, 3);
+            ADD_FLOAT(_T("sigma3"), dct.sigma3, 3);
+            ADD_FLOAT(_T("sigma4"), dct.sigma4, 3);
             ADD_LST(_T("step"), dct.step, list_vpp_denoise_dct_step);
             ADD_LST(_T("block_size"), dct.block_size, list_vpp_denoise_dct_block_size);
         }
@@ -8297,18 +15302,173 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         }
         if (param->fft3d.enable || save_disabled_prm) {
             ADD_FLOAT(_T("sigma"), fft3d.sigma, 3);
+            ADD_FLOAT(_T("sigma2"), fft3d.sigma2, 3);
+            ADD_FLOAT(_T("sigma3"), fft3d.sigma3, 3);
+            ADD_FLOAT(_T("sigma4"), fft3d.sigma4, 3);
             ADD_FLOAT(_T("amount"), fft3d.amount, 3);
             ADD_NUM(_T("block_size"), fft3d.block_size);
             ADD_FLOAT(_T("overlap"), fft3d.overlap, 3);
             ADD_FLOAT(_T("overlap2"), fft3d.overlap2, 3);
             ADD_NUM(_T("method"), fft3d.method);
             ADD_NUM(_T("temporal"), fft3d.temporal);
+            ADD_NUM(_T("bt"), fft3d.bt);
+            ADD_FLOAT(_T("sharpen"), fft3d.sharpen, 3);
+            ADD_FLOAT(_T("scutoff"), fft3d.scutoff, 3);
+            ADD_FLOAT(_T("svr"), fft3d.svr, 3);
+            ADD_FLOAT(_T("smin"), fft3d.smin, 3);
+            ADD_FLOAT(_T("smax"), fft3d.smax, 3);
+            ADD_FLOAT(_T("degrid"), fft3d.degrid, 3);
+            ADD_BOOL(_T("signorm"), fft3d.signorm);
             ADD_LST(_T("prec"), fft3d.precision, list_vpp_fp_prec);
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vpp-fft3d ") << tmp.str().substr(1);
         } else if (param->fft3d.enable) {
             cmd << _T(" --vpp-fft3d");
+        }
+    }
+    const auto add_degrain_cmd = [&](const VppDegrain& degrain, const VppDegrain& defaultDegrain) {
+        tmp.str(tstring());
+        if (!degrain.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (degrain.enable || save_disabled_prm) {
+            if (degrain.preset != defaultDegrain.preset) tmp << _T(",preset=") << get_chr_from_value(list_vpp_degrain_preset, (int)degrain.preset);
+            if (degrain.mode != defaultDegrain.mode) tmp << _T(",mode=") << get_chr_from_value(list_vpp_degrain_mode, (int)degrain.mode);
+            if (degrain.stage != defaultDegrain.stage) tmp << _T(",stage=") << get_chr_from_value(list_vpp_degrain_stage, (int)degrain.stage);
+            if (degrain.blksize != defaultDegrain.blksize) tmp << _T(",blksize=") << degrain.blksize;
+            if (degrain.search != defaultDegrain.search) tmp << _T(",search=") << degrain.search;
+            if (degrain.thsad != defaultDegrain.thsad) tmp << _T(",thsad=") << degrain.thsad;
+            if (degrain.thsadc != defaultDegrain.thsadc) tmp << _T(",thsadc=") << degrain.thsadc;
+            if (degrain.thscd1 != defaultDegrain.thscd1) tmp << _T(",thscd1=") << degrain.thscd1;
+            if (degrain.thscd2 != defaultDegrain.thscd2) tmp << _T(",thscd2=") << degrain.thscd2;
+            if (degrain.pel != defaultDegrain.pel) tmp << _T(",pel=") << degrain.pel;
+            if (degrain.subpelInterp != defaultDegrain.subpelInterp) tmp << _T(",subpelinterp=") << degrain.subpelInterp;
+            if (degrain.levels != defaultDegrain.levels) tmp << _T(",levels=") << degrain.levels;
+            if (degrain.overlap != defaultDegrain.overlap) tmp << _T(",overlap=") << degrain.overlap;
+            if (degrain.delta != defaultDegrain.delta) tmp << _T(",delta=") << degrain.delta;
+            if (degrain.tr0 != defaultDegrain.tr0) tmp << _T(",tr0=") << degrain.tr0;
+            if (degrain.rep0 != defaultDegrain.rep0) tmp << _T(",rep0=") << degrain.rep0;
+            if (degrain.searchRefine != defaultDegrain.searchRefine) tmp << _T(",search_refine=") << degrain.searchRefine;
+            if (degrain.searchParam != defaultDegrain.searchParam) tmp << _T(",searchparam=") << degrain.searchParam;
+            if (degrain.pelSearch != defaultDegrain.pelSearch) tmp << _T(",pelsearch=") << degrain.pelSearch;
+            if (degrain.searchEarlySad != defaultDegrain.searchEarlySad) {
+                tmp << _T(",search_early_sad=");
+                if (degrain.searchEarlySad < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << degrain.searchEarlySad;
+                }
+            }
+            if (degrain.spatialEarlySad != defaultDegrain.spatialEarlySad) {
+                tmp << _T(",spatial_early_sad=");
+                if (degrain.spatialEarlySad < 0) {
+                    tmp << _T("off");
+                } else {
+                    tmp << degrain.spatialEarlySad;
+                }
+            }
+            if (degrain.trueMotion != defaultDegrain.trueMotion) tmp << _T(",truemotion=") << (degrain.trueMotion ? _T("true") : _T("false"));
+            if (degrain.lambda != defaultDegrain.lambda) tmp << _T(",lambda=") << degrain.lambda;
+            if (degrain.lsad != defaultDegrain.lsad) tmp << _T(",lsad=") << degrain.lsad;
+            if (degrain.pnew != defaultDegrain.pnew) tmp << _T(",pnew=") << degrain.pnew;
+            if (degrain.plevel != defaultDegrain.plevel) tmp << _T(",plevel=") << degrain.plevel;
+            if (degrain.globalMotion != defaultDegrain.globalMotion) tmp << _T(",globalmotion=") << (degrain.globalMotion ? _T("true") : _T("false"));
+            if (degrain.dct != defaultDegrain.dct) tmp << _T(",dct=") << degrain.dct;
+            if (degrain.useFlag != defaultDegrain.useFlag) tmp << _T(",useflag=") << degrain.useFlag;
+            if (degrain.mvSpatialRefine != defaultDegrain.mvSpatialRefine) tmp << _T(",mv_spatial_refine=") << degrain.mvSpatialRefine;
+            if (degrain.chroma != defaultDegrain.chroma) tmp << _T(",chroma=") << (degrain.chroma ? _T("true") : _T("false"));
+            if (degrain.binomial != defaultDegrain.binomial) {
+                tmp << _T(",binomial=") << (degrain.binomial < 0 ? _T("auto") : (degrain.binomial ? _T("true") : _T("false")));
+            }
+            if (degrain.tvRange != defaultDegrain.tvRange) tmp << _T(",tv_range=") << (degrain.tvRange ? _T("true") : _T("false"));
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-degrain ") << tmp.str().substr(1);
+        } else if (degrain.enable) {
+            cmd << _T(" --vpp-degrain");
+        }
+    };
+    if (param->degrain != defaultPrm->degrain) {
+        add_degrain_cmd(param->degrain, defaultPrm->degrain);
+    }
+    if (param->degrainAnalyze != defaultPrm->degrainAnalyze) {
+        add_degrain_cmd(param->degrainAnalyze, defaultPrm->degrainAnalyze);
+    }
+    if (param->degrainTR1 != defaultPrm->degrainTR1) {
+        add_degrain_cmd(param->degrainTR1, defaultPrm->degrainTR1);
+    }
+    if (param->degrainTR2 != defaultPrm->degrainTR2) {
+        add_degrain_cmd(param->degrainTR2, defaultPrm->degrainTR2);
+    }
+    if (param->rtgmc_retouch != defaultPrm->rtgmc_retouch) {
+        tmp.str(tstring());
+        if (!param->rtgmc_retouch.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc_retouch.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("sharpness"), rtgmc_retouch.sharpness, 3);
+            ADD_FLOAT(_T("limit"), rtgmc_retouch.limit, 3);
+            ADD_NUM(_T("smode"), rtgmc_retouch.smode);
+            ADD_NUM(_T("slmode"), rtgmc_retouch.slmode);
+            ADD_NUM(_T("slrad"), rtgmc_retouch.slrad);
+            ADD_NUM(_T("sovs"), rtgmc_retouch.sovs);
+            ADD_FLOAT(_T("svthin"), rtgmc_retouch.svthin, 3);
+            ADD_NUM(_T("sbb"), rtgmc_retouch.sbb);
+            ADD_BOOL(_T("precise"), rtgmc_retouch.precise);
+            ADD_NUM(_T("tr1"), rtgmc_retouch.tr1);
+            ADD_NUM(_T("tr2"), rtgmc_retouch.tr2);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-retouch ") << tmp.str().substr(1);
+        } else if (param->rtgmc_retouch.enable) {
+            cmd << _T(" --vpp-rtgmc-retouch");
+        }
+    }
+    // stage の指定によってパース時の格納先が Rep1 / Rep2 に振り分けられるため、生成時も格納先ごとに出力する
+    // (格納先を復元できるよう、Rep1 / Rep2 側は stage を必ず出力する)
+    auto add_rtgmc_shimmer_repair_cmd = [&](const VppRtgmcShimmerRepair& prm, const VppRtgmcShimmerRepair& prmDefault, const bool addStage) {
+        if (prm == prmDefault) {
+            return;
+        }
+        tmp.str(tstring());
+        if (!prm.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (prm.enable || save_disabled_prm) {
+            if (addStage) {
+                tmp << _T(",stage=") << get_chr_from_value(list_vpp_rtgmc_shimmer_repair_stage, (int)prm.stage);
+            }
+            if (prm.repThin != prmDefault.repThin) tmp << _T(",rep-thin=") << prm.repThin;
+            if (prm.repPad != prmDefault.repPad) tmp << _T(",rep-pad=") << prm.repPad;
+            if (prm.repChroma != prmDefault.repChroma) tmp << _T(",rep_chroma=") << (prm.repChroma ? _T("true") : _T("false"));
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-shimmer-repair ") << tmp.str().substr(1);
+        } else if (prm.enable) {
+            cmd << _T(" --vpp-rtgmc-shimmer-repair");
+        }
+    };
+    // 値を指定せずに --vpp-rtgmc-shimmer-repair のみを指定した場合の格納先。stageは出力しない
+    add_rtgmc_shimmer_repair_cmd(param->rtgmc_shimmer_repair, defaultPrm->rtgmc_shimmer_repair, false);
+    add_rtgmc_shimmer_repair_cmd(param->rtgmc_shimmer_repairRep1, defaultPrm->rtgmc_shimmer_repairRep1, true);
+    add_rtgmc_shimmer_repair_cmd(param->rtgmc_shimmer_repairRep2, defaultPrm->rtgmc_shimmer_repairRep2, true);
+    if (param->rtgmc_primitive != defaultPrm->rtgmc_primitive) {
+        tmp.str(tstring());
+        if (!param->rtgmc_primitive.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->rtgmc_primitive.enable || save_disabled_prm) {
+            ADD_LST(_T("op"), rtgmc_primitive.op, list_vpp_rtgmc_primitive_op);
+            ADD_LST(_T("ref"), rtgmc_primitive.ref, list_vpp_rtgmc_primitive_ref);
+            ADD_NUM(_T("mode"), rtgmc_primitive.mode);
+            ADD_FLOAT(_T("weight"), rtgmc_primitive.weight, 3);
+            ADD_BOOL(_T("chroma"), rtgmc_primitive.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-rtgmc-primitive ") << tmp.str().substr(1);
+        } else if (param->rtgmc_primitive.enable) {
+            cmd << _T(" --vpp-rtgmc-primitive");
         }
     }
     if (param->msmooth != defaultPrm->msmooth) {
@@ -8319,6 +15479,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         if (param->msmooth.enable || save_disabled_prm) {
             ADD_NUM(_T("strength"), msmooth.strength);
             ADD_FLOAT(_T("threshold"), msmooth.threshold, 3);
+            ADD_FLOAT(_T("threshold_c"), msmooth.threshold_c, 3);
             ADD_BOOL(_T("highq"), msmooth.highq);
             ADD_BOOL(_T("mask"), msmooth.mask);
         }
@@ -8388,6 +15549,9 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                     && param->libplacebo_shader[i].sigmoid_slope) {
                     tmp << _T(",sigmoid_slope=") << std::setprecision(3) << *param->libplacebo_shader[i].sigmoid_slope;
                 }
+                for (const auto& custom : param->libplacebo_shader[i].custom_params) {
+                    tmp << _T(",custom=") << custom.first << _T("=") << custom.second;
+                }
             }
             if (!tmp.str().empty()) {
                 cmd << _T(" --vpp-libplacebo-shader \"") << tmp.str().substr(1) << _T("\"");
@@ -8396,7 +15560,6 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             }
         }
     }
-
     if (param->unsharp != defaultPrm->unsharp) {
         tmp.str(tstring());
         if (!param->unsharp.enable && save_disabled_prm) {
@@ -8411,6 +15574,171 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-unsharp ") << tmp.str().substr(1);
         } else if (param->unsharp.enable) {
             cmd << _T(" --vpp-unsharp");
+        }
+    }
+    if (param->vinverse != defaultPrm->vinverse) {
+        tmp.str(tstring());
+        if (!param->vinverse.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->vinverse.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), vinverse.mode, list_vpp_vinverse_mode);
+            ADD_FLOAT(_T("sstr"), vinverse.sstr, 3);
+            ADD_FLOAT(_T("amnt"), vinverse.amnt, 3);
+            ADD_FLOAT(_T("scl"), vinverse.scl, 3);
+            ADD_FLOAT(_T("thr"), vinverse.thr, 3);
+            ADD_BOOL(_T("chroma"), vinverse.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-vinverse ") << tmp.str().substr(1);
+        } else if (param->vinverse.enable) {
+            cmd << _T(" --vpp-vinverse");
+        }
+    }
+    if (param->chromashift != defaultPrm->chromashift) {
+        tmp.str(tstring());
+        if (!param->chromashift.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->chromashift.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("x"), chromashift.x, 3);
+            ADD_FLOAT(_T("y"), chromashift.y, 3);
+            ADD_NUM(_T("show"), chromashift.show);
+            ADD_BOOL(_T("auto"), chromashift.auto_detect);
+            ADD_NUM(_T("auto_frames"), chromashift.auto_frames);
+            ADD_NUM(_T("auto_min_pairs"), chromashift.auto_min_pairs);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-chromashift ") << tmp.str().substr(1);
+        } else if (param->chromashift.enable) {
+            cmd << _T(" --vpp-chromashift");
+        }
+    }
+    if (param->deblock != defaultPrm->deblock) {
+        tmp.str(tstring());
+        if (!param->deblock.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->deblock.enable || save_disabled_prm) {
+            ADD_NUM(_T("qp"), deblock.qp);
+            ADD_NUM(_T("alpha"), deblock.alpha);
+            ADD_NUM(_T("beta"), deblock.beta);
+            ADD_BOOL(_T("chroma"), deblock.chroma);
+            ADD_NUM(_T("grid"), deblock.grid);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-deblock ") << tmp.str().substr(1);
+        } else if (param->deblock.enable) {
+            cmd << _T(" --vpp-deblock");
+        }
+    }
+    if (param->deflicker != defaultPrm->deflicker) {
+        tmp.str(tstring());
+        if (!param->deflicker.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->deflicker.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("strength"), deflicker.strength, 3);
+            ADD_FLOAT(_T("damping"), deflicker.damping, 3);
+            ADD_FLOAT(_T("scene_threshold"), deflicker.scene_threshold, 3);
+            ADD_NUM(_T("frames"), deflicker.frames);
+            ADD_BOOL(_T("predictor"), deflicker.predictor);
+            ADD_BOOL(_T("chroma"), deflicker.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-deflicker ") << tmp.str().substr(1);
+        } else if (param->deflicker.enable) {
+            cmd << _T(" --vpp-deflicker");
+        }
+    }
+    if (ENABLE_VPP_FILTER_AUTOLEVELS && param->autolevels != defaultPrm->autolevels) {
+        tmp.str(tstring());
+        if (!param->autolevels.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->autolevels.enable || save_disabled_prm) {
+            constexpr int precision = std::numeric_limits<double>::max_digits10;
+            ADD_BOOL(_T("autolevel"), autolevels.autolevel);
+            ADD_BOOL(_T("autogamma"), autolevels.autogamma);
+            ADD_FLOAT(_T("gamma"), autolevels.gamma, precision);
+            ADD_FLOAT(_T("midpoint"), autolevels.midpoint, precision);
+            ADD_FLOAT(_T("gammax"), autolevels.gammax, precision);
+            ADD_FLOAT(_T("gammin"), autolevels.gammin, precision);
+            ADD_NUM(_T("radius"), autolevels.radius);
+            ADD_NUM(_T("scene_thresh"), autolevels.scene_thresh);
+            ADD_NUM(_T("sc2_thresh"), autolevels.sc2_thresh);
+            ADD_FLOAT(_T("sc2_perc"), autolevels.sc2_perc, precision);
+            ADD_FLOAT(_T("ignore_low"), autolevels.ignore_low, precision);
+            ADD_FLOAT(_T("ignore_high"), autolevels.ignore_high, precision);
+            ADD_NUM(_T("border"), autolevels.border);
+            ADD_NUM(_T("border_l"), autolevels.border_l);
+            ADD_NUM(_T("border_r"), autolevels.border_r);
+            ADD_NUM(_T("border_t"), autolevels.border_t);
+            ADD_NUM(_T("border_b"), autolevels.border_b);
+            ADD_NUM(_T("min_range"), autolevels.min_range);
+            ADD_NUM(_T("input_low"), autolevels.input_low);
+            ADD_NUM(_T("input_high"), autolevels.input_high);
+            ADD_NUM(_T("output_low"), autolevels.output_low);
+            ADD_NUM(_T("output_high"), autolevels.output_high);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-autolevels ") << tmp.str().substr(1);
+        } else if (param->autolevels.enable) {
+            cmd << _T(" --vpp-autolevels");
+        }
+    }
+    if (param->stab != defaultPrm->stab) {
+        tmp.str(tstring());
+        if (!param->stab.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->stab.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("strength"), stab.strength, 3);
+            ADD_FLOAT(_T("damping"), stab.damping, 3);
+            ADD_FLOAT(_T("trust"), stab.trust_threshold, 3);
+            ADD_FLOAT(_T("max_shift"), stab.max_shift, 1);
+            const TCHAR *borderStr = _T("black");
+            switch (param->stab.border) {
+            case VPP_STAB_BORDER_CLAMP:  borderStr = _T("clamp");  break;
+            case VPP_STAB_BORDER_MIRROR: borderStr = _T("mirror"); break;
+            case VPP_STAB_BORDER_BLACK:
+            default: break;
+            }
+            tmp << _T(",border=") << borderStr;
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-stab ") << tmp.str().substr(1);
+        } else if (param->stab.enable) {
+            cmd << _T(" --vpp-stab");
+        }
+    }
+    if (param->colorfix != defaultPrm->colorfix) {
+        tmp.str(tstring());
+        if (!param->colorfix.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->colorfix.enable || save_disabled_prm) {
+            const auto modeStr = (param->colorfix.mode == VPP_COLORFIX_MODE_AUTO) ? _T("auto")
+                : (param->colorfix.mode == VPP_COLORFIX_MODE_GRAY) ? _T("gray") : _T("manual");
+            const auto spaceStr = (param->colorfix.space == VPP_COLORFIX_SPACE_RGB) ? _T("rgb")
+                : (param->colorfix.space == VPP_COLORFIX_SPACE_YUV) ? _T("yuv") : _T("auto");
+            const auto matrixStr = (param->colorfix.matrix == VPP_COLORFIX_MATRIX_BT601) ? _T("bt601")
+                : (param->colorfix.matrix == VPP_COLORFIX_MATRIX_BT709) ? _T("bt709")
+                : (param->colorfix.matrix == VPP_COLORFIX_MATRIX_BT2020) ? _T("bt2020") : _T("auto");
+            tmp << _T(",mode=") << modeStr;
+            tmp << _T(",space=") << spaceStr;
+            tmp << _T(",matrix=") << matrixStr;
+            tmp << strsprintf(_T(",white=%02x%02x%02x"), param->colorfix.whiteR, param->colorfix.whiteG, param->colorfix.whiteB);
+            tmp << strsprintf(_T(",black=%02x%02x%02x"), param->colorfix.blackR, param->colorfix.blackG, param->colorfix.blackB);
+            ADD_NUM(_T("frames"), colorfix.frames);
+            ADD_FLOAT(_T("strength"), colorfix.strength, 3);
+            ADD_FLOAT(_T("variance_threshold"), colorfix.varianceThreshold, 3);
+            ADD_NUM(_T("temperature"), colorfix.temperature);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-colorfix ") << tmp.str().substr(1);
+        } else if (param->colorfix.enable) {
+            cmd << _T(" --vpp-colorfix");
         }
     }
     if (param->edgelevel != defaultPrm->edgelevel) {
@@ -8430,6 +15758,146 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-edgelevel");
         }
     }
+    if (param->dehalo != defaultPrm->dehalo) {
+        tmp.str(tstring());
+        if (!param->dehalo.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->dehalo.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), dehalo.mode, list_vpp_dehalo_mode);
+            ADD_FLOAT(_T("rx"), dehalo.rx, 3);
+            ADD_FLOAT(_T("ry"), dehalo.ry, 3);
+            ADD_FLOAT(_T("darkstr"), dehalo.darkstr, 3);
+            ADD_FLOAT(_T("brightstr"), dehalo.brightstr, 3);
+            ADD_NUM(_T("lowsens"), dehalo.lowsens);
+            ADD_NUM(_T("highsens"), dehalo.highsens);
+            ADD_FLOAT(_T("ss"), dehalo.ss, 3);
+            ADD_NUM(_T("search_rade"), dehalo.searchRade);
+            ADD_NUM(_T("search_radi"), dehalo.searchRadi);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-dehalo ") << tmp.str().substr(1);
+        } else if (param->dehalo.enable) {
+            cmd << _T(" --vpp-dehalo");
+        }
+    }
+    if (param->finedehalo != defaultPrm->finedehalo) {
+        tmp.str(tstring());
+        if (!param->finedehalo.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->finedehalo.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), finedehalo.mode, list_vpp_dehalo_mode);
+            ADD_FLOAT(_T("rx"), finedehalo.rx, 3);
+            ADD_FLOAT(_T("ry"), finedehalo.ry, 3);
+            ADD_FLOAT(_T("darkstr"), finedehalo.darkstr, 3);
+            ADD_FLOAT(_T("brightstr"), finedehalo.brightstr, 3);
+            ADD_NUM(_T("lowsens"), finedehalo.lowsens);
+            ADD_NUM(_T("highsens"), finedehalo.highsens);
+            ADD_FLOAT(_T("ss"), finedehalo.ss, 3);
+            ADD_NUM(_T("search_rade"), finedehalo.searchRade);
+            ADD_NUM(_T("search_radi"), finedehalo.searchRadi);
+            ADD_NUM(_T("thmi"), finedehalo.thmi);
+            ADD_NUM(_T("thma"), finedehalo.thma);
+            ADD_NUM(_T("thlimi"), finedehalo.thlimi);
+            ADD_NUM(_T("thlima"), finedehalo.thlima);
+            ADD_NUM(_T("showmask"), finedehalo.showmask);
+            ADD_BOOL(_T("excl"), finedehalo.excl);
+            ADD_FLOAT(_T("edgeproc"), finedehalo.edgeproc, 3);
+            if (param->finedehalo.edge != defaultPrm->finedehalo.edge) {
+                tmp << _T(",edge=") << param->finedehalo.edge.c_str();
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-finedehalo ") << tmp.str().substr(1);
+        } else if (param->finedehalo.enable) {
+            cmd << _T(" --vpp-finedehalo");
+        }
+    }
+    if (param->guidedfilter != defaultPrm->guidedfilter) {
+        tmp.str(tstring());
+        if (!param->guidedfilter.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->guidedfilter.enable || save_disabled_prm) {
+            ADD_NUM(_T("radius"), guidedfilter.radius);
+            ADD_FLOAT(_T("eps"), guidedfilter.eps, 4);
+            ADD_BOOL(_T("chroma"), guidedfilter.chroma);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-guidedfilter ") << tmp.str().substr(1);
+        } else if (param->guidedfilter.enable) {
+            cmd << _T(" --vpp-guidedfilter");
+        }
+    }
+    if (param->clahe != defaultPrm->clahe) {
+        tmp.str(tstring());
+        if (!param->clahe.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->clahe.enable || save_disabled_prm) {
+            ADD_NUM(_T("tiles_x"), clahe.tiles_x);
+            ADD_NUM(_T("tiles_y"), clahe.tiles_y);
+            ADD_FLOAT(_T("slope"), clahe.slope, 3);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-clahe ") << tmp.str().substr(1);
+        } else if (param->clahe.enable) {
+            cmd << _T(" --vpp-clahe");
+        }
+    }
+    if (param->dehaze != defaultPrm->dehaze) {
+        tmp.str(tstring());
+        if (!param->dehaze.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->dehaze.enable || save_disabled_prm) {
+            ADD_NUM(_T("patch_radius"), dehaze.patch_radius);
+            ADD_FLOAT(_T("omega"), dehaze.omega, 6);
+            ADD_FLOAT(_T("t_floor"), dehaze.t_floor, 6);
+            ADD_FLOAT(_T("atm_light"), dehaze.atm_light, 6);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-dehaze ") << tmp.str().substr(1);
+        } else if (param->dehaze.enable) {
+            cmd << _T(" --vpp-dehaze");
+        }
+    }
+    if (param->dering != defaultPrm->dering) {
+        tmp.str(tstring());
+        if (!param->dering.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->dering.enable || save_disabled_prm) {
+            ADD_NUM(_T("mrad"), dering.mrad);
+            ADD_NUM(_T("mthr"), dering.mthr);
+            ADD_FLOAT(_T("sigma"), dering.sigma, 3);
+            ADD_NUM(_T("thr"), dering.thr);
+            ADD_FLOAT(_T("elast"), dering.elast, 2);
+            ADD_NUM(_T("darkthr"), dering.darkthr);
+            ADD_NUM(_T("minp"), dering.minp);
+            ADD_NUM(_T("msmooth"), dering.msmooth);
+            ADD_NUM(_T("drrep"), dering.drrep);
+            ADD_NUM(_T("sharp"), dering.sharp);
+            if (param->dering.planes != defaultPrm->dering.planes) {
+                tstring p;
+                if (param->dering.planes[0]) p += _T(":y");
+                if (param->dering.planes[1]) p += _T(":u");
+                if (param->dering.planes[2]) p += _T(":v");
+                tmp << _T(",planes=") << ((p.length() > 0) ? p.substr(1) : _T(""));
+            }
+            ADD_BOOL(_T("showmask"), dering.showmask);
+            ADD_BOOL(_T("protect"), dering.protect);
+            if (param->dering.edge != defaultPrm->dering.edge) {
+                tmp << _T(",edge=") << param->dering.edge.c_str();
+            }
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-hqdering ") << tmp.str().substr(1);
+        } else if (param->dering.enable) {
+            cmd << _T(" --vpp-hqdering");
+        }
+    }
     if (param->msharpen != defaultPrm->msharpen) {
         tmp.str(tstring());
         if (!param->msharpen.enable && save_disabled_prm) {
@@ -8438,6 +15906,9 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         if (param->msharpen.enable || save_disabled_prm) {
             ADD_FLOAT(_T("strength"), msharpen.strength, 3);
             ADD_FLOAT(_T("threshold"), msharpen.threshold, 3);
+            ADD_FLOAT(_T("slope"), msharpen.slope, 3);
+            ADD_FLOAT(_T("luma_limit"), msharpen.luma_limit, 3);
+            ADD_FLOAT(_T("block_protect"), msharpen.block_protect, 3);
             ADD_BOOL(_T("highq"), msharpen.highq);
             ADD_BOOL(_T("mask"), msharpen.mask);
         }
@@ -8445,6 +15916,22 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             cmd << _T(" --vpp-msharpen ") << tmp.str().substr(1);
         } else if (param->msharpen.enable) {
             cmd << _T(" --vpp-msharpen");
+        }
+    }
+    if (param->cas != defaultPrm->cas) {
+        tmp.str(tstring());
+        if (!param->cas.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->cas.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("sharpness"), cas.sharpness, 3);
+            ADD_BOOL(_T("chroma"), cas.chroma);
+            ADD_BOOL(_T("hdr"), cas.hdr);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-cas ") << tmp.str().substr(1);
+        } else if (param->cas.enable) {
+            cmd << _T(" --vpp-cas");
         }
     }
     if (param->warpsharp != defaultPrm->warpsharp) {
@@ -8458,11 +15945,34 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_NUM(_T("type"), warpsharp.type);
             ADD_FLOAT(_T("depth"), warpsharp.depth, 3);
             ADD_NUM(_T("chroma"), warpsharp.chroma);
+            ADD_FLOAT(_T("depth_min"), warpsharp.depth_min, 3);
+            ADD_FLOAT(_T("depth_max"), warpsharp.depth_max, 3);
+            ADD_FLOAT(_T("edge_thr"), warpsharp.edge_thr, 3);
+            ADD_FLOAT(_T("gamma"), warpsharp.gamma, 3);
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vpp-warpsharp ") << tmp.str().substr(1);
         } else if (param->warpsharp.enable) {
             cmd << _T(" --vpp-warpsharp");
+        }
+    }
+    if (param->detailsharpen != defaultPrm->detailsharpen) {
+        tmp.str(tstring());
+        if (!param->detailsharpen.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->detailsharpen.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("z"), detailsharpen.z, 3);
+            ADD_FLOAT(_T("sstr"), detailsharpen.sstr, 3);
+            ADD_FLOAT(_T("power"), detailsharpen.power, 3);
+            ADD_FLOAT(_T("ldmp"), detailsharpen.ldmp, 3);
+            ADD_NUM(_T("mode"), detailsharpen.mode);
+            ADD_BOOL(_T("med"), detailsharpen.med);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-detailsharpen ") << tmp.str().substr(1);
+        } else if (param->detailsharpen.enable) {
+            cmd << _T(" --vpp-detailsharpen");
         }
     }
     if (param->curves != defaultPrm->curves) {
@@ -8476,11 +15986,28 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_STR(_T("g"), curves.prm.g);
             ADD_STR(_T("b"), curves.prm.b);
             ADD_STR(_T("all"), curves.all);
+            ADD_LST(_T("interp"), curves.interp, list_vpp_curves_interp);
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vpp-curves ") << tmp.str().substr(1);
         } else if (param->curves.enable) {
             cmd << _T(" --vpp-curves");
+        }
+    }
+    if (param->softlight != defaultPrm->softlight) {
+        tmp.str(tstring());
+        if (!param->softlight.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->softlight.enable || save_disabled_prm) {
+            ADD_LST(_T("mode"), softlight.mode, list_vpp_softlight_mode);
+            ADD_LST(_T("formula"), softlight.formula, list_vpp_softlight_formula);
+            ADD_BOOL(_T("skipblack"), softlight.skipblack);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-softlight ") << tmp.str().substr(1);
+        } else if (param->softlight.enable) {
+            cmd << _T(" --vpp-softlight");
         }
     }
     if (param->tweak != defaultPrm->tweak) {
@@ -8493,7 +16020,11 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             ADD_FLOAT(_T("contrast"), tweak.contrast, 3);
             ADD_FLOAT(_T("gamma"), tweak.gamma, 3);
             ADD_FLOAT(_T("saturation"), tweak.saturation, 3);
+            ADD_FLOAT(_T("vibrance"), tweak.vibrance, 3);
             ADD_FLOAT(_T("hue"), tweak.hue, 3);
+            ADD_BOOL(_T("coring"), tweak.coring);
+            ADD_FLOAT(_T("start_hue"), tweak.startHue, 3);
+            ADD_FLOAT(_T("end_hue"), tweak.endHue, 3);
             ADD_BOOL(_T("swapuv"), tweak.swapuv);
             ADD_FLOAT(_T("y_offset"),  tweak.y.offset, 3);
             ADD_FLOAT(_T("y_gain"),    tweak.y.gain, 3);
@@ -8539,6 +16070,46 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
             }
         }
     }
+    if (param->v360 != defaultPrm->v360) {
+        tmp.str(tstring());
+        if (!param->v360.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->v360.enable || save_disabled_prm) {
+            ADD_LST(_T("in"), v360.in_proj, list_vpp_v360_proj);
+            ADD_LST(_T("out"), v360.out_proj, list_vpp_v360_proj);
+            ADD_FLOAT(_T("yaw"), v360.yaw, 3);
+            ADD_FLOAT(_T("pitch"), v360.pitch, 3);
+            ADD_FLOAT(_T("roll"), v360.roll, 3);
+            ADD_FLOAT(_T("in_hfov"), v360.in_hfov, 3);
+            ADD_FLOAT(_T("h_fov"), v360.out_hfov, 3);
+            ADD_NUM(_T("w"), v360.w);
+            ADD_NUM(_T("h"), v360.h);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-v360 ") << tmp.str().substr(1);
+        } else if (param->v360.enable) {
+            cmd << _T(" --vpp-v360");
+        }
+    }
+    if (param->lenscorrection != defaultPrm->lenscorrection) {
+        tmp.str(tstring());
+        if (!param->lenscorrection.enable && save_disabled_prm) {
+            tmp << _T(",enable=false");
+        }
+        if (param->lenscorrection.enable || save_disabled_prm) {
+            ADD_FLOAT(_T("k1"), lenscorrection.k1, 3);
+            ADD_FLOAT(_T("k2"), lenscorrection.k2, 3);
+            ADD_FLOAT(_T("cx"), lenscorrection.cx, 3);
+            ADD_FLOAT(_T("cy"), lenscorrection.cy, 3);
+            ADD_FLOAT(_T("vignette"), lenscorrection.vignette, 3);
+        }
+        if (!tmp.str().empty()) {
+            cmd << _T(" --vpp-lenscorrection ") << tmp.str().substr(1);
+        } else if (param->lenscorrection.enable) {
+            cmd << _T(" --vpp-lenscorrection");
+        }
+    }
     if (param->deband != defaultPrm->deband) {
         tmp.str(tstring());
         if (!param->deband.enable && save_disabled_prm) {
@@ -8561,6 +16132,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                 ADD_NUM(_T("dither_c"), deband.ditherC);
             }
             ADD_NUM(_T("sample"), deband.sample);
+            ADD_NUM(_T("seed"), deband.seed);
             ADD_BOOL(_T("blurfirst"), deband.blurFirst);
             ADD_BOOL(_T("rand_each_frame"), deband.randEachFrame);
         }
@@ -8615,13 +16187,14 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
                 ADD_LST2(_T("alpha_mode"), param->overlay[i], overlayDefault, alphaMode, list_vpp_overlay_alpha_mode);
                 ADD_FLOAT2(_T("lumakey_threshold"), param->overlay[i], overlayDefault, lumaKey.threshold, 3);
                 ADD_FLOAT2(_T("lumakey_tolerance"), param->overlay[i], overlayDefault, lumaKey.tolerance, 3);
-                ADD_FLOAT2(_T("lumakey_shoftness"), param->overlay[i], overlayDefault, lumaKey.shoftness, 3);
+                ADD_FLOAT2(_T("lumakey_softness"), param->overlay[i], overlayDefault, lumaKey.shoftness, 3);
                 ADD_BOOL2(_T("loop"), param->overlay[i], overlayDefault, loop);
             }
             if (!tmp.str().empty()) {
                 cmd << _T(" --vpp-overlay ") << tmp.str().substr(1);
-            } else if (param->deband.enable) {
-                cmd << _T(" --vpp-overlay");
+            } else if (param->overlay[i].enable) {
+                // 値なし指定ではパーサが要素を追加しないため、既定値だけでも有効な要素を復元する。
+                cmd << _T(" --vpp-overlay alpha_mode=") << get_chr_from_value(list_vpp_overlay_alpha_mode, (int)param->overlay[i].alphaMode);
             }
         }
     }
@@ -8672,6 +16245,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     OPT_FLOAT(_T("--seekto"), seekToSec, 2);
     OPT_TCHAR(_T("--input-format"), AVInputFormat);
     OPT_TSTR(_T("--output-format"), muxOutputFormat);
+    OPT_BOOL(_T("--y4m-timestamp"), _T(""), y4mTimestamp);
     OPT_STR(_T("--video-tag"), videoCodecTag);
     OPT_TSTR(_T("--avcodec-prms"), avcodec_videnc_prms);
     for (auto &m : param->videoMetadata) {
@@ -8704,12 +16278,21 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     for (int i = 0; i < param->nAudioSelectCount; i++) {
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY) {
-            cmd << _T(" --audio-codec ") << printTrack(pAudioSelect);
+            // トラックID 0 (トラック指定なし)、コーデック自動選択の場合は、それぞれ出力しない
+            tstring prm;
+            if (pAudioSelect->trackID != 0) {
+                prm += printTrack(pAudioSelect);
+            }
             if (pAudioSelect->encCodec != RGY_AVCODEC_AUTO) {
-                cmd << _T("?") << pAudioSelect->encCodec;
+                if (prm.length() > 0) prm += _T("?");
+                prm += pAudioSelect->encCodec;
             }
             if (pAudioSelect->encCodecPrm.length() > 0) {
-                cmd << _T(":") << pAudioSelect->encCodecPrm;
+                prm += _T(":") + pAudioSelect->encCodecPrm;
+            }
+            cmd << _T(" --audio-codec");
+            if (prm.length() > 0) {
+                cmd << _T(" ") << prm;
             }
         }
     }
@@ -8718,7 +16301,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
             && pAudioSelect->encCodecProfile.length() > 0) {
-            cmd << _T(" --audio-profile ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->encCodecProfile;
+            cmd << _T(" --audio-profile ") << printTrackPrm(pAudioSelect) << pAudioSelect->encCodecProfile;
         }
     }
 
@@ -8731,7 +16314,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
                 if (!bitratestr.empty()) bitratestr += _T(",");
                 bitratestr += bitrate.print();
             }
-            cmd << _T(" --audio-bitrate ") << printTrack(pAudioSelect) << _T("?") << bitratestr;
+            cmd << _T(" --audio-bitrate ") << printTrackPrm(pAudioSelect) << bitratestr;
         }
     }
     OPT_BOOL(_T("--audio-encode-other-codec-only"), _T(""), audioEncodeOtherCodecOnly);
@@ -8739,7 +16322,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
             && pAudioSelect->encQuality.first) {
-            cmd << _T(" --audio-quality ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->encQuality.second;
+            cmd << _T(" --audio-quality ") << printTrackPrm(pAudioSelect) << pAudioSelect->encQuality.second;
         }
     }
 #if !FOR_AUO
@@ -8752,7 +16335,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
             }
             if (j > 0) tmp << _T(",");
             if (pAudioSelect->streamChannelSelect[j] != RGY_CHANNEL_AUTO) {
-                tmp << char_to_tstring(pAudioSelect->streamChannelOut[j]);
+                tmp << char_to_tstring(pAudioSelect->streamChannelSelect[j]);
             }
             if (pAudioSelect->streamChannelOut[j] != RGY_CHANNEL_AUTO) {
                 tmp << _T(":");
@@ -8760,7 +16343,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
             }
         }
         if (!tmp.str().empty()) {
-            cmd << _T(" --audio-stream ") << printTrack(pAudioSelect) << _T("?") << tmp.str();
+            cmd << _T(" --audio-stream ") << printTrackPrm(pAudioSelect) << tmp.str();
         }
     }
 #endif
@@ -8770,15 +16353,15 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
             && pAudioSelect->encSamplingRate > 0) {
-            cmd << _T(" --audio-samplerate ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->encSamplingRate;
+            cmd << _T(" --audio-samplerate ") << printTrackPrm(pAudioSelect) << pAudioSelect->encSamplingRate;
         }
     }
     OPT_LST(_T("--audio-resampler"), audioResampler, list_resampler);
     for (int i = 0; i < param->nAudioSelectCount; i++) {
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
-            && pAudioSelect->filter.length() > 0) {
-            cmd << _T(" --audio-resampler ") << printTrack(pAudioSelect) << _T("?") << char_to_tstring(pAudioSelect->resamplerPrm);
+            && pAudioSelect->resamplerPrm.length() > 0) {
+            cmd << _T(" --audio-resampler ") << printTrackPrm(pAudioSelect) << char_to_tstring(pAudioSelect->resamplerPrm);
         }
     }
 
@@ -8786,32 +16369,32 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
             && pAudioSelect->filter.length() > 0) {
-            cmd << _T(" --audio-filter ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->filter;
+            cmd << _T(" --audio-filter ") << printTrackPrm(pAudioSelect) << pAudioSelect->filter;
         }
     }
     for (int i = 0; i < param->nAudioSelectCount; i++) {
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->encCodec != RGY_AVCODEC_COPY
             && pAudioSelect->addDelayMs != 0.0) {
-            cmd << _T(" --audio-delay ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->addDelayMs;
+            cmd << _T(" --audio-delay ") << printTrackPrm(pAudioSelect) << pAudioSelect->addDelayMs;
         }
     }
     for (int i = 0; i < param->nAudioSelectCount; i++) {
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (pAudioSelect->bsf.length() > 0) {
-            cmd << _T(" --audio-bsf ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->bsf;
+            cmd << _T(" --audio-bsf ") << printTrackPrm(pAudioSelect) << pAudioSelect->bsf;
         }
         if (pAudioSelect->disposition.length() > 0) {
-            cmd << _T(" --audio-disposition ") << printTrack(pAudioSelect) << _T("?") << pAudioSelect->disposition;
+            cmd << _T(" --audio-disposition ") << printTrackPrm(pAudioSelect) << pAudioSelect->disposition;
         }
         for (auto &m : pAudioSelect->metadata) {
-            cmd << _T(" --audio-metadata ") << printTrack(pAudioSelect) << _T("?") << m;
+            cmd << _T(" --audio-metadata ") << printTrackPrm(pAudioSelect) << m;
         }
     }
     for (int i = 0; i < param->nAudioSelectCount; i++) {
         const AudioSelect *pAudioSelect = param->ppAudioSelectList[i];
         if (!rgy_disable_gen_cmd(disable_flags, RGYDisableGenCmdFlags::FilePath) && pAudioSelect->extractFilename.length() > 0) {
-            cmd << _T(" --audio-file ") << printTrack(pAudioSelect) << _T("?");
+            cmd << _T(" --audio-file ") << printTrackPrm(pAudioSelect);
             if (pAudioSelect->extractFormat.length() > 0) {
                 cmd << pAudioSelect->extractFormat << _T(":");
             }
@@ -8896,22 +16479,60 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     OPT_BOOL(_T("--keep-leading-frames"), _T(""), keepLeadingFrames);
 
     tmp.str(tstring());
+    bool hasSubCopy = false;
     for (int i = 0; i < param->nSubtitleSelectCount; i++) {
-        tmp << _T(",") << param->ppSubtitleSelectList[i]->trackID;
-        if (param->ppSubtitleSelectList[i]->asdata) {
-            tmp << _T("?asdata");
+        const SubtitleSelect *pSubSelect = param->ppSubtitleSelectList[i];
+        if (pSubSelect->encCodec != RGY_AVCODEC_COPY) {
+            continue;
+        }
+        hasSubCopy = true;
+        // トラックID 0 はトラック指定なしを意味するので、トラック番号としては出力しない
+        if (pSubSelect->trackID != 0) {
+            tmp << _T(",") << printTrack(pSubSelect);
+            if (pSubSelect->asdata) {
+                tmp << _T("?asdata");
+            }
+        } else if (pSubSelect->asdata) {
+            tmp << _T(",asdata");
         }
     }
-    if (!tmp.str().empty()) {
-        cmd << _T(" --sub-copy ") << tmp.str().substr(1);
+    if (hasSubCopy) {
+        cmd << _T(" --sub-copy");
+        if (!tmp.str().empty()) {
+            cmd << _T(" ") << tmp.str().substr(1);
+        }
+    }
+    for (int i = 0; i < param->nSubtitleSelectCount; i++) {
+        const SubtitleSelect *pSubSelect = param->ppSubtitleSelectList[i];
+        if (pSubSelect->encCodec.empty() || pSubSelect->encCodec == RGY_AVCODEC_COPY) {
+            continue;
+        }
+        tstring prm;
+        if (pSubSelect->trackID != 0) {
+            prm += printTrack(pSubSelect);
+        }
+        if (pSubSelect->encCodec != RGY_AVCODEC_AUTO) {
+            if (!prm.empty()) prm += _T("?");
+            prm += pSubSelect->encCodec;
+        }
+        if (!pSubSelect->encCodecPrm.empty()) {
+            prm += _T(":") + pSubSelect->encCodecPrm;
+        }
+        if (!pSubSelect->decCodecPrm.empty()) {
+            prm += _T("#") + pSubSelect->decCodecPrm;
+        }
+        cmd << _T(" --sub-codec");
+        if (!prm.empty()) {
+            cmd << _T(" ") << prm;
+        }
     }
     for (int i = 0; i < param->nSubtitleSelectCount; i++) {
         const SubtitleSelect *pSubSelect = param->ppSubtitleSelectList[i];
         if (pSubSelect->disposition.length() > 0) {
-            cmd << _T(" --sub-disposition ") << printTrack(pSubSelect) << _T("?") << pSubSelect->disposition;
+            cmd << _T(" --sub-disposition ") << printTrackPrm(pSubSelect) << pSubSelect->disposition;
         }
         for (auto &m : pSubSelect->metadata) {
-            cmd << _T(" --sub-metadata ") << printTrack(pSubSelect) << _T("?") << m;
+            cmd << _T(" --sub-metadata ") << printTrackPrm(pSubSelect) << m;
         }
     }
     tmp.str(tstring());
@@ -8964,33 +16585,43 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     }
     for (int i = 0; i < param->nSubtitleSelectCount; i++) {
         if (param->ppSubtitleSelectList[i]->bsf.length() > 0) {
-            cmd << _T(" --sub-bsf ") << printTrack(param->ppSubtitleSelectList[i]) << _T("?") << param->ppSubtitleSelectList[i]->bsf;
+            cmd << _T(" --sub-bsf ") << printTrackPrm(param->ppSubtitleSelectList[i]) << param->ppSubtitleSelectList[i]->bsf;
         }
     }
 
     tmp.str(tstring());
     for (int i = 0; i < param->nDataSelectCount; i++) {
-        tmp << _T(",") << param->ppDataSelectList[i]->trackID;
+        if (param->ppDataSelectList[i]->trackID != 0) { // トラックID 0 はトラック指定なしなので出力しない
+            tmp << _T(",") << printTrack(param->ppDataSelectList[i]);
+        }
     }
-    if (!tmp.str().empty()) {
-        cmd << _T(" --data-copy ") << tmp.str().substr(1);
+    if (param->nDataSelectCount > 0) {
+        cmd << _T(" --data-copy");
+        if (!tmp.str().empty()) {
+            cmd << _T(" ") << tmp.str().substr(1);
+        }
     }
     tmp.str(tstring());
     for (int i = 0; i < param->nDataSelectCount; i++) {
         const DataSelect *pDataSelect = param->ppDataSelectList[i];
         if (pDataSelect->disposition.length() > 0) {
-            cmd << _T(" --data-disposition ") << printTrack(pDataSelect) << _T("?") << pDataSelect->disposition;
+            cmd << _T(" --data-disposition ") << printTrackPrm(pDataSelect) << pDataSelect->disposition;
         }
         for (auto &m : pDataSelect->metadata) {
-            cmd << _T(" --data-metadata ") << printTrack(pDataSelect) << _T("?") << m;
+            cmd << _T(" --data-metadata ") << printTrackPrm(pDataSelect) << m;
         }
     }
 
     for (int i = 0; i < param->nAttachmentSelectCount; i++) {
-        tmp << _T(",") << param->ppAttachmentSelectList[i]->trackID;
+        if (param->ppAttachmentSelectList[i]->trackID != 0) { // トラックID 0 はトラック指定なしなので出力しない
+            tmp << _T(",") << param->ppAttachmentSelectList[i]->trackID;
+        }
     }
-    if (!tmp.str().empty()) {
-        cmd << _T(" --attachment-copy ") << tmp.str().substr(1);
+    if (param->nAttachmentSelectCount > 0) {
+        cmd << _T(" --attachment-copy");
+        if (!tmp.str().empty()) {
+            cmd << _T(" ") << tmp.str().substr(1);
+        }
     }
     tmp.str(tstring());
 
@@ -8998,12 +16629,13 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         if (!rgy_disable_gen_cmd(disable_flags, RGYDisableGenCmdFlags::FilePath) && src.filename.length() > 0) {
             cmd << _T(" --attachment-source ") << _T("\"") << src.filename << _T("\"");
             for (const auto &channel : src.select) {
-                cmd << _T(":");
                 tmp.str(tstring());
                 for (const auto& metadata : channel.second.metadata) {
                     tmp << _T(";metadata=") << metadata;
                 }
-                if (!tmp.str().empty()) {
+                if (tmp.str().empty()) continue; // 出力する内容が無い場合は区切りの ":" も出力しない
+                cmd << _T(":");
+                {
                     cmd << tmp.str().substr(1);
                 }
             }
@@ -9056,21 +16688,25 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         }
     }
     if (param->timecode || param->timecodeFile.length() > 0) {
-        cmd << (param->timecode ? _T("--timecode ") : _T("--no-timecode "));
+        cmd << (param->timecode ? _T(" --timecode") : _T(" --no-timecode"));
         if (param->timecodeFile.length() > 0) {
-            cmd << param->timecodeFile;
+            cmd << _T(" \"") << param->timecodeFile << _T("\"");
         }
     }
 
     OPT_LST(_T("--input-hevc-bsf"), hevcbsf, list_hevc_bsf_mode);
+    if (param->adaptResolution != defaultPrm->adaptResolution) {
+        cmd << _T(" --adapt-resolution ") << param->adaptResolution.first << _T("x") << param->adaptResolution.second;
+    }
     OPT_STR_PATH(_T("--tcfile-in"), tcfileIn);
     if (param->timebase != defaultPrm->timebase) {
-        cmd << _T("--timebase ") << param->timebase.n() << _T("/") << param->timebase.d();
+        cmd << _T(" --timebase ") << param->timebase.n() << _T("/") << param->timebase.d();
     }
 
     OPT_BOOL(_T("--ssim"), _T("--no-ssim"), metric.ssim);
     OPT_BOOL(_T("--psnr"), _T("--no-psnr"), metric.psnr);
 
+#if ENABLE_VMAF
     if (param->metric.vmaf != defaultPrm->metric.vmaf) {
         tmp.str(tstring());
         if (!param->metric.vmaf.enable && save_disabled_prm) {
@@ -9085,8 +16721,11 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vmaf ") << tmp.str().substr(1);
+        } else if (param->metric.vmaf.enable) {
+            cmd << _T(" --vmaf");
         }
     }
+#endif //#if ENABLE_VMAF
 #if ENABLE_LIBVSHIP
     OPT_BOOL(_T("--vship-ssimulacra2"), _T("--no-vship-ssimulacra2"), metric.vshipSsimu2.enable);
     if (param->metric.vshipButteraugli != defaultPrm->metric.vshipButteraugli) {
@@ -9100,6 +16739,8 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vship-butteraugli ") << tmp.str().substr(1);
+        } else if (param->metric.vshipButteraugli.enable) {
+            cmd << _T(" --vship-butteraugli");
         }
     }
     if (param->metric.vshipCvvdp != defaultPrm->metric.vshipCvvdp) {
@@ -9109,11 +16750,13 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
         }
         if (param->metric.vshipCvvdp.enable || save_disabled_prm) {
             ADD_STR(_T("model"), metric.vshipCvvdp.model);
-            ADD_STR(_T("model_config_json"), metric.vshipCvvdp.model_config_json);
+            ADD_PATH(_T("model_config_json"), metric.vshipCvvdp.model_config_json.c_str());
             ADD_BOOL(_T("resize"), metric.vshipCvvdp.resize);
         }
         if (!tmp.str().empty()) {
             cmd << _T(" --vship-cvvdp ") << tmp.str().substr(1);
+        } else if (param->metric.vshipCvvdp.enable) {
+            cmd << _T(" --vship-cvvdp");
         }
     }
 #endif //#if ENABLE_LIBVSHIP
@@ -9136,8 +16779,11 @@ tstring gen_cmd(const RGYParamControl *param, const RGYParamControl *defaultPrm,
     OPT_NUM(_T("--thread-csp"), threadCsp);
     if (param->threadParams != defaultPrm->threadParams) {
         cmd << _T(" --thread-affinity ")    << param->threadParams.to_string(RGYParamThreadType::affinity);
+#if defined(_WIN32) || defined(_WIN64)
+        // --thread-priority / --thread-throttling はWindowsのみのオプション
         cmd << _T(" --thread-priority ")    << param->threadParams.to_string(RGYParamThreadType::priority);
         cmd << _T(" --thread-throttling ") << param->threadParams.to_string(RGYParamThreadType::throttling);
+#endif
     }
     OPT_LST(_T("--simd-csp"), simdCsp, list_simd);
     OPT_NUM(_T("--max-procfps"), procSpeedLimit);
@@ -9207,6 +16853,7 @@ tstring gen_cmd(const RGYParamControl *param, const RGYParamControl *defaultPrm,
         }
     }
     OPT_NUM(_T("--perf-monitor-interval"), perfMonitorInterval);
+    OPT_STR_PATH(_T("--python"), pythonPath);
     if (param->parentProcessID != defaultPrm->parentProcessID) {
         cmd << strsprintf(_T(" --parent-pid %x"), param->parentProcessID);
     }
@@ -9234,6 +16881,16 @@ tstring gen_cmd(const RGYParamControl *param, const RGYParamControl *defaultPrm,
         }
     }
     OPT_NUM(_T("--opencl-build-threads"), openclBuildThreads);
+#if ENCODER_QSV
+    OPT_NUM(_T("--opencl-task-threads"), openclTaskThreads);
+#endif
+    OPT_TSTR(_T("--cl-perf-dump"), clPerfDumpDir);
+    if (param->clPerfTimelineSec != defaultPrm->clPerfTimelineSec && param->clPerfTimelineSec != 0.0) {
+        cmd << _T(" --cl-perf-timeline ") << param->clPerfTimelineSec;
+    }
+    OPT_TSTR(_T("--cl-perf-disasm-tool"), clPerfDisasmTool);
+    OPT_TSTR(_T("--ocloc-path"), clPerfOclocPath);
+    OPT_TSTR(_T("--rga-path"), clPerfRgaPath);
     OPT_BOOL(_T("--process-monitor-dev-usage"), _T(""), processMonitorDevUsage);
     OPT_BOOL(_T("--process-monitor-dev-usage-reset"), _T(""), processMonitorDevUsageReset);
 
@@ -9256,6 +16913,7 @@ tstring gen_cmd(const RGYParamControl *param, const RGYParamControl *defaultPrm,
         if (!tmp.str().empty()) {
             cmd << _T(" --parallel ") << tmp.str().substr(1);
         }
+        OPT_BOOL(_T("--parallel-force-large-memory-filters"), _T(""), parallelEnc.forceLargeMemoryFilters);
     }
     return cmd.str();
 }
@@ -9417,8 +17075,9 @@ tstring gen_cmd_help_common() {
         _T("                                trim video for the frame range specified.\n")
         _T("                                 frame range should not overlap each other.\n")
         _T("   --seek [<int>:][<int>:]<int>[.<int>] (hh:mm:ss.ms)\n")
-        _T("                                skip video for the time specified,\n")
-        _T("                                 seek will be inaccurate but fast.\n")
+        _T("                                skip video for the time specified.\n")
+        _T("                                 avhw/avsw: fast keyframe seek.\n")
+        _T("                                 avi/avs/vpy: frame accurate.\n")
         _T("   --seekto [<int>:][<int>:]<int>[.<int>] (hh:mm:ss.ms)\n")
         _T("                                time to end encoding.\n")
         _T("   --input-format <string>      set input format of input file.\n")
@@ -9427,10 +17086,14 @@ tstring gen_cmd_help_common() {
         _T("                                 if format is not specified, output format will\n")
         _T("                                 be guessed from output file extension.\n")
         _T("                                 set \"raw\" for H.264/ES output.\n")
-        _T("   --audio-copy [<int>[,...]]   mux audio with video during output.\n")
+        _T("   --y4m-timestamp             add XTIMEBASE to y4m header and timestamps to FRAME lines.\n")
+        _T("   --audio-copy [<int/string>[,...]]\n")
+        _T("                                mux audio with video during output.\n")
         _T("                                 could be only used with\n")
         _T("                                 avhw/avsw reader and avcodec muxer.\n")
         _T("                                 by default copies all audio tracks.\n")
+        _T("                                 prefix track number with ! to exclude it.\n")
+        _T("                                 prefix language with ! to exclude it.\n")
         _T("                                 \"--audio-copy 1,2\" will extract\n")
         _T("                                 audio track #1 and #2.\n")
         _T("   --audio-codec [<int>?]<string>\n")
@@ -9514,11 +17177,16 @@ tstring gen_cmd_help_common() {
         _T("                                  frame num should start from 0.\n")
 #endif //#if ENABLE_KEYFRAME_INSERT
         _T("   --sub-source <string>        input extra subtitle file.\n")
-        _T("   --sub-copy [<int>[,...]]     copy subtitle to output file.\n")
+        _T("   --sub-copy [<int/string>[,...]]\n")
+        _T("                                copy subtitle to output file.\n")
+        _T("                                 prefix track number with ! to exclude it.\n")
+        _T("                                 prefix language with ! to exclude it.\n")
         _T("                                 these could be only used with\n")
         _T("                                 avhw/avsw reader and avcodec muxer.\n")
         _T("                                 below are optional,\n")
         _T("                                  in [<int>?], specify track number to copy.\n")
+        _T("   --sub-codec [<int/string>?]<string>\n")
+        _T("                                convert subtitle to specified format.\n")
         _T("   --sub-disposition [<int>?]<string>\n")
         _T("                                set disposition for the specified subtitle track.\n")
         _T("                                disposition for the unspecified tracks will be reset.\n")
@@ -9527,7 +17195,9 @@ tstring gen_cmd_help_common() {
         _T("                                 - copy ... copy metadata from input (default)\n")
         _T("                                 - clear ... do not set metadata\n")
         _T("   --sub-bsf [<int>?]<string>   set bitstream filter to subtitle track.\n")
-        _T("   --data-copy [<int>[,...]]       copy data stream to output file.\n")
+        _T("   --data-copy [<int/string>[,...]]\n")
+        _T("                                copy data stream to output file.\n")
+        _T("                                 prefix track number or language with ! to exclude it.\n")
         _T("   --attachment-copy [<int>[,...]] copy attachment stream to output file.\n")
         _T("   --attachment-source <string> add file as attachment stream.\n")
         _T("\n")
@@ -9554,12 +17224,16 @@ tstring gen_cmd_help_common() {
         _T("   --timecode [<string>]        output timecode file.\n")
         _T("\n")
         _T("   --tcfile-in <string>         input timecode file, will not work with --avhw.\n")
-        _T("   --tc-timebase <int>/<int>    timebase of input timecode.\n")
+        _T("   --timebase <int>/<int>       timebase of input timecode.\n")
         _T("\n")
         _T("   --input-hevc-bsf <string>    switch hevc bitstream filter used for hw decoder input\n")
         _T("                                 - internal   ... use internal implementation (default)\n")
         _T("                                 - libavcodec ... use hevc_mp4toannexb bsf\n"),
         DEFAULT_IGNORE_DECODE_ERROR);
+    str += _T("\n")
+        _T("   --adapt-resolution <int>x<int>\n")
+        _T("                                入力途中の解像度変更で許容する最大解像度を指定する。\n")
+        _T("                                avhwではデコーダ、avswでは入力サーフェスを指定値で確保する。\n");
     str += _T("\n")
         _T("   --input-pixel-format <string>  set input pixel format for avdevice\n")
         _T("   --offset-video-dts-advance  offset timestamp to cancel bframe delay\n")
@@ -9608,700 +17282,1410 @@ tstring gen_cmd_help_common() {
     return str;
 }
 
+// 表示候補はパーサと同じ列挙表から取り、help専用の値テーブルを二重管理しない。
+tstring rgy_cmd_help_values(const CX_DESC *list) {
+    tstring result = _T("        values: ");
+    std::vector<tstring> seen;
+    if (list != nullptr) {
+        for (size_t i = 0; list[i].desc != nullptr; ++i) {
+            const tstring value = list[i].desc;
+            if (std::find(seen.begin(), seen.end(), value) != seen.end()) continue;
+            if (!seen.empty()) result += _T(", ");
+            result += value;
+            seen.push_back(value);
+        }
+    }
+    return seen.empty() ? tstring() : result + _T("\n");
+}
+
+// 共通部とエンコーダ固有部の見出しをまとめ、同じ用途を分断せず表示する。
+// 見出しのない行は先頭へ残し、分類の記載漏れを検証器から隠さない。
+tstring rgy_cmd_help_vpp_sections(const tstring& help) {
+    struct Section { const TCHAR *id; const TCHAR *name; };
+    static const Section sections[] = {
+        { _T("deinterlace"), _T("Deinterlace") }, { _T("denoise"), _T("Denoise") },
+        { _T("edge"), _T("Edge enhancement") }, { _T("deband"), _T("Deband") },
+        { _T("color"), _T("Color adjustment") }, { _T("resize"), _T("Resize and geometry") },
+        { _T("framerate"), _T("Frame rate and interpolation") }, { _T("overlay"), _T("Overlay") },
+        { _T("ai"), _T("AI") }, { _T("other"), _T("Other settings") }
+    };
+    // 説明は29桁目へ揃え、長い宣言だけ1空白にする。二度まとめても同じ配置を保つ。
+    const auto alignDescription = [](const tstring& source) {
+        const auto first = source.find_first_not_of(_T(" \t"));
+        if (first == tstring::npos) return source;
+        const auto text = source.substr(first);
+        if (text.compare(0, 7, _T("values:")) == 0) return tstring(28, _T(' ')) + text;
+        size_t end = tstring::npos;
+        if (first == 6 && text.find(_T("=<")) != tstring::npos) {
+            end = source.find_first_of(_T(" \t"), first);
+        } else if (first == 3 && text.compare(0, 6, _T("--vpp-")) == 0) {
+            end = source.find_first_of(_T(" \t"), first);
+            if (end != tstring::npos) {
+                const auto argument = source.find_first_not_of(_T(" \t"), end);
+                if (argument != tstring::npos && (source[argument] == _T('<') || source[argument] == _T('[')))
+                    end = source.find_first_of(_T(" \t"), argument);
+            }
+        } else if (first >= 8) {
+            return tstring(28, _T(' ')) + text;
+        }
+        if (end == tstring::npos) return source;
+        const auto description = source.find_first_not_of(_T(" \t"), end);
+        if (description == tstring::npos) return source.substr(0, end);
+        return source.substr(0, end) + tstring(end < 28 ? 28 - end : 1, _T(' ')) + source.substr(description);
+    };
+    std::vector<tstring> content(_countof(sections));
+    tstring unclassified;
+    int current = -1;
+    for (auto line : split(help, _T("\n"))) {
+        if (!line.empty() && line.back() == _T('\r')) line.pop_back();
+        bool heading = false;
+        for (size_t i = 0; i < _countof(sections); ++i) {
+            const auto prefix = tstring(_T("  [")) + sections[i].id + _T("] ");
+            if (line.compare(0, prefix.size(), prefix) == 0) {
+                current = (int)i;
+                heading = true;
+                break;
+            }
+        }
+        if (!heading) (current < 0 ? unclassified : content[current]) += alignDescription(line) + _T("\n");
+    }
+    if (unclassified.find_first_not_of(_T(" \t\r\n")) == tstring::npos) unclassified.clear();
+    tstring result = unclassified;
+    for (size_t i = 0; i < _countof(sections); ++i) {
+        auto& block = content[i];
+        while (!block.empty() && (block.front() == _T('\n') || block.front() == _T('\r'))) block.erase(block.begin());
+        while (!block.empty() && (block.back() == _T('\n') || block.back() == _T('\r'))) block.pop_back();
+        if (block.empty()) continue;
+        result += tstring(_T("\n  [")) + sections[i].id + _T("] ") + sections[i].name + _T("\n") + block + _T("\n");
+    }
+    return result;
+}
+
 tstring gen_cmd_help_vpp() {
     tstring str;
 #if ENABLE_VPP_ORDER
-    str += print_list_options(_T("--vpp-order <string>"), get_list_vpp_filter().data(), 0);
+    str += _T("\n  [other] Other settings\n");
+    str += _T("   --vpp-order <filter[,filter...]> Filter order; unspecified filters retain their normal order. (default: derived)\n");
+    str += rgy_cmd_help_values(get_list_vpp_filter().data());
 #endif
+    str += _T("\n  [other] Other settings\n");
+    str += _T("   --vpp-deint-csp <string> Select the colorspace used for deinterlacing. (default: input)\n");
+    str += rgy_cmd_help_values(list_vpp_deint_csp);
 #if ENABLE_VPP_FILTER_COLORSPACE
-    str += strsprintf(_T("\n")
-        _T("   --vpp-colorspace [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     Converts colorspace of the video.\n")
-        _T("    params\n")
-        _T("      matrix=<from>:<to>\n")
-        _T("        bt709, smpte170m, bt470bg, smpte240m, YCgCo, fcc, GBR,\n")
-        _T("        bt2020nc, bt2020c\n")
-        _T("      colorprim=<from>:<to>\n")
-        _T("        bt709, smpte170m, bt470m, bt470bg, smpte240m, film, bt2020\n")
-        _T("      transfer=<from>:<to>\n")
-        _T("        bt709, smpte170m, bt470m, bt470bg, smpte240m, linear,\n")
-        _T("        log100, log316, iec61966-2-4, iec61966-2-1,\n")
-        _T("        bt2020-10, bt2020-12, smpte2084, arib-srd-b67\n")
-        _T("      range=<from>:<to>\n")
-        _T("        limited, full\n")
-        _T("      lut3d=<path>\n")
-        _T("      lut3d_interp=<string>\n")
-        _T("        nearest, trilinear, tetrahedral, pyramid, prism\n")
-        _T("      hdr2sdr=<string>     Enables HDR10 to SDR.\n")
-        _T("                             hable, mobius, reinhard, bt2390, none\n")
-        _T("      source_peak=<float>     (default: %.1f)\n")
-        _T("      ldr_nits=<float>        (default: %.1f)\n")
-        _T("      desat_base=<float>      (default: %.2f)\n")
-        _T("      desat_strength=<float>  (default: %.2f)\n")
-        _T("      desat_exp=<float>       (default: %.2f)\n"),
-        FILTER_DEFAULT_COLORSPACE_HDR_SOURCE_PEAK,
-        FILTER_DEFAULT_COLORSPACE_LDRNITS,
-        FILTER_DEFAULT_HDR2SDR_DESAT_BASE,
-        FILTER_DEFAULT_HDR2SDR_DESAT_STRENGTH,
-        FILTER_DEFAULT_HDR2SDR_DESAT_EXP
-    );
+    str += _T("\n  [color] Color adjustment\n");
+    str += _T("   --vpp-colorspace [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Convert colorspace, transfer characteristics, or HDR tone mapping.\n    params\n");
+    str += _T("      matrix=<from>:<to>          Matrix conversion; retain the input matrix when unspecified. (default: derived)\n");
+    str += rgy_cmd_help_values(list_colormatrix);
+    str += _T("      colorprim=<from>:<to>       Primaries conversion; retain the input primaries when unspecified. (default: derived)\n");
+    str += rgy_cmd_help_values(list_colorprim);
+    str += _T("      transfer=<from>:<to>        Transfer conversion; retain the input transfer when unspecified. (default: derived)\n");
+    str += rgy_cmd_help_values(list_transfer);
+    str += _T("      range=<from>:<to>           Signal-range conversion (limited or full); retain the input range when unspecified. (default: derived)\n");
+    str += _T("        values: limited, full\n");
+    str += _T("      lut3d=<path>                3D LUT file.\n");
+    str += _T("      lut3d_interp=<string>       3D LUT interpolation. (default: tetrahedral)\n");
+    str += rgy_cmd_help_values(list_vpp_colorspace_lut3d_interp);
+    str += _T("        when: lut3d\n");
+    str += _T("      hdr2sdr=<string>            HDR-to-SDR tone-mapping operator. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_hdr2sdr);
+    str += _T("        bt2446a converts BT.2020 HLG to BT.709 with ITU-R BT.2446 method A.\n");
+    str += _T("        bt2446a-preview also applies the fixed HLG 75% reference-white correction.\n");
+    str += _T("        bt2446a requires source_peak=1000 and ldr_nits=100, and does not use desat_*, approx_gamma, or scene_ref.\n");
+    str += strsprintf(_T("      source_peak=<float>         HDR source peak luminance in nits. (default: %.1f)\n"), FILTER_DEFAULT_COLORSPACE_HDR_SOURCE_PEAK);
+    str += _T("        when: hdr2sdr!=none\n");
+    str += strsprintf(_T("      ldr_nits=<float>            Target SDR peak luminance in nits. (default: %.1f)\n"), FILTER_DEFAULT_COLORSPACE_LDRNITS);
+    str += _T("        when: hdr2sdr!=none\n");
+    str += strsprintf(_T("      desat_base=<float>          Base luminance for highlight desaturation. (default: %.2f)\n"), FILTER_DEFAULT_HDR2SDR_DESAT_BASE);
+    str += _T("        bt2446a and bt2446a-preview ignore desat_*.\n");
+    str += _T("        when: hdr2sdr=hable,mobius,reinhard,bt2390\n");
+    str += strsprintf(_T("      desat_strength=<float>      Highlight desaturation strength. (default: %.2f)\n"), FILTER_DEFAULT_HDR2SDR_DESAT_STRENGTH);
+    str += _T("        when: hdr2sdr=hable,mobius,reinhard,bt2390\n");
+    str += strsprintf(_T("      desat_exp=<float>           Highlight desaturation exponent. (default: %.2f)\n"), FILTER_DEFAULT_HDR2SDR_DESAT_EXP);
+    str += _T("        when: hdr2sdr=hable,mobius,reinhard,bt2390\n");
 #endif
 #if ENABLE_LIBPLACEBO
-    str += strsprintf(_T("\n")
-        _T("   --vpp-libplacebo-tonemapping [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     Converts colorspace of the video.\n")
-        _T("    params\n")
-        _T("      src_csp=<string>         input colorspace (default: %s)\n")
-        _T("      dst_csp=<string>         output colorspace (default: %s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_csp, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SRC_CSP),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_csp, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_CSP))
-        + print_list(list_vpp_libplacebo_tone_mapping_csp) + _T("\n");
-    str += strsprintf(_T("\n")
-        _T("      src_max=<float>          input max (nits) (default: %d(HDR)/%d(SDR))\n")
-        _T("      src_min=<float>          input min (nits) (default: %.4f(HDR)/%.4f(SDR))\n")
-        _T("      dst_max=<float>          output max (nits) (default: %d(HDR)/%d(SDR))\n")
-        _T("      dst_min=<float>          output min (nits) (default: %.4f(HDR)/%.4f(SDR))\n"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MAX_HDR, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MAX_SDR,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MIN_HDR, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MIN_SDR,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MAX_HDR, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MAX_SDR,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MIN_HDR, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_NIT_MIN_SDR);
-    str += strsprintf(_T("")
-        _T("      dynamic_peak_detection=<bool>  Enable dynamic peak detection (default:%s)\n")
-        _T("      smooth_period=<float>          Smoothing coefficient for detected values (default:%.1f)\n")
-        _T("      scene_threshold_low=<float>    Lower threshold for scene change detection (dB) (default:%.1f)\n")
-        _T("      scene_threshold_high=<float>   Upper threshold for scene change detection (dB) (default:%.1f)\n")
-        _T("      percentile=<float>             Percentile to consider for luminance histogram (default:%.3f)\n")
-        _T("      black_cutoff=<float>           Black level cutoff intensity (PQ) (default:%.1f)\n"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DYNAMIC_PEAK_DETECTION ? _T("true") : _T("false"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SMOOTH_PERIOD,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SCENE_THRESHOLD_LOW,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SCENE_THRESHOLD_HIGH,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_PERCENTILE,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_BLACK_CUTOFF);
-    str += strsprintf(_T("")
-        _T("      gamut_mapping=<string>          Gamut mapping mode\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_gamut_mapping, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_GAMUT_MAPPING));
-    str += print_list(list_vpp_libplacebo_tone_mapping_gamut_mapping);
-    str += strsprintf(_T("\n")
-        _T("      tonemapping_function=<string>   Tone mapping function\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_function, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_TONEMAPPING_FUNCTION));
-    str += print_list(list_vpp_libplacebo_tone_mapping_function);
-    str += strsprintf(_T("\n")
-        _T("      tone_constants=<string>  Tone mapping constants (e.g. \"exposure=0.25\")\n")
-        _T("      metadata=<string>        Metadata source to use\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_metadata, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_METADATA));
-    str += print_list(list_vpp_libplacebo_tone_mapping_metadata);
-    str += strsprintf(_T("\n")
-        _T("      contrast_recovery=<float> Contrast recovery strength (default:%.1f)\n")
-        _T("      contrast_smoothness=<float> Contrast recovery lowpass kernel size (default:%.1f)\n")
-        _T("      inverse_tone_mapping=<bool> Inverse tone mapping (default:%s)\n")
-        _T("      visualize_lut=<bool>     Visualize tone mapping curve (default:%s)\n")
-        _T("      show_clipping=<bool>     Highlight clipped pixels (default:%s)\n")
-        _T("      use_dovi=<bool>          Use Dolby Vision RPU (default:%s)\n"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_CONTRAST_RECOVERY,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_CONTRAST_SMOOTHNESS,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_INVERSE_TONE_MAPPING ? _T("true") : _T("false"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_VISUALIZE_LUT ? _T("true") : _T("false"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SHOW_CLIPPING ? _T("true") : _T("false"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_USE_DOVI < 0 ? _T("auto") : (FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_USE_DOVI ? _T("true") : _T("false")));
-    str += strsprintf(_T("")
-        _T("      lut_type=<string>         LUT interpretation method\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_lut_type, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_LUT_TYPE));
-    str += print_list(list_vpp_libplacebo_tone_mapping_lut_type);
-    str += strsprintf(_T("\n")
-        _T("      dst_pl_transfer=<string>     Output transfer function (must be used with dst_colorprim)\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_transfer, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_TRANSFER));
-    str += print_list(list_vpp_libplacebo_tone_mapping_transfer);
-    str += strsprintf(_T("\n")
-        _T("      dst_pl_colorprim=<string>    Output primaries (must be used with dst_transfer)\n")
-        _T("                                (default:%s)\n"),
-        get_cx_desc(list_vpp_libplacebo_tone_mapping_colorprim, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_COLORPRIM));
-    str += print_list(list_vpp_libplacebo_tone_mapping_colorprim);
-    str += strsprintf(_T("\n")
-        _T("      knee_adaptation=<float>    Knee adaptation speed (default:%.2f)\n")
-        _T("      knee_min=<float>           Minimum knee point (default:%.2f)\n")
-        _T("      knee_max=<float>           Maximum knee point (default:%.2f)\n")
-        _T("      knee_default=<float>       Default knee point (default:%.2f)\n")
-        _T("      knee_offset=<float>        Knee offset (default:%.2f)\n")
-        _T("      slope_tuning=<float>       Slope tuning (default:%.2f)\n")
-        _T("      slope_offset=<float>       Slope offset (default:%.2f)\n")
-        _T("      spline_contrast=<float>    Spline contrast (default:%.2f)\n")
-        _T("      reinhard_contrast=<float>  Reinhard contrast (default:%.2f)\n")
-        _T("      linear_knee=<float>        Linear knee point (default:%.2f)\n")
-        _T("      exposure=<float>           Exposure adjustment (default:%.2f)\n"),
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_ADAPTATION,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_MIN,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_MAX,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_DEFAULT,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_OFFSET,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SLOPE_TUNING,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SLOPE_OFFSET,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SPLINE_CONTRAST,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_REINHARD_CONTRAST,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_LINEAR_KNEE,
-        FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_EXPOSURE);
-    str += strsprintf(_T("\n")
-        _T("   --vpp-libplacebo-tonemapping-lut <string>\n")
-        _T("     LUT file for tone mapping.\n"));
+    str += _T("\n  [color] Color adjustment\n");
+    str += _T("   --vpp-libplacebo-tonemapping [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Convert HDR/SDR colorspace with libplacebo tone mapping.\n    params\n");
+    str += _T("      src_csp=<string>            Input colorspace. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_csp);
+    str += _T("      dst_csp=<string>            Output colorspace. (default: sdr)\n");
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_csp);
+    str += _T("      src_max=<float>             Maximum input luminance; inferred from HDR/SDR input. (default: derived)\n");
+    str += _T("      src_min=<float>             Minimum input luminance; inferred from HDR/SDR input. (default: derived)\n");
+    str += _T("      dst_max=<float>             Maximum output luminance; inferred from output HDR/SDR colorspace. (default: derived)\n");
+    str += _T("      dst_min=<float>             Minimum output luminance; inferred from output HDR/SDR colorspace. (default: derived)\n");
+    str += strsprintf(_T("      dynamic_peak_detection=<bool>  Detect changing signal peak luminance. (default: %s)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DYNAMIC_PEAK_DETECTION ? _T("true") : _T("false"));
+    str += strsprintf(_T("      smooth_period=<float>       Peak-detection smoothing period. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SMOOTH_PERIOD);
+    str += strsprintf(_T("      scene_threshold_low=<float> Low scene-change threshold in dB. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SCENE_THRESHOLD_LOW);
+    str += strsprintf(_T("      scene_threshold_high=<float>  High scene-change threshold in dB. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SCENE_THRESHOLD_HIGH);
+    str += strsprintf(_T("      percentile=<float>          Peak-detection luminance percentile. (default: %.3f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_PERCENTILE);
+    str += strsprintf(_T("      black_cutoff=<float>        Peak-detection black cutoff in PQ. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_BLACK_CUTOFF);
+    str += strsprintf(_T("      gamut_mapping=<string>      Gamut-mapping algorithm. (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_gamut_mapping, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_GAMUT_MAPPING));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_gamut_mapping);
+    str += strsprintf(_T("      tonemapping_function=<string>  Tone-mapping curve. (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_function, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_TONEMAPPING_FUNCTION));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_function);
+    str += strsprintf(_T("      metadata=<string>           Source of signal metadata. (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_metadata, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_METADATA));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_metadata);
+    str += strsprintf(_T("      contrast_recovery=<float>   Recover local contrast. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_CONTRAST_RECOVERY);
+    str += strsprintf(_T("      contrast_smoothness=<float> Contrast-recovery lowpass kernel size. (default: %.1f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_CONTRAST_SMOOTHNESS);
+    str += strsprintf(_T("      inverse_tone_mapping=<bool> Expand SDR content into HDR. (default: %s)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_INVERSE_TONE_MAPPING ? _T("true") : _T("false"));
+    str += strsprintf(_T("      visualize_lut=<bool>        Show the tone-mapping LUT. (default: %s)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_VISUALIZE_LUT ? _T("true") : _T("false"));
+    str += strsprintf(_T("      show_clipping=<bool>        Highlight clipped pixels. (default: %s)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SHOW_CLIPPING ? _T("true") : _T("false"));
+    str += strsprintf(_T("      use_dovi=<int>              Dolby Vision RPU: -1=automatic, 0=ignore, 1=use. (default: %d, range: -1..1)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_USE_DOVI);
+    str += _T("      lut_path=<path>             LUT file for tone mapping.\n");
+    str += _T("      lut_type=<string>           LUT interpretation; use the libplacebo default when unspecified. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_lut_type);
+    str += strsprintf(_T("      dst_pl_transfer=<string>    Output transfer function; pair with dst_pl_colorprim. (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_transfer, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_TRANSFER));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_transfer);
+    str += strsprintf(_T("      dst_pl_colorprim=<string>   Output primaries; pair with dst_pl_transfer. (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_colorprim, FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_COLORPRIM));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_colorprim);
+    str += strsprintf(_T("      knee_adaptation=<float>     Knee adaptation speed. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_ADAPTATION);
+    str += strsprintf(_T("      knee_min=<float>            Minimum knee point. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_MIN);
+    str += strsprintf(_T("      knee_max=<float>            Maximum knee point. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_MAX);
+    str += strsprintf(_T("      knee_default=<float>        Default knee point. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_DEFAULT);
+    str += strsprintf(_T("      knee_offset=<float>         Knee offset. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_KNEES_OFFSET);
+    str += strsprintf(_T("      slope_tuning=<float>        Spline slope tuning. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SLOPE_TUNING);
+    str += strsprintf(_T("      slope_offset=<float>        Spline slope offset. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SLOPE_OFFSET);
+    str += strsprintf(_T("      spline_contrast=<float>     Spline contrast. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_SPLINE_CONTRAST);
+    str += strsprintf(_T("      reinhard_contrast=<float>   Reinhard contrast. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_REINHARD_CONTRAST);
+    str += strsprintf(_T("      linear_knee=<float>         Linear knee point. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_LINEAR_KNEE);
+    str += strsprintf(_T("      exposure=<float>            Exposure adjustment. (default: %.2f)\n"), FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_EXPOSURE);
+    str += _T("\n  [color] Color adjustment\n");
+    str += _T("   --vpp-libplacebo-tonemapping-lut <path> LUT file for tone mapping.\n");
 #endif
-    str += strsprintf(_T("\n")
-        _T("   --vpp-delogo <string>[,<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     remove half-transparent logo with the specified logo file.\n")
-        _T("     the logo file should be created by logoscan.auf.\n")
-        _T("    params\n")
-        _T("      select=<string>           set target logo name or auto select file\n")
-        _T("                                 or logo index starting from 1.\n")
-        _T("      pos=<int>:<int>           set delogo pos offset.\n")
-        _T("      depth=<int>               set delogo depth. [default:%d]\n")
-        _T("      y=<int>                   set delogo y  param.\n")
-        _T("      cb=<int>                  set delogo cb param.\n")
-        _T("      cr=<int>                  set delogo cr param.\n")
+    str += _T("\n  [overlay] Overlay and subtitles\n");
+    str += _T("   --vpp-delogo <path>[,<param1>=<value>][,<param2>=<value>][...] Remove a translucent logo using a logo file created by logoscan.auf.\n");
+    str += _T("    params\n");
+    str += _T("      select=<string>             Logo name, automatic-selection file, or one-based logo index.\n");
+    str += _T("      pos=<int>:<int>             Horizontal and vertical logo offset. (default: 0:0)\n");
+    str += strsprintf(_T("      depth=<int>                 Logo depth. (default: %d)\n"), FILTER_DEFAULT_DELOGO_DEPTH);
+    str += _T("      y=<int>                     Luma offset. (default: 0)\n");
+    str += _T("      cb=<int>                    Cb offset. (default: 0)\n");
+    str += _T("      cr=<int>                    Cr offset. (default: 0)\n");
 #if ENCODER_NVENC
-        _T("      auto_fade=<bool>          adjust fade value dynamically.\n")
-        _T("      auto_nr=<bool>            adjust strength of noise reduction dynamically.\n")
-        _T("      nr_area=<int>             area of noise reduction near logo.\n")
-        _T("      nr_value=<int>            strength of noise reduction near logo.\n")
-        _T("      log=<bool>                output log for auto_fade/auto_nr.\n")
+    str += _T("      auto_fade=<bool>            Adjust fade dynamically. (default: false)\n");
+    str += _T("      auto_nr=<bool>              Adjust noise reduction dynamically. (default: false)\n");
+    str += _T("      nr_area=<int>               Noise-reduction area around the logo. (default: 0)\n");
+    str += _T("      nr_value=<int>              Noise-reduction strength near the logo. (default: 0)\n");
+    str += _T("      log=<bool>                  Write automatic fade/noise-reduction logs. (default: false)\n");
 #endif
-        ,
-        FILTER_DEFAULT_DELOGO_DEPTH);
 #if ENABLE_VPP_FILTER_AFS
-    str += strsprintf(_T("\n")
-        _T("   --vpp-afs [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable auto field shift deinterlacer\n")
-        _T("    params\n")
-        _T("      preset=<string>\n")
-        _T("          default, triple, double, anime, cinema, min_afterimg,\n")
-        _T("          24fps, 24fps_sd, 30fps\n")
-        _T("      ini=<string>\n")
-        _T("          read setting from ini file specified (output of afs.auf)\n")
-        _T("\n")
-        _T("      !! params from preset & ini will be overrided by user settings below !!\n")
-        _T("\n")
-        _T("                   Aviutlでのパラメータ名\n")
-        _T("      top=<int>           (上)         clip range to scan (default=%d)\n")
-        _T("      bottom=<int>        (下)         clip range to scan (default=%d)\n")
-        _T("      left=<int>          (左)         clip range to scan (default=%d)\n")
-        _T("      right=<int>         (右)         clip range to scan (default=%d)\n")
-        _T("                                        left & right must be muitiple of 4\n")
-        _T("      method_switch=<int> (切替点)     (default=%d, 0-256)\n")
-        _T("      coeff_shift=<int>   (判定比)     (default=%d, 0-256)\n")
-        _T("      thre_shift=<int>    (縞(シフト)) stripe(shift)thres (default=%d, 0-1024)\n")
-        _T("      thre_deint=<int>    (縞(解除))   stripe(deint)thres (default=%d, 0-1024)\n")
-        _T("      thre_motion_y=<int> (Y動き)      Y motion threshold (default=%d, 0-1024)\n")
-        _T("      thre_motion_c=<int> (C動き)      C motion threshold (default=%d, 0-1024)\n")
-        _T("      level=<int>         (解除Lv)     set deint level    (default=%d, 0-4\n")
-        _T("      shift=<bool>  (フィールドシフト) enable field shift (default=%s)\n")
-        _T("      drop=<bool>   (ドロップ)         enable frame drop  (default=%s)\n")
-        _T("      smooth=<bool> (スムージング)     enable smoothing   (default=%s)\n")
-        _T("      24fps=<bool>  (24fps化)          force 30fps->24fps (default=%s)\n")
-        _T("      tune=<bool>   (調整モード)       show scan result   (default=%s)\n")
-        _T("      rff=<bool>                       rff flag aware     (default=%s)\n")
-        _T("      timecode=<bool>                  output timecode    (default=%s)\n")
-        _T("      log=<bool>                       output log         (default=%s)\n"),
-        FILTER_DEFAULT_AFS_CLIP_TB, FILTER_DEFAULT_AFS_CLIP_TB,
-        FILTER_DEFAULT_AFS_CLIP_LR, FILTER_DEFAULT_AFS_CLIP_LR,
-        FILTER_DEFAULT_AFS_METHOD_SWITCH, FILTER_DEFAULT_AFS_COEFF_SHIFT,
-        FILTER_DEFAULT_AFS_THRE_SHIFT, FILTER_DEFAULT_AFS_THRE_DEINT,
-        FILTER_DEFAULT_AFS_THRE_YMOTION, FILTER_DEFAULT_AFS_THRE_CMOTION,
-        FILTER_DEFAULT_AFS_ANALYZE,
-        FILTER_DEFAULT_AFS_SHIFT   ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_DROP    ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_SMOOTH  ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_FORCE24 ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_TUNE    ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_RFF     ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_TIMECODE ? _T("on") : _T("off"),
-        FILTER_DEFAULT_AFS_LOG      ? _T("on") : _T("off"));
+    str += _T("\n  [deinterlace] Deinterlace\n");
+    str += _T("   --vpp-afs [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Automatic field-shift deinterlacing.\n    main: preset, 24fps, drop, smooth, shift, level, method_switch, coeff_shift, thre_shift, thre_deint, thre_motion_y, thre_motion_c, tune\n    params\n");
+    str += _T("      preset=<string>             Load an AFS preset before applying parameters below. (default: default)\n");
+    str += rgy_cmd_help_values(list_afs_preset);
+    str += _T("      ini=<path>                  Load settings exported by afs.auf; explicit parameters override loaded settings.\n");
+    str += strsprintf(_T("      top=<int>                   Top scan clipping. (default: %d)\n"), FILTER_DEFAULT_AFS_CLIP_TB);
+    str += strsprintf(_T("      bottom=<int>                Bottom scan clipping. (default: %d)\n"), FILTER_DEFAULT_AFS_CLIP_TB);
+    str += strsprintf(_T("      left=<int>                  Left scan clipping; use a multiple of 4. (default: %d)\n"), FILTER_DEFAULT_AFS_CLIP_LR);
+    str += strsprintf(_T("      right=<int>                 Right scan clipping; use a multiple of 4. (default: %d)\n"), FILTER_DEFAULT_AFS_CLIP_LR);
+    str += strsprintf(_T("      method_switch=<int>         Field-shift method switching threshold. (default: %d, range: 0..256)\n"), FILTER_DEFAULT_AFS_METHOD_SWITCH);
+    str += strsprintf(_T("      coeff_shift=<int>           Field-shift decision coefficient. (default: %d, range: 0..256)\n"), FILTER_DEFAULT_AFS_COEFF_SHIFT);
+    str += strsprintf(_T("      thre_shift=<int>            Stripe threshold for field shifting. (default: %d, range: 0..1024)\n"), FILTER_DEFAULT_AFS_THRE_SHIFT);
+    str += strsprintf(_T("      thre_deint=<int>            Stripe threshold for deinterlacing. (default: %d, range: 0..1024)\n"), FILTER_DEFAULT_AFS_THRE_DEINT);
+    str += strsprintf(_T("      thre_motion_y=<int>         Luma motion threshold. (default: %d, range: 0..1024)\n"), FILTER_DEFAULT_AFS_THRE_YMOTION);
+    str += strsprintf(_T("      thre_motion_c=<int>         Chroma motion threshold. (default: %d, range: 0..1024)\n"), FILTER_DEFAULT_AFS_THRE_CMOTION);
+    str += strsprintf(_T("      level=<int>                 Deinterlacing analysis level. (default: %d, range: 0..4)\n"), FILTER_DEFAULT_AFS_ANALYZE);
+    str += strsprintf(_T("      shift=<bool>                Enable field shifting. (default: %s)\n"), FILTER_DEFAULT_AFS_SHIFT ? _T("true") : _T("false"));
+    str += strsprintf(_T("      drop=<bool>                 Enable frame dropping. (default: %s)\n"), FILTER_DEFAULT_AFS_DROP ? _T("true") : _T("false"));
+    str += strsprintf(_T("      smooth=<bool>               Smooth dropped-frame timing. (default: %s)\n"), FILTER_DEFAULT_AFS_SMOOTH ? _T("true") : _T("false"));
+    str += strsprintf(_T("      24fps=<bool>                Force 30fps-to-24fps conversion. (default: %s)\n"), FILTER_DEFAULT_AFS_FORCE24 ? _T("true") : _T("false"));
+    str += strsprintf(_T("      tune=<string>               Visualize AFS analysis. (default: %s)\n"), get_cx_desc(list_afs_tune_mode, FILTER_DEFAULT_AFS_TUNE));
+    str += rgy_cmd_help_values(list_afs_tune_mode);
+    str += strsprintf(_T("      rff=<bool>                  Honor repeat-first-field flags. (default: %s)\n"), FILTER_DEFAULT_AFS_RFF ? _T("true") : _T("false"));
+    str += strsprintf(_T("      timecode=<bool>             Write timecodes. (default: %s)\n"), FILTER_DEFAULT_AFS_TIMECODE ? _T("true") : _T("false"));
+    str += strsprintf(_T("      log=<bool>                  Write an AFS log. (default: %s)\n"), FILTER_DEFAULT_AFS_LOG ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_NNEDI_UPSCALE
+    str += _T("\n  [resize] Resize and geometry\n");
+    str += _T("   --vpp-nnedi-upscale [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Edge-directed 2x upscale with the NNEDI network.\n    main: nns, nsize, quality, prescreen\n    params\n");
+    str += _T("     Output is exactly 2x the input. Even-sized progressive 4:2:0, 4:4:4 or monochrome input is required.\n");
+    str += _T("      nsize=<string>              NNEDI neighborhood size. (default: 32x4)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_nsize);
+    str += _T("      nns=<int>                   Number of neurons. (default: 32)\n");
+    str += _T("        values: 16, 32, 64, 128, 256\n");
+    str += _T("      quality=<string>            Calculation quality. (default: fast)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_quality);
+    str += _T("      prescreen=<int>             Prescreening mode; modes 0 and 1 are unsupported. (default: 2, range: 2..4)\n");
+    str += _T("      errortype=<string>          Network error metric. (default: abs)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
+    str += _T("      clamp=<int>                 Output clamping mode. (default: 1, range: 0..4)\n");
+    str += _T("      shift=<string>              Half-pixel correction interpolation. (default: linear)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_upscale_shift);
+    str += _T("      weightfile=<path>           Weights file; Windows searches nnedi3_weights.bin, Linux uses embedded weights.\n");
 #endif
 #if ENABLE_VPP_FILTER_NNEDI
-    str += strsprintf(_T("\n")
-        _T("   --vpp-nnedi [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable nnedi deinterlacer\n")
-        _T("    params\n")
-        _T("      field=<string>\n")
-        _T("          auto (default)    Generate latter field from first field.\n")
-        _T("          top               Generate bottom field using top field.\n")
-        _T("          bottom            Generate top field using bottom field.\n")
-        _T("      nns=<int>             Neurons of neural net (default: 32)\n")
-        _T("                              16, 32, 64, 128, 256\n")
-        _T("      nszie=<int>x<int>     Area size neural net uses to generate a pixel.\n")
-        _T("                              8x6, 16x6, 32x6, 48x6, 8x4, 16x4, 32x4(default)\n")
-        _T("      quality=<string>      quality settings\n")
-        _T("                              fast (default), slow\n")
-        _T("      prescreen=<string>    (default: new_block)\n")
-        _T("          none              No pre-screening is done and all pixels will be\n")
-        _T("                            generated by neural net.\n")
-        _T("          original          Runs prescreener to determine which pixel to apply\n")
-        _T("          new               neural net, other pixels will be generated from\n")
-        _T("                            simple interpolation.\n")
-        _T("          original_block    GPU optimized ver of original/new.\n")
-        _T("          new_block\n")
-        _T("      errortype=<string>    Select weight parameter for neural net.\n")
-        _T("                              abs (default), square\n")
-        _T("      prec=<string>         Select calculation precision.\n")
-        _T("                              auto (default), fp16, fp32\n")
-        _T("      weightfile=<string>   Set path of weight file. By default (not specified),\n")
-        _T("                              internal weight params will be used.\n"));
+    str += _T("\n  [deinterlace] Deinterlace\n");
+    str += _T("   --vpp-nnedi [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     NNEDI deinterlacing.\n    main: field, nns, nsize, quality, prescreen\n    params\n");
+    str += _T("      planes=<string>             Target planes; colon-separated combinations are also accepted. (default: all)\n");
+    str += _T("        values: all, y, u, v, y:u:v\n");
+    str += _T("      field=<string>              Target output field. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_field);
+    str += _T("      nsize=<string>              NNEDI neighborhood size. (default: 32x4)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_nsize);
+    str += _T("      nns=<int>                   Number of neurons. (default: 32)\n");
+    str += _T("        values: 16, 32, 64, 128, 256\n");
+    str += _T("      quality=<string>            Calculation quality. (default: fast)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_quality);
+    str += _T("      prescreen=<int>             Prescreening mode; modes 0 and 1 are unsupported. (default: 2, range: 2..4)\n");
+    str += _T("      errortype=<string>          Network error metric. (default: abs)\n");
+    str += rgy_cmd_help_values(list_vpp_nnedi_error_type);
+    str += _T("      prec=<string>               Accepted for compatibility and ignored.\n");
+    str += _T("      clamp=<int>                 Output clamping mode. (default: 1, range: 0..4)\n");
+    str += _T("      double_height=<bool>        Double height; supported with field=auto, top or bottom. (default: false)\n");
+    str += _T("      weightfile=<path>           Weights file; Windows searches nnedi3_weights.bin, Linux uses embedded weights.\n");
 #endif
 #if ENABLE_VPP_FILTER_YADIF
-    str += strsprintf(_T("\n")
-        _T("   --vpp-yadif [<param1>=<value>]\n")
-        _T("     enable yadif deinterlacer\n")
-        _T("    params\n")
-        _T("      mode=<string>\n")
-        _T("          auto (default)    Generate latter field using first field.\n")
-        _T("          tff               Generate bottom field using top field.\n")
-        _T("          bff               Generate top field using bottom field.\n")
-        _T("          bob               Generate one frame from each field.\n")
-        _T("          bob_tff           Generate one frame from each field assuming tff.\n")
-        _T("          bob_bff           Generate one frame from each field assuming bff.\n"));
+    str += _T("\n  [deinterlace] Deinterlace\n");
+    str += _T("   --vpp-yadif [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     YADIF deinterlacing.\n    params\n");
+    str += _T("      mode=<string>               Frame output or one output frame per field (bob). (default: auto)\n");
+    str += _T("        values: auto, tff, bff, bob, bob_tff, bob_bff\n");
 #endif
 #if ENABLE_VPP_FILTER_DECOMB
-    str += strsprintf(_T("\n")
-        _T("   --vpp-decomb [<param1>=<value>]\n")
-        _T("     enable decomb deinterlacer\n")
-        _T("    params\n")
-        _T("      full=<bool>           deinterlace all frames\n")
-        _T("      threshold=<int>       default %d (0 - 255)\n")
-        _T("      dthreshold=<int>      default %d (0 - 255)\n")
-        _T("      blend=<bool>          blend rather than interpolate\n"),
-        FILTER_DEFAULT_DECOMB_THRESHOLD, FILTER_DEFAULT_DECOMB_DTHRESHOLD);
+    str += _T("\n  [deinterlace] Deinterlace\n");
+    str += _T("   --vpp-decomb [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Decomb deinterlacing.\n    params\n");
+    str += strsprintf(_T("      full=<bool>                 Deinterlace every frame. (default: %s)\n"), FILTER_DEFAULT_DECOMB_FULL ? _T("true") : _T("false"));
+    str += strsprintf(_T("      threshold=<int>             Combing threshold. (default: %d, range: 0..255)\n"), FILTER_DEFAULT_DECOMB_THRESHOLD);
+    str += strsprintf(_T("      dthreshold=<int>            Deinterlacing threshold. (default: %d, range: 0..255)\n"), FILTER_DEFAULT_DECOMB_DTHRESHOLD);
+    str += strsprintf(_T("      blend=<bool>                Blend rather than interpolate. (default: %s)\n"), FILTER_DEFAULT_DECOMB_BLEND ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_BWDIF
+    str += _T("\n  [deinterlace] Deinterlace\n");
+    str += _T("   --vpp-bwdif [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Motion-adaptive deinterlacing with w3fdif and cubic interpolation.\n    params\n");
+    str += _T("      mode=<string>               Same-rate frames or double-rate bob output. (default: frame)\n");
+    str += rgy_cmd_help_values(list_vpp_bwdif_mode);
+    str += _T("      order=<string>              Input field order. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_bwdif_order);
+    str += strsprintf(_T("      thr=<float>                 Motion threshold. (default: %.1f, range: 0..100)\n"), FILTER_DEFAULT_BWDIF_THR);
+#endif
+#if ENABLE_VPP_FILTER_MAA
+    str += _T("\n  [edge] Edge enhancement\n");
+    str += _T("   --vpp-maa [<param1>=<value>][,<param2>=<value>][...]\n");
+    str += _T("     Masked anti-aliasing for animated and cel-shaded content.\n    params\n");
+    str += _T("      ss=<float>                  Supersampling factor. (default: 2.0, range: 1..4)\n");
+    str += _T("      aa=<int>                    Luma anti-aliasing strength. (default: 48, range: 0..255)\n");
+    str += _T("      aac=<int>                   Chroma strength; follows max(0, aa-8) when aa is explicitly set. (default: derived, range: 0..255)\n");
+    str += _T("      mask=<bool>                 Enable edge masking. (default: true)\n");
+    str += _T("      mthresh=<int>               Edge threshold; higher values detect fewer edges. (default: 7, range: 1..255)\n");
+    str += _T("      chroma=<bool>               Process chroma planes; increases processing cost. (default: false)\n");
+    str += _T("      show=<int>                  Debug display: 0=normal, 1=mask, 2=mask with anti-aliasing. (default: 0, range: 0..2)\n");
+    str += _T("      edge=<string>               Edge operator. (default: sobel)\n");
+    str += _T("        values: sobel, prewitt, sobel_full, scharr, kirsch, laplacian\n");
+#endif
+#if ENABLE_VPP_FILTER_RTGMC
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-rtgmc [<param1>=<value>][,<param2>=<value>][...]\n     High-quality motion-compensated deinterlacing.\n    main: preset, tuning, sharpness, source_match, lossless\n    params\n");
+    str += _T("      preset=<string> Speed and quality preset. (default: faster)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_preset);
+    str += _T("      tuning=<string> Preset block-size tuning. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_tuning);
+    str += _T("      border=<bool> Clamp four border rows before filtering, then crop them. (default: false)\n");
+    str += _T("      lossless=<int> Restore source fields after TR2 (1) or before retouch (2). (default: 0, range: 0..2)\n");
+    str += _T("      input_type=<int> Input frame type; progressive SAD masking applies to 2 or 3. (default: 0, range: 0..3)\n");
+    str += _T("      prog_sad_mask=<float> Progressive SAD mask strength chosen by preset. (default: derived)\n");
+    str += _T("      prog_sad_mask_gamma=<float> Progressive SAD mask gamma; must be positive. (default: 1.0)\n");
+    str += _T("      source_match=<int> Number of source-refinement stages. (default: 0, range: 0..3)\n");
+    str += _T("      match_tr1=<int> Temporal radius for the first refinement stage. (default: 1, range: 0..2)\n");
+    str += _T("      match_tr2=<int> Temporal radius for later refinement stages. (default: 1, range: 0..2)\n");
+    str += _T("      match_edi=<string> Refinement interpolation inherited from the selected EDI preset. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_edi_mode);
+    str += _T("      match_enhance=<float> Refinement detail boost strength. (default: 0.5, range: 0.0..1.0)\n");
+    str += _T("      order=<string> Input field order. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_bob_order);
+    str += _T("      tr0=<int> Search-prefilter temporal radius chosen by preset; -1 uses an external EDI reference. (default: derived, range: -1..2)\n");
+    str += _T("      rep0-thin=<int> Search-prefilter thin repair chosen by preset. (default: derived, range: 0..7)\n");
+    str += _T("      rep0-pad=<int> Search-prefilter padding repair. (default: 0, range: 0..3)\n");
+    str += _T("      search_refine=<int> Search-prefilter mode chosen by preset. (default: derived, range: 0..3)\n");
+    str += _T("      mv_spatial_refine=<int|auto> Spatial refinement passes; auto limits refinement to the inner level. (default: auto, range: -1..)\n");
+    str += _T("        values: auto\n");
+    str += _T("      tv_range=<bool> Expand the search reference from TV to PC range. (default: true)\n");
+    str += _T("      chroma_motion=<bool> Chroma motion analysis chosen by preset. (default: derived)\n");
+    str += _T("      noise_process=<int> Noise processing mode (0=off, 1=denoise, 2=grain restoration), chosen by preset. (default: derived, range: 0..2)\n");
+    str += _T("      ezdenoise=<float> Omission preserves preset noise settings; an explicit value selects noise_process and sigma. (default: derived, range: 0.0..)\n");
+    str += _T("      ezkeepgrain=<float> Omission preserves preset noise settings; an explicit value selects noise_process. (default: derived, range: 0.0..)\n");
+    str += _T("      denoiser=<string> Noise filter chosen by preset. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_noise_denoiser);
+    str += _T("      noise_deint=<string> Noise interpolation chosen by preset; generate requires backend support. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_noise_deint);
+    str += _T("      sigma=<float> Noise-filter sigma; an explicit ezdenoise value overrides the initial sigma. (default: derived, range: 0.0..)\n");
+    str += _T("      chroma_noise=<bool> Denoise chroma planes. (default: true)\n");
+    str += _T("      denoise_mc=<bool> Motion-compensated noise processing, chosen by preset. (default: derived)\n");
+    str += _T("      noise_tr=<int> Noise temporal radius chosen by preset. (default: derived, range: 0..)\n");
+    str += _T("      grain_restore=<float> Grain restoration before TR2, chosen by preset. (default: derived, range: 0.0..1.0)\n");
+    str += _T("      noise_restore=<float> Noise restoration after lossless processing, chosen by preset. (default: derived, range: 0.0..1.0)\n");
+    str += _T("      edi=<string> EDI interpolation chosen by preset. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_edi_mode);
+    str += _T("      nnsize=<int> NNEDI window-size index chosen by preset. (default: derived, range: 0..6)\n");
+    str += _T("      nneurons=<int> NNEDI neuron-count index chosen by preset. (default: derived, range: 0..4)\n");
+    str += _T("      ediqual=<int> NNEDI quality chosen by preset. (default: derived, range: 1..2)\n");
+    str += _T("      chroma_edi=<string> Chroma interpolation. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_chroma_edi_mode);
+    str += _T("      rep1-thin=<int> First shimmer thin repair chosen by preset. (default: derived, range: 0..7)\n");
+    str += _T("      rep1-pad=<int> First shimmer padding repair. (default: 0, range: 0..3)\n");
+    str += _T("      rep2-thin=<int> Second shimmer thin repair chosen by preset. (default: derived, range: 0..7)\n");
+    str += _T("      rep2-pad=<int> Second shimmer padding repair. (default: 0, range: 0..3)\n");
+    str += _T("      delta_analyze=<int> Analysis temporal delta chosen by preset. (default: derived)\n");
+    str += _T("      delta_tr1=<int> TR1 temporal delta chosen by preset. (default: derived)\n");
+    str += _T("      delta_tr2=<int> TR2 temporal delta chosen by preset. (default: derived)\n");
+    str += _T("      thsad1=<int> TR1 degrain SAD threshold. (default: 640)\n");
+    str += _T("      thsad2=<int> TR2 degrain SAD threshold. (default: 256)\n");
+    str += strsprintf(_T("      useflag=<int> Reference directions (0=both, 1=backward, 2=forward). (default: %d, range: 0..2)\n"), FILTER_DEFAULT_DEGRAIN_USEFLAG);
+    str += _T("      pel=<int> Motion subpixel precision chosen by preset. (default: derived)\n");
+    str += _T("        values: 1, 2, 4\n");
+    str += _T("      levels=<int> Motion analysis levels. (default: 2, range: 1..2)\n");
+    str += _T("      lambda=<int> Motion penalty derived from preset block size and true-motion mode. (default: derived)\n");
+    str += _T("      lsad=<int> Large SAD threshold. (default: 400)\n");
+    str += _T("      pnew=<int> New-vector penalty. (default: 25)\n");
+    str += _T("      plevel=<int> Predictor level. (default: 0)\n");
+    str += _T("      globalmotion=<bool> Global-motion tuning. (default: true)\n");
+    str += _T("      searchparam=<int> Motion search parameter chosen by preset. (default: derived, range: 1..2)\n");
+    str += _T("      pelsearch=<int> Subpixel motion search parameter chosen by preset. (default: derived, range: 1..2)\n");
+    str += _T("      search_early_sad=<int|off> Level-0 early SAD threshold in 8x8-block, 8-bit units, chosen by preset. (default: derived, range: -1..65535)\n");
+    str += _T("        values: off\n");
+    str += _T("      spatial_early_sad=<int|off> Level-1 spatial-refinement SAD threshold in 8x8-block, 8-bit units. (default: off, range: -1..65535)\n");
+    str += _T("        values: off\n");
+    str += _T("      sharpness=<float> Retouch sharpness; source_match selects the initial strength. (default: derived, range: 0.0..1.0)\n");
+    str += strsprintf(_T("      limit=<float> Legacy retouch limit. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_LIMIT);
+    str += _T("      smode=<int> Resharpen mode chosen by preset. (default: derived, range: 0..2)\n");
+    str += _T("      slmode=<int> Sharpness-limit mode chosen by preset; 1 or 2 runs before TR2. (default: derived, range: 0..4)\n");
+    str += _T("      slrad=<int> Sharpness-limit radius chosen by preset. (default: derived, range: 0..3)\n");
+    str += strsprintf(_T("      sovs=<int> Sharpness-limit overshoot. (default: %d)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SOVS);
+    str += strsprintf(_T("      svthin=<float> Vertical thin strength. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SVTHIN);
+    str += _T("      sbb=<int> Back-blend mode chosen by preset. (default: derived, range: 0..3)\n");
+    str += _T("      precise=<bool> Precise retouch mode chosen by preset. (default: derived)\n");
+#endif
+#if ENABLE_VPP_FILTER_KFM
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-kfm [<param1>=<value>][,<param2>=<value>][...]\n     Adaptive inverse telecine.\n    main: mode, preset, thswitch, nr, ucf\n    params\n");
+    str += _T("      mode=<string> Output cadence. (default: vfr)\n");
+    str += rgy_cmd_help_values(list_vpp_kfm_mode);
+    str += _T("      preset=<string> Motion-search speed preset. (default: faster)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_preset);
+    str += _T("      search_early_sad=<int|auto|off> Level-0 early SAD threshold in 8x8-block, 8-bit units. (default: auto, range: -1..65535)\n");
+    str += _T("        values: auto, off\n");
+    str += _T("      spatial_early_sad=<int|auto|off> Level-1 spatial-refinement SAD threshold in 8x8-block, 8-bit units. (default: auto, range: -1..65535)\n");
+    str += _T("        values: auto, off\n");
+    str += _T("      timing=<string> Cadence decision timing. (default: realtime+)\n");
+    str += rgy_cmd_help_values(list_vpp_kfm_timing);
+    str += _T("      past_cycles=<int> Commit delay in cycles for realtime+. (default: 30, range: 0..)\n");
+    str += _T("      thswitch=<float> Threshold for switching to 60p output. (default: 0.5, range: 0.0..1.0)\n");
+    str += _T("      ucf=<bool> Use the placeholder UCF copy stage. (default: false)\n");
+    str += _T("      nr=<bool> Noise reduction on 24p and 30p branches after UCF, before patching. (default: false)\n");
+    str += _T("        Disabled for mode=60; uses block size 32 at height 720 or above, otherwise 16.\n        Inherits early-SAD settings; preserved RFF frames skip UCF/patch but receive 24p NR.\n");
+    str += _T("      is120=<bool> Reserve the 120fps duration-correction flag. (default: true)\n");
+    str += _T("      rff=<bool> Preserve progressive RFF frames. (default: true)\n");
+    str += _T("      debug=<bool> Reserve the stage-dump flag. (default: false)\n");
+    str += _T("      debug_stage=<string> 24p debug-output stage. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_kfm_debug_stage);
+    str += _T("      timecode=<path> Timecode-v2 output path.\n");
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_BOB
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-rtgmc-bob [<param1>=<value>][,<param2>=<value>][...]\n     RTGMC bob deinterlacing with double-rate output.\n    params\n");
+    str += _T("      order=<string> Input field order. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_bob_order);
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_SEARCH_PREFILTER
+    str += _T("\n  [other] Other settings\n   --vpp-rtgmc-search-prefilter [<param1>=<value>][,<param2>=<value>][...]\n     Search-reference prefilter scaffold.\n    params\n");
+    str += strsprintf(_T("      tr0=<int> Temporal radius; -1 uses an external EDI reference. (default: %d, range: -1..2)\n"), FILTER_DEFAULT_DEGRAIN_TR0);
+    str += strsprintf(_T("      rep0-thin=<int> Thin repair level. (default: %d, range: 0..7)\n"), FILTER_DEFAULT_DEGRAIN_REP0);
+    str += _T("      rep0-pad=<int> Padding repair level. (default: 0, range: 0..3)\n");
+    str += strsprintf(_T("      search_refine=<int> Search-prefilter mode. (default: %d, range: 0..3)\n"), FILTER_DEFAULT_DEGRAIN_SEARCH_REFINE);
+    str += _T("      tv_range=<bool> Expand the search reference from TV to PC range. (default: true)\n");
+    str += _T("      chroma_motion=<bool> Prefilter chroma planes. (default: false)\n");
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_EDI
+    str += _T("\n  [other] Other settings\n   --vpp-rtgmc-edi [<param1>=<value>][,<param2>=<value>][...]\n     Standalone EDI scaffold.\n    params\n");
+    str += _T("      mode=<string> Interpolation mode. (default: bob)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_edi_mode);
+    str += _T("      nnsize=<int> NNEDI window-size index. (default: 1, range: 0..6)\n");
+    str += _T("      nneurons=<int> NNEDI neuron-count index. (default: 1, range: 0..4)\n");
+    str += _T("      ediqual=<int> NNEDI quality. (default: 1, range: 1..2)\n");
+    str += _T("      chroma_edi=<string> Chroma interpolation. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_chroma_edi_mode);
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_RETOUCH
+    str += _T("\n  [other] Other settings\n   --vpp-rtgmc-retouch [<param1>=<value>][,<param2>=<value>][...]\n     Standalone retouch resharpening.\n    params\n");
+    str += strsprintf(_T("      sharpness=<float> Vertical resharpen strength. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SHARPNESS);
+    str += strsprintf(_T("      limit=<float> Legacy sharpness limit. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_LIMIT);
+    str += strsprintf(_T("      smode=<int> Resharpen mode. (default: %d, range: 0..2)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SMODE);
+    str += strsprintf(_T("      slmode=<int> Sharpness-limit mode; 1 or 2 runs before TR2. (default: %d, range: 0..4)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SLMODE);
+    str += strsprintf(_T("      slrad=<int> Sharpness-limit radius. (default: %d, range: 0..3)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SLRAD);
+    str += strsprintf(_T("      sovs=<int> Sharpness-limit overshoot. (default: %d)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SOVS);
+    str += strsprintf(_T("      svthin=<float> Vertical thin strength. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SVTHIN);
+    str += strsprintf(_T("      sbb=<int> Back-blend mode. (default: %d, range: 0..3)\n"), FILTER_DEFAULT_RTGMC_RETOUCH_SBB);
+    str += _T("      precise=<bool> Use the precise retouch path. (default: false)\n");
+    str += strsprintf(_T("      tr1=<int> Effective detail-gain TR1 value. (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_DELTA);
+    str += strsprintf(_T("      tr2=<int> Effective detail-gain TR2 value. (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_DELTA);
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_SHIMMER_REPAIR
+    str += _T("\n  [other] Other settings\n   --vpp-rtgmc-shimmer-repair [<param1>=<value>][,<param2>=<value>][...]\n     Standalone shimmer repair scaffold.\n    params\n");
+    str += _T("      stage=<string> Bare invocation is standalone; parameterized invocation defaults to rep1. (default: derived)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_shimmer_repair_stage);
+    str += _T("      mode=<string> Processing mode; currently passthrough only. (default: passthrough)\n");
+    str += _T("        values: passthrough\n");
+    str += _T("      rep-thin=<int> Thin repair level. (default: 0, range: 0..7)\n");
+    str += _T("      rep-pad=<int> Padding repair level. (default: 0, range: 0..3)\n");
+    str += _T("      rep_chroma=<bool> Process chroma planes. (default: true)\n");
+#endif
+#if ENABLE_VPP_FILTER_RTGMC_PRIMITIVE
+    str += _T("\n  [other] Other settings\n   --vpp-rtgmc-primitive [<param1>=<value>][,<param2>=<value>][...]\n     Standalone primitive and debug operations.\n    params\n");
+    str += _T("      op=<string> Primitive operation. (default: copy)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_primitive_op);
+    str += _T("      ref=<string> Second-input reference for primitive tests. (default: none)\n");
+    str += rgy_cmd_help_values(list_vpp_rtgmc_primitive_ref);
+    str += strsprintf(_T("      mode=<int> Operation-specific mode; Gaussian p for gaussresize. (default: %d)\n"), FILTER_DEFAULT_RTGMC_PRIMITIVE_MODE);
+    str += strsprintf(_T("      weight=<float> Merge or weighted-difference blend weight; limits depend on op. (default: %.3f)\n"), FILTER_DEFAULT_RTGMC_PRIMITIVE_WEIGHT);
+    str += strsprintf(_T("      chroma=<bool> Process chroma planes. (default: %s)\n"), FILTER_DEFAULT_RTGMC_PRIMITIVE_CHROMA ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_IVTC
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-ivtc [<param1>=<value>][,<param2>=<value>][...]\n     Inverse telecine with field matching and decimation.\n    params\n");
+    str += strsprintf(_T("      guide=<int> Matching mode (0=min-combing, 1=clean-frame preference, 2=PAL 2:2). (default: %d, range: 0..2)\n"), FILTER_DEFAULT_IVTC_GUIDE);
+    str += strsprintf(_T("      post=<int> Residual-combing postprocessing (0=off, 2=adaptive bob). (default: %d)\n"), FILTER_DEFAULT_IVTC_POST);
+    str += _T("        values: 0, 2\n");
+    str += _T("      cycle=<int|auto> Decimation cycle: 0 disables, auto uses 5 for approximately 30fps input. (default: auto, range: 2..16)\n");
+    str += _T("        values: auto\n");
+    str += strsprintf(_T("      drop=<int> Frames dropped per cycle; only 1 is supported. (default: %d)\n"), FILTER_DEFAULT_IVTC_DROP);
+    str += _T("        values: 1\n");
+    str += strsprintf(_T("      combthresh=<float> Per-pixel combing threshold. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_IVTC_COMB_THRESH);
+    str += strsprintf(_T("      cleanfrac=<float> Allowed fraction of combed pixels in a block for guide=1/post=2. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_IVTC_CLEAN_FRAC);
+    str += strsprintf(_T("      dthresh=<int> Per-pixel deinterlace gate (8-bit scale). (default: %d, range: 0..255)\n"), FILTER_DEFAULT_IVTC_DTHRESH);
+    str += _T("      chroma=<bool> Include chroma in match-quality scoring. (default: false)\n");
+    str += strsprintf(_T("      back=<int> When to test the previous-frame match. (default: %d, range: 0..1)\n"), FILTER_DEFAULT_IVTC_BACK);
+    str += strsprintf(_T("      y0=<int> First row of the ignored band; y0=y1=0 disables the band. (default: %d)\n"), FILTER_DEFAULT_IVTC_Y0);
+    str += strsprintf(_T("      y1=<int> Last row of the ignored band. (default: %d)\n"), FILTER_DEFAULT_IVTC_Y1);
+    str += strsprintf(_T("      nt=<int> Match-metric noise tolerance (8-bit scale). (default: %d)\n"), FILTER_DEFAULT_IVTC_NT);
+    str += strsprintf(_T("      cthresh=<int> Per-pixel comb threshold for scoring. (default: %d)\n"), FILTER_DEFAULT_IVTC_CTHRESH);
+    str += strsprintf(_T("      combpel=<int> Combed pixels per block needed to mark it combed. (default: %d)\n"), FILTER_DEFAULT_IVTC_COMBPEL);
+    str += strsprintf(_T("      scthresh=<float> Scene-change threshold as a fraction of max SAD; 0 selects adaptive mode. (default: %.2f)\n"), FILTER_DEFAULT_IVTC_SCTHRESH);
+    str += _T("      cadlock=<string> Cadence pattern lock and match override. (default: auto)\n");
+    str += _T("        values: auto, on, off\n");
+    str += strsprintf(_T("      gthresh=<int> Cadence-override tolerance in percent. (default: %d, range: 0..100)\n"), FILTER_DEFAULT_IVTC_GTHRESH);
+    str += strsprintf(_T("      vthresh=<int> Post-assembly combing-veto threshold. (default: %d, range: 0..256)\n"), FILTER_DEFAULT_IVTC_VTHRESH);
+    str += _T("      expand=<string> RFF expansion; auto uses detected pulldown. (default: auto)\n");
+    str += _T("        values: auto, on, off\n");
+    str += _T("      mixed=<bool> Allow mixed RFF/progressive and interlaced input. (default: false)\n");
+    str += strsprintf(_T("      hysteresis=<float> Match hysteresis. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_IVTC_HYSTERESIS);
+    str += _T("      tff=<string> Field order; auto reads input picture structure. (default: auto)\n");
+    str += _T("        values: auto, on, off\n");
+    str += _T("      log=<path|bool> Write per-frame match logs; true derives the log path from output filename. (default: false)\n");
 #endif
 #if ENABLE_VPP_FILTER_RFF
-    str += strsprintf(_T("\n")
-        _T("   --vpp-rff                    apply rff flag, with %savsw reader only.\n"),
-            ENABLE_VPP_FILTER_RFF_AVHW ? _T("avhw/") : _T(""));
+    str += strsprintf(_T("\n  [framerate] Frame rate and interpolation\n   --vpp-rff Apply RFF flags; available with the %savsw reader.\n"), ENABLE_VPP_FILTER_RFF_AVHW ? _T("avhw/") : _T(""));
 #endif
 #if ENABLE_VPP_FILTER_SELECT_EVERY
-    str += strsprintf(_T("\n")
-        _T("   --vpp-select-every <int>[,offset=<int>]\n")
-        _T("     select one frame per specified frames and create output.\n"));
+    str += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-select-every [<param1>=<value>][,<param2>=<value>][...]\n     Select one frame from each input-frame group.\n    params\n");
+    str += _T("      step=<int> Number of input frames per output frame. (default: 1)\n");
+    str += _T("      offset=<int> Offset of the selected frame within each group. (default: 0)\n");
+    str += _T("     Short form: --vpp-select-every <step>[,offset=<int>].\n");
 #endif
 #if ENABLE_VPP_FILTER_DECIMATE
-    str += strsprintf(_T("\n")
-        _T("   --vpp-decimate [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     drop duplicated frame.\n")
-        _T("    params\n")
-        _T("      cycle=<int>               num of frame to select frame(s) to be droppped.\n")
-        _T("                                  (default=%d)\n")
-        _T("      drop=<int>                num of frame(s) to drop within a cycle.\n")
-        _T("                                  (default=%d)\n")
-        _T("      thredup=<float>           duplicate threshold. (default=%.1f, 0 - 100)\n")
-        _T("      thresc=<float>            scene change threshold. (default=%.1f, 0 - 100)\n")
-        _T("      blockx=<int>              block size of x direction (default=%d).\n")
-        _T("      blocky=<int>              block size of y direction (default=%d).\n")
-        _T("                                  block size could be 4, 8, 16, 32, 64.\n")
-        _T("      chroma=<bool>             consdier chroma (default: %s)\n")
-        _T("      log=<bool>                output log file (default: %s).\n"),
-        FILTER_DEFAULT_DECIMATE_CYCLE, FILTER_DEFAULT_DECIMATE_DROP,
-        FILTER_DEFAULT_DECIMATE_THRE_DUP, FILTER_DEFAULT_DECIMATE_THRE_SC,
-        FILTER_DEFAULT_DECIMATE_BLOCK_X, FILTER_DEFAULT_DECIMATE_BLOCK_Y,
-        FILTER_DEFAULT_DECIMATE_PREPROCESSED ? _T("on") : _T("off"),
-        FILTER_DEFAULT_DECIMATE_CHROMA ? _T("on") : _T("off"),
-        FILTER_DEFAULT_DECIMATE_LOG ? _T("on") : _T("off"));
+    str += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-decimate [<param1>=<value>][,<param2>=<value>][...]\n     Drop duplicate frames from each cycle.\n    params\n");
+    str += strsprintf(_T("      cycle=<int> Frames per decimation cycle. (default: %d)\n"), FILTER_DEFAULT_DECIMATE_CYCLE);
+    str += strsprintf(_T("      drop=<int> Frames to drop per cycle. (default: %d)\n"), FILTER_DEFAULT_DECIMATE_DROP);
+    str += strsprintf(_T("      thredup=<float> Duplicate threshold in percent. (default: %.1f, range: 0..100)\n"), FILTER_DEFAULT_DECIMATE_THRE_DUP);
+    str += strsprintf(_T("      thresc=<float> Scene-change threshold in percent. (default: %.1f, range: 0..100)\n"), FILTER_DEFAULT_DECIMATE_THRE_SC);
+    str += strsprintf(_T("      blockx=<int> Horizontal block size. (default: %d)\n"), FILTER_DEFAULT_DECIMATE_BLOCK_X);
+    str += rgy_cmd_help_values(list_vpp_decimate_block);
+    str += strsprintf(_T("      blocky=<int> Vertical block size. (default: %d)\n"), FILTER_DEFAULT_DECIMATE_BLOCK_Y);
+    str += rgy_cmd_help_values(list_vpp_decimate_block);
+    str += strsprintf(_T("      chroma=<bool> Consider chroma when detecting duplicates. (default: %s)\n"), FILTER_DEFAULT_DECIMATE_CHROMA ? _T("true") : _T("false"));
+    str += strsprintf(_T("      log=<bool> Write a frame-decision log. (default: %s)\n"), FILTER_DEFAULT_DECIMATE_LOG ? _T("true") : _T("false"));
 #endif
 #if ENABLE_VPP_FILTER_MPDECIMATE
-    str += strsprintf(_T("\n")
-        _T("   --vpp-mpdecimate [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     drop duplicated frame.\n")
-        _T("    params\n")
-        _T("      hi=<int>                  the frame might be dropped if no 8x8 block difference\n")
-        _T("                                is more than \"hi\" (default=%d (8x8x%d)).\n")
-        _T("      lo=<int>                  the frame might be dropped if the fraction of 8x8 blocks\n")
-        _T("      frac=<float>              with difference smaller than \"lo\" is more than \"frac\".\n")
-        _T("                                  (lo default=%d (8x8x%d), frac default=%.3f)\n")
-        _T("      max=<bool>                Max consecutive frames which can be dropped (positive)\n")
-        _T("                                min interval between dropped frames (if negative)\n")
-        _T("                                  (default: %d)\n")
-        _T("      log=<bool>                output log file (default: %s).\n"),
-        FILTER_DEFAULT_MPDECIMATE_HI, FILTER_DEFAULT_MPDECIMATE_HI / (8 * 8),
-        FILTER_DEFAULT_MPDECIMATE_LO, FILTER_DEFAULT_MPDECIMATE_LO / (8 * 8),
-        FILTER_DEFAULT_MPDECIMATE_FRAC, FILTER_DEFAULT_MPDECIMATE_MAX,
-        FILTER_DEFAULT_DECIMATE_LOG ? _T("on") : _T("off"));
+    str += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-mpdecimate [<param1>=<value>][,<param2>=<value>][...]\n     Drop near-duplicate frames using block differences.\n    params\n");
+    str += strsprintf(_T("      hi=<int> A frame may be dropped if every 8x8 block difference is below this threshold. (default: %d)\n"), FILTER_DEFAULT_MPDECIMATE_HI);
+    str += strsprintf(_T("      lo=<int> Low 8x8-block difference threshold used with frac. (default: %d)\n"), FILTER_DEFAULT_MPDECIMATE_LO);
+    str += strsprintf(_T("      frac=<float> Required fraction of blocks with difference below lo. (default: %.3f)\n"), FILTER_DEFAULT_MPDECIMATE_FRAC);
+    str += strsprintf(_T("      max=<int> Maximum consecutive drops; negative values set the minimum drop interval. (default: %d)\n"), FILTER_DEFAULT_MPDECIMATE_MAX);
+    str += strsprintf(_T("      keep=<int> Consecutive similar frames kept before dropping begins. (default: %d)\n"), FILTER_DEFAULT_MPDECIMATE_KEEP);
+    str += strsprintf(_T("      log=<bool> Write a frame-decision log. (default: %s)\n"), FILTER_DEFAULT_MPDECIMATE_LOG ? _T("true") : _T("false"));
 #endif
-#if ENABLE_NVVFX || ENABLE_NVSDKNGX || ENCODER_QSV
+#if ENABLE_NVVFX || ENABLE_NVSDKNGX || ENCODER_NVENC || ENCODER_QSV || ENCODER_VCEENC
     {
-        str += strsprintf(_T("\n")
-            _T("--vpp-resize <string> or [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("    params\n")
-            _T("      algo=<string>             select algorithm"));
-        const TCHAR *indent = _T("        ");
-        int length = 80;
-        for (int ia = 0; list_vpp_resize[ia].desc; ia++) {
-            if (length > 77) {
-                length = (int)_tcslen(indent);
-                str += tstring(_T("\n")) + indent;
-            } else {
-                length += (int)_tcslen(_T(", "));
-                str += _T(", ");
-            }
-            length += (int)_tcslen(list_vpp_resize[ia].desc);
-            str += list_vpp_resize[ia].desc;
-        }
-        str += _T("\n        default: auto\n");
-#if ENABLE_NVVFX
-            str += strsprintf(_T("\n")
-                _T("      superres-mode=<int>\n")
-                _T("        mode for nvvfx-superres     0 ... conservative\n")
-                _T("                                    1 ... aggressive (default)\n")
-                _T("      superres-strength=<float>\n")
-                _T("        strength for nvvfx-superres (0.0 - 1.0, default = 0.4)\n"));
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-resize [<param1>=<value>][,<param2>=<value>][...]\n     Select a resizing algorithm and its parameters.\n    params\n      algo=<string> Resizing algorithm. (default: auto)\n");
+    // OpenCLとハードウェアで同じ綴りの候補があっても、表示は一度だけにする。
+    str += rgy_cmd_help_values(list_vpp_resize);
+    str += _T("        The short form is --vpp-resize <algorithm>[,<param>=<value>].\n        Gaussian resizing uses p=2.0.\n");
+    str += strsprintf(_T("      sharpness=<float> RCAS strength for fsr1 or USM strength for nis. (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_RESIZE_FSR1_SHARPNESS);
+    str += _T("        The fsr1 and nis parameters have the same initial strength.\n");
+    str += _T("        when: algo=fsr1, nis\n");
+    str += strsprintf(_T("      dpid_lambda=<float> Detail-preservation strength for dpid; 0 is area-equivalent. (default: %.2f, range: 0.0..4.0)\n"), FILTER_DEFAULT_RESIZE_DPID_LAMBDA);
+    str += _T("        when: algo=dpid\n");
+    str += _T("      cascade=<string> Cascade mode for nis. (default: auto)\n");
+    str += _T("        values: auto, on, off\n");
+    str += _T("        when: algo=nis\n");
+    str += _T("      hdr=<string> HDR mode for nis. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_resize_nis_hdr);
+    str += _T("        when: algo=nis\n");
+#if ENABLE_OPENCL
+    str += _T("      opt=<string> Implementation for nis. (default: default)\n");
+    str += rgy_cmd_help_values(list_vpp_resize_nis_opt);
+    str += _T("        when: algo=nis\n");
 #endif
+    str += strsprintf(_T("      b=<float> Mitchell-Netravali B parameter for bicubic. (default: %.2f)\n"), FILTER_DEFAULT_RESIZE_BICUBIC_B);
+    str += _T("        when: algo=bicubic\n");
+    str += strsprintf(_T("      c=<float> Mitchell-Netravali C parameter for bicubic. (default: %.2f)\n"), FILTER_DEFAULT_RESIZE_BICUBIC_C);
+    str += _T("        Bicubic aliases: mitchell, catmull-rom, hermite.\n");
+    str += _T("        when: algo=bicubic\n");
 #if ENABLE_NVSDKNGX
-            str += strsprintf(_T("\n")
-                _T("      vsr-quality=<int>\n")
-                _T("        quality for ngx-vsr\n"));
+    str += _T("      vsr-quality=<int> NGX video-super-resolution model/mode. (default: 1)\n");
+    str += _T("        values: 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 23\n");
+    str += _T("        0 uses bicubic; 8-11 denoise, 12-15 deblur, 16-19 restore detail.\n");
+    str += _T("        Modes 0 and 8-19 require VFX SDK 1.2 or later; streaming modes 21/23\n");
+    str += _T("        require VFX SDK 1.3 or later and an Ampere or newer GPU.\n");
+    str += _T("        when: algo=ngx-vsr\n");
+    str += _T("      vsr-strength=<float> NGX VSR strength; requires VFX SDK 1.3 or later. (default: 1.0, range: 0.0..1.0)\n");
+    str += _T("        when: algo=ngx-vsr\n");
 #endif
 #if ENCODER_QSV
-            str += strsprintf(_T("\n")
-                _T("      superres-mode=<string>\n")
-                _T("        disabled, default, sharpen, artifactremoval\n")
-                _T("      superres-algo=<string>\n")
-                _T("        algorithm for qsv-superres default\n")
-                _T("                                    1 ... normal quality\n")
-                _T("                                    2 ... high quality\n"));
+    str += _T("      superres-mode=<string> QSV AI super-resolution mode. (default: default)\n");
+    str += _T("        values: disabled, default, sharpen, artifactremoval\n");
+    str += _T("        when: algo=mfx_ai_superres\n");
+    str += _T("      superres-algo=<string> QSV AI super-resolution algorithm. (default: default)\n");
+    str += _T("        values: default, 1, 2\n");
+    str += _T("        when: algo=mfx_ai_superres\n");
 #endif
         if (ENABLE_LIBPLACEBO) {
-            str += strsprintf(_T("\n")
-                _T("      pl-radius=<float>\n")
-                _T("        radius for libplacebo resample (0.0 - 16.0, default unspecified)\n")
-                _T("      pl-clamp=<float>\n")
-                _T("        clamp for libplacebo resample (0.0 - 1.0, default = %.1f)\n")
-                _T("      pl-taper=<float>\n")
-                _T("        taper for libplacebo resample (0.0 - 1.0, default = %.1f)\n")
-                _T("      pl-blur=<float>\n")
-                _T("        blur for libplacebo resample (0.0 - 100.0, default = %.1f)\n")
-                _T("      pl-antiring=<float>\n")
-                _T("        antiring for libplacebo resample (0.0 - 1.0, default = %.1f)\n"),
-                FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_CLAMP, FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_TAPER,
-                FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_BLUR, FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_ANTIRING);
+    str += _T("      pl-radius=<float> Libplacebo resampling radius; selected filter defines the unspecified radius. (default: derived, range: 0.0..16.0)\n");
+    str += _T("        The radius is ignored for non-resizable libplacebo kernels.\n");
+    str += _T("        when: algo=libplacebo-*\n");
+    str += strsprintf(_T("      pl-clamp=<float> Clamp strength. (default: %.1f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_CLAMP);
+    str += _T("        when: algo=libplacebo-*\n");
+    str += strsprintf(_T("      pl-taper=<float> Taper strength. (default: %.1f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_TAPER);
+    str += _T("        when: algo=libplacebo-*\n");
+    str += strsprintf(_T("      pl-blur=<float> Blur strength. (default: %.1f, range: 0.0..100.0)\n"), FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_BLUR);
+    str += _T("        when: algo=libplacebo-*\n");
+    str += strsprintf(_T("      pl-antiring=<float> Antiringing strength. (default: %.1f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_RESAMPLE_ANTIRING);
+    str += _T("        when: algo=libplacebo-*\n");
         }
     }
 #else
-    str += print_list_options(_T("--vpp-resize <string>"), list_vpp_resize_help, 0);
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-resize <string> Resizing algorithm. (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_resize_help);
 #endif
 #if ENCODER_QSV
-    str += print_list_options(_T("--vpp-resize-mode <string>"), list_vpp_resize_mode, 0);
+    str += _T("\n  [other] Other settings\n   --vpp-resize-mode <string> QSV hardware resizing mode. (default: auto)\n     values: auto, lowpower, quality\n");
 #endif
 #if ENABLE_VPP_FILTER_CONVOLUTION3D
-    str += strsprintf(_T("\n")
-        _T("   --vpp-convolution3d [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable denoise filter by convolution3d.\n")
-        _T("    params\n")
-        _T("      matrix=<string>  standard(default), simple\n")
-        _T("      fast=<bool>      use fast mode\n")
-        _T("      ythresh=<int>    spatial  luma threshold   (default=%d, 0 - 255)\n")
-        _T("      cthresh=<int>    spatial  chroma threshold (default=%d, 0 - 255)\n")
-        _T("      t_ythresh=<int>  temporal luma threshold   (default=%d, 0 - 255)\n")
-        _T("      t_cthresh=<int>  temporal chroma threshold (default=%d, 0 - 255)\n"),
-        FILTER_DEFAULT_CONVOLUTION3D_THRESH_Y_SPATIAL, FILTER_DEFAULT_CONVOLUTION3D_THRESH_C_SPATIAL,
-        FILTER_DEFAULT_CONVOLUTION3D_THRESH_Y_TEMPORAL, FILTER_DEFAULT_CONVOLUTION3D_THRESH_C_TEMPORAL);
+    str += _T("\n  [denoise] Denoise\n   --vpp-convolution3d [<param1>=<value>][,<param2>=<value>][...]\n     Spatial and temporal convolution denoising.\n    params\n");
+    str += _T("      matrix=<string> Convolution matrix (default: standard)\n");
+    str += _T("        values: standard, simple\n");
+    str += _T("      fast=<bool> Use the faster implementation (default: false)\n");
+    str += strsprintf(_T("      ythresh=<int> Spatial luma threshold (default: %d, range: 0..255)\n"), FILTER_DEFAULT_CONVOLUTION3D_THRESH_Y_SPATIAL);
+    str += strsprintf(_T("      cthresh=<int> Spatial chroma threshold (default: %d, range: 0..255)\n"), FILTER_DEFAULT_CONVOLUTION3D_THRESH_C_SPATIAL);
+    str += strsprintf(_T("      t_ythresh=<int> Temporal luma threshold (default: %d, range: 0..255)\n"), FILTER_DEFAULT_CONVOLUTION3D_THRESH_Y_TEMPORAL);
+    str += strsprintf(_T("      t_cthresh=<int> Temporal chroma threshold (default: %d, range: 0..255)\n"), FILTER_DEFAULT_CONVOLUTION3D_THRESH_C_TEMPORAL);
 #endif
-    str += strsprintf(_T("\n")
-        _T("   --vpp-knn [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable denoise filter by K-nearest neighbor.\n")
-        _T("    params\n")
-        _T("      radius=<int>              radius of knn (default=%d)\n")
-        _T("      strength=<float>          strength of knn (default=%.2f, 0.0-1.0)\n")
-        _T("      lerp=<float>              balance of orig & blended pixel (default=%.2f)\n")
-        _T("                                  lower value results strong denoise.\n")
-        _T("      th_lerp=<float>           edge detect threshold (default=%.2f, 0.0-1.0)\n")
-        _T("                                  higher value will preserve edge.\n"),
-        FILTER_DEFAULT_KNN_RADIUS, FILTER_DEFAULT_KNN_STRENGTH, FILTER_DEFAULT_KNN_LERPC,
-        FILTER_DEFAULT_KNN_LERPC_THRESHOLD);
+    str += _T("\n  [denoise] Denoise\n   --vpp-knn [<param1>=<value>][,<param2>=<value>][...]\n     K-nearest-neighbor denoising.\n    params\n");
+    str += strsprintf(_T("      radius=<int> Spatial radius (default: %d)\n"), FILTER_DEFAULT_KNN_RADIUS);
+    str += strsprintf(_T("      d=<int> Previous/next frames in the weighting window (default: %d, range: 0..2)\n"), FILTER_DEFAULT_KNN_D);
+    str += strsprintf(_T("      strength=<float> Denoising strength (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_KNN_STRENGTH);
+    str += strsprintf(_T("      lerp=<float> Original/blended balance; lower is stronger (default: %.2f)\n"), FILTER_DEFAULT_KNN_LERPC);
+    str += strsprintf(_T("      th_lerp=<float> Edge preservation threshold (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_KNN_LERPC_THRESHOLD);
 #if ENABLE_VPP_FILTER_NLMEANS
-    str += strsprintf(_T("\n")
-        _T("   --vpp-nlmeans [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable denoise filter by non-local means.\n")
-        _T("    params\n")
-        _T("      sigma=<float>  sigma (default=%.3, 0.0 -)\n")
-        _T("      h=<float>      h (default=%.3f, 0.0 <)\n")
+    str += _T("\n  [denoise] Denoise\n   --vpp-nlmeans [<param1>=<value>][,<param2>=<value>][...]\n     Non-local-means denoising.\n    params\n");
+    str += strsprintf(_T("      sigma=<float> Noise standard deviation (default: %.3f, range: 0.0..)\n"), FILTER_DEFAULT_NLMEANS_FILTER_SIGMA);
+    str += strsprintf(_T("      h=<float> Positive filtering strength (default: %.3f)\n"), FILTER_DEFAULT_NLMEANS_H);
 #if ENCODER_NVENC
-        _T("      patch=<int>    patch size (default=%d, 3-21)\n")
-        _T("      search=<int>   search size (default=%d, 3-21)\n")
+    str += strsprintf(_T("      patch=<int> Odd patch size (default: %d, range: 3..21)\n"), FILTER_DEFAULT_NLMEANS_PATCH_SIZE);
+    str += strsprintf(_T("      search=<int> Odd search size (default: %d, range: 3..21)\n"), FILTER_DEFAULT_NLMEANS_SEARCH_SIZE);
 #else
-        _T("      patch=<int>    patch size (default=%d, 3-)\n")
-        _T("      search=<int>   search size (default=%d, 3-)\n")
+    str += strsprintf(_T("      patch=<int> Odd patch size (default: %d, range: 3..)\n"), FILTER_DEFAULT_NLMEANS_PATCH_SIZE);
+    str += strsprintf(_T("      search=<int> Odd search size (default: %d, range: 3..)\n"), FILTER_DEFAULT_NLMEANS_SEARCH_SIZE);
 #endif
-        _T("      fp16=<string>  select fp16 usage.\n")
-        _T("                       none, blockdiff (default), all\n")
-        ,
-        FILTER_DEFAULT_NLMEANS_FILTER_SIGMA, FILTER_DEFAULT_NLMEANS_H,
-        FILTER_DEFAULT_NLMEANS_PATCH_SIZE, FILTER_DEFAULT_NLMEANS_SEARCH_SIZE
-        //,FILTER_DEFAULT_NLMEANS_FILTER_SIGMA, FILTER_DEFAULT_NLMEANS_PATCH_SIGMA,
-        );
+    str += _T("      fp16=<string> Half-precision usage (default: blockdiff)\n");
+    str += _T("        values: none, blockdiff, all\n");
+    str += strsprintf(_T("      d=<int> Temporal radius (default: %d)\n"), FILTER_DEFAULT_NLMEANS_D);
+    str += strsprintf(_T("      search_t=<int> Odd temporal search size (default: %d, range: 3..)\n"), FILTER_DEFAULT_NLMEANS_SEARCH_SIZE);
 #endif
 #if ENABLE_VPP_FILTER_PMD
-    str += strsprintf(_T("\n")
-        _T("   --vpp-pmd [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable denoise filter by pmd.\n")
-        _T("    params\n")
-        _T("      apply_count=<int>         count to apply pmd denoise (default=%d)\n")
-        _T("      strength=<float>          strength of pmd (default=%.2f, 0.0-100.0)\n")
-        _T("      threshold=<float>         threshold of pmd (default=%.2f, 0.0-255.0)\n")
-        _T("                                  lower value will preserve edge.\n"),
-        FILTER_DEFAULT_PMD_APPLY_COUNT, FILTER_DEFAULT_PMD_STRENGTH, FILTER_DEFAULT_PMD_THRESHOLD);
+    str += _T("\n  [denoise] Denoise\n   --vpp-pmd [<param1>=<value>][,<param2>=<value>][...]\n     Perona-Malik diffusion denoising.\n    params\n");
+    str += strsprintf(_T("      apply_count=<int> Iteration count (default: %d)\n"), FILTER_DEFAULT_PMD_APPLY_COUNT);
+    str += strsprintf(_T("      strength=<float> Denoising strength (default: %.2f, range: 0.0..100.0)\n"), FILTER_DEFAULT_PMD_STRENGTH);
+    str += strsprintf(_T("      threshold=<float> Edge preservation threshold (default: %.2f, range: 0.0..255.0)\n"), FILTER_DEFAULT_PMD_THRESHOLD);
+    str += strsprintf(_T("      useexp=<bool> Use the exponential diffusion function (default: %s)\n"), FILTER_DEFAULT_PMD_USE_EXP ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_DENOISE_BM3D
+    str += _T("\n  [denoise] Denoise\n   --vpp-bm3d [<param1>=<value>][,<param2>=<value>][...]\n     Block matching and 3D collaborative denoising; a basic estimate followed by Wiener filtering.\n    params\n");
+    str += _T("      profile=<string> Preset for block_step/group_size/bm_range; later parameters override it (default: fast)\n");
+    str += _T("        values: fast, lc, np, high\n");
+    str += strsprintf(_T("      sigma=<float> Noise standard deviation; 0 disables noise removal (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_BM3D_SIGMA);
+    str += strsprintf(_T("      block_step=<int> Reference-patch stride (default: %d, range: 1..8)\n"), FILTER_DEFAULT_DENOISE_BM3D_BLOCK_STEP);
+    str += strsprintf(_T("      group_size=<int> Maximum blocks per group (default: %d, range: 1..32)\n"), FILTER_DEFAULT_DENOISE_BM3D_GROUP_SIZE);
+    str += strsprintf(_T("      bm_range=<int> Block-match window half-side (default: %d, range: 1..32)\n"), FILTER_DEFAULT_DENOISE_BM3D_BM_RANGE);
+    str += strsprintf(_T("      radius=<int> Temporal radius; 0 is spatial-only (default: %d, range: 0..4)\n"), FILTER_DEFAULT_DENOISE_BM3D_RADIUS);
+    str += strsprintf(_T("      chroma=<bool> Also denoise chroma (default: %s)\n"), FILTER_DEFAULT_DENOISE_BM3D_CHROMA ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_HQDN3D
+    str += _T("\n  [denoise] Denoise\n   --vpp-hqdn3d [<param1>=<value>][,<param2>=<value>][...]\n     Spatial and temporal denoising.\n    params\n");
+    str += strsprintf(_T("      luma_spatial=<float> Luma spatial strength (default: %.2f, range: 0.0..255.0)\n"), FILTER_DEFAULT_HQDN3D_LUMA_SPATIAL);
+    str += strsprintf(_T("      chroma_spatial=<float> Chroma spatial strength (default: %.2f, range: 0.0..255.0)\n"), FILTER_DEFAULT_HQDN3D_CHROMA_SPATIAL);
+    str += strsprintf(_T("      luma_temporal=<float> Luma temporal strength (default: %.2f, range: 0.0..255.0)\n"), FILTER_DEFAULT_HQDN3D_LUMA_TEMPORAL);
+    str += strsprintf(_T("      chroma_temporal=<float> Chroma temporal strength (default: %.2f, range: 0.0..255.0)\n"), FILTER_DEFAULT_HQDN3D_CHROMA_TEMPORAL);
+#endif
+#if ENABLE_VPP_FILTER_DESCALE
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-descale [<param1>=<value>][,<param2>=<value>][...]\n     Undo upscaling by solving the inverse system for the original scaler kernel.\n    params\n");
+    str += _T("      kernel=<string> Original upscaler kernel (default: bicubic)\n");
+    str += rgy_cmd_help_values(list_vpp_descale_kernel);
+    str += _T("      width=<int> Native width; 0 leaves it unspecified (default: 0)\n");
+    str += _T("      height=<int> Native height; 0 leaves it unspecified (default: 0)\n");
+    str += strsprintf(_T("      b=<float> Bicubic B parameter (default: %.2f)\n"), FILTER_DEFAULT_DESCALE_BICUBIC_B);
+    str += strsprintf(_T("      c=<float> Bicubic C parameter (default: %.2f)\n"), FILTER_DEFAULT_DESCALE_BICUBIC_C);
+    str += strsprintf(_T("      src_left=<float> Horizontal sub-pixel offset (default: %.2f)\n"), FILTER_DEFAULT_DESCALE_SRC_LEFT);
+    str += strsprintf(_T("      src_top=<float> Vertical sub-pixel offset (default: %.2f)\n"), FILTER_DEFAULT_DESCALE_SRC_TOP);
+    str += _T("      src_width=<float> Fractional active source width; 0 disables it (default: 0.0)\n");
+    str += _T("      src_height=<float> Fractional active source height; 0 disables it (default: 0.0)\n");
+    str += _T("      border_handling=<string> Border extension method (default: mirror)\n");
+    str += rgy_cmd_help_values(list_vpp_descale_border);
+    str += _T("      auto=<bool> Enable kernel and native-resolution search (default: false)\n");
+    str += _T("      search_min=<int> Minimum candidate height is half the input height (default: derived)\n");
+    str += _T("      search_max=<int> Maximum candidate height is input height minus one (default: derived)\n");
+    str += strsprintf(_T("      search_step=<int> Fine-pass step in pixels (default: %d)\n"), FILTER_DEFAULT_DESCALE_SEARCH_STEP);
+    str += strsprintf(_T("      detect_frames=<int> Frames averaged before locking (default: %d)\n"), FILTER_DEFAULT_DESCALE_DETECT_FRAMES);
+    str += _T("      show_scores=<bool> Log candidate error scores (default: false)\n");
+#endif
+#if ENABLE_VPP_FILTER_ANIME4K
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-anime4k-shader [<param1>=<value>][,<param2>=<value>][...]\n     Anime4K GLSL luma refinement and upscaling.\n    main: mode, scale, strength, denoise, darken, antiring\n    params\n");
+    str += _T("      mode=<string> Processing variant (default: ani4k_original)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_mode);
+    str += strsprintf(_T("      scale=<int> 1 refines, 2 upscales; some modes select their own scale (default: %d)\n"), FILTER_DEFAULT_ANIME4K_SCALE);
+    str += _T("        values: 1, 2\n");
+    str += strsprintf(_T("      strength=<float> Refinement strength; deblur promotes an omitted value to 1.0 (default: %.2f)\n"), FILTER_DEFAULT_ANIME4K_STRENGTH);
+    str += _T("      prefilter_denoise=<string> Denoise luma before refinement (default: off)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_denoise);
+    str += _T("      darken=<string> Line darkening pass (default: off)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_darken);
+    str += _T("      thin=<string> Line thinning pass (default: off)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_thin);
+    str += _T("      denoise=<string> Denoise pass after refinement (default: off)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_denoise);
+    str += _T("      denoise_intensity=<float> Advanced denoising adjustment (default: 0.1)\n");
+    str += _T("      denoise_spatial=<float> Advanced denoising adjustment (default: 1.0)\n");
+    str += _T("      denoise_curve=<float> Advanced denoising adjustment (default: 1.0)\n");
+    str += _T("      denoise_hist_reg=<float> Advanced denoising adjustment (default: -1.0)\n");
+    str += _T("      clamp_highlights=<bool> Clamp highlights to the local source maximum (default: false)\n");
+    str += _T("      antiring=<float> Clamp upscaled luma to the source min/max envelope (default: 0.0, range: 0.0..1.0)\n");
+    str += _T("      chroma_resize=<string> Chroma scaler; joint is luma-guided (default: spline36)\n");
+    str += rgy_cmd_help_values(list_vpp_anime4k_chroma_resize);
+    str += _T("      chroma=<bool> Resize chroma at scale=2; scale=1 passes it through (default: true)\n");
+    str += _T("      out_res=<WxH> Final resolution defaults to the scaled source; one negative axis preserves aspect (default: derived)\n");
+    str += _T("      resize=<string> Final-resolution resampler (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_resize);
+#endif
+#if ENABLE_VPP_FILTER_ONNX
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-lenscorrection [<param1>=<value>][,<param2>=<value>][...]\n     Correct radial lens distortion and corner brightness.\n    params\n");
+    str += _T("      k1=<float> First radial distortion coefficient (default: 0.0)\n");
+    str += _T("      k2=<float> Second radial distortion coefficient (default: 0.0)\n");
+    str += _T("      cx=<float> Horizontal correction centre (default: 0.5)\n");
+    str += _T("      cy=<float> Vertical correction centre (default: 0.5)\n");
+    str += _T("      vignette=<float> Corner gain is 1+vignette; positive removes falloff (default: 0.0, range: -1.0..4.0)\n");
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-v360 [<param1>=<value>][,<param2>=<value>][...]\n     Convert between panorama and perspective projections.\n    params\n");
+    str += _T("      in=<string> Input projection (default: equirect)\n");
+    str += rgy_cmd_help_values(list_vpp_v360_proj);
+    str += _T("      out=<string> Output projection (default: flat)\n");
+    str += rgy_cmd_help_values(list_vpp_v360_proj);
+    str += _T("      yaw=<float> Yaw angle in degrees (default: 0.0)\n");
+    str += _T("      pitch=<float> Pitch angle in degrees (default: 0.0)\n");
+    str += _T("      roll=<float> Roll angle in degrees (default: 0.0)\n");
+    str += _T("      in_hfov=<float> Input horizontal field of view (default: 90.0)\n");
+    str += _T("      h_fov=<float> Output horizontal field of view (default: 90.0)\n");
+    str += _T("      w=<int> Output width; 0 follows the input (default: 0)\n");
+    str += _T("      h=<int> Output height; 0 follows the input (default: 0)\n");
+    str += _T("\n  [ai] AI\n   --vpp-onnx [<param1>=<value>][,<param2>=<value>][...]\n     Run an ONNX model directly with ONNX Runtime.\n    main: model, provider, prec, out_res\n    params\n");
+    str += _T("      model=<path> Registered model name or ONNX model path\n");
+#if ENABLE_OPENVINO
+    str += _T("      device=<string> OpenVINO device; NPU requires a compatible runtime (default: GPU.0)\n");
+    str += _T("        values: GPU.0, GPU, CPU, AUTO, NPU\n");
+    str += _T("      precision=<string> Inference precision (default: auto)\n");
+    str += _T("        values: auto, fp16, fp32\n");
+#endif
+#if ENCODER_NVENC
+    str += _T("      provider=<string> Execution provider; auto prefers TensorRT and falls back to CUDA (default: auto)\n");
+    str += _T("        values: auto, cuda, tensorrt\n");
+    str += _T("      prec=<string> TensorRT engine precision; the CUDA provider runs fp32 (default: auto)\n");
+    str += _T("        values: auto, fp16, fp32\n");
+#endif
+    str += _T("      colormatrix=<string> Input YUV/RGB conversion matrix (default: auto)\n");
+    str += _T("        values: auto, auto_res, smpte170m, bt470bg, bt709, bt2020nc\n");
+    str += _T("      colormatrix_out=<string> Output RGB/YUV matrix; auto follows the input (default: auto)\n");
+    str += _T("        values: auto, auto_res, smpte170m, bt470bg, bt709, bt2020nc\n");
+    str += _T("      colorrange=<string> Input color range; auto uses limited range (default: auto)\n");
+    str += _T("        values: auto, tv, limited, pc, full\n");
+    str += _T("      colorspace=<string> Model color space for 3-channel inputs (default: rgb)\n");
+    str += _T("        values: rgb, ycbcr\n");
+    str += _T("      noise=<int> Noise-model sigma (default: 15, range: 0..255)\n");
+    str += _T("      frames=<int> Positive odd temporal window size (default: 1, range: 1..)\n");
+    str += _T("      mask=<path> Grayscale mask for a two-input model; white is processed\n");
+    str += _T("      out_res=<WxH> Final resolution defaults to the network output; one negative axis preserves aspect (default: derived)\n");
+    str += _T("      resize=<string> Final-resolution resampler (default: auto)\n");
+    str += rgy_cmd_help_values(list_vpp_resize);
+    str += _T("\n  [other] Other settings\n   --vpp-onnx-model-dir <path> Directory containing models.json for registered ONNX models.\n");
+#if ENABLE_VPP_FILTER_RIFE_OV
+    str += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-rife-ov [<param1>=<value>][,<param2>=<value>][...]\n     RIFE v4.x frame interpolation.\n    params\n");
+    str += _T("      model=<path> Registered RIFE model name or ONNX path; names use rife_ov_models.json\n");
+    str += _T("      multi=<int> Frame-rate multiplier (default: 2, range: 2..)\n");
+    str += _T("      fps=<rate> Positive ratio or decimal; overrides multi and otherwise follows input rate times multi (default: derived)\n");
+#if ENABLE_OPENVINO
+    str += _T("      device=<string> OpenVINO inference device (default: GPU.0)\n");
+    str += _T("        values: GPU.0, GPU, CPU, AUTO, NPU\n");
+#endif
+    str += _T("      colormatrix=<string> Conversion matrix (default: auto)\n");
+    str += _T("        values: auto, bt601, bt709, bt2020\n");
+    str += _T("      colorrange=<string> Conversion range (default: auto)\n");
+    str += _T("        values: auto, tv, limited, pc, full\n");
+#endif
+#if ENABLE_VPP_FILTER_ONNX_DEINT
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-onnx-deint [<param1>=<value>][,<param2>=<value>][...]\n     Model-based deinterlacing; cannot be combined with vhs-restore.\n    params\n");
+    str += _T("      enable=<bool> Enable the filter (default: true)\n");
+    str += _T("      model=<path> Registered model name from onnx_deint_models.json\n");
+    str += _T("      mode=<string> bob doubles the frame rate (default: bob)\n");
+    str += rgy_cmd_help_values(list_vpp_onnx_deint_mode);
+    str += _T("      device=<string> Inference device (default: GPU.0)\n");
+    str += _T("      precision=<string> Inference precision (default: fp32)\n");
+    str += _T("        values: fp32, auto\n");
+    str += _T("      colormatrix=<string> Conversion matrix (default: auto)\n");
+    str += _T("        values: auto, auto_res, smpte170m, bt470bg, bt709, bt2020nc\n");
+    str += _T("      colorrange=<string> Conversion range (default: auto)\n");
+    str += _T("        values: auto, tv, limited, pc, full\n");
+    str += _T("\n  [deinterlace] Deinterlace\n   --vpp-vhs-restore [<param1>=<value>][,<param2>=<value>][...]\n     Restore VHS fields, then apply GPU Bwdif; cannot be combined with onnx-deint.\n    params\n");
+    str += _T("      enable=<bool> Enable the filter (default: true)\n");
+    str += _T("      model=<path> Registered vhs_restore_pal or vhs_restore_secam model; names use onnx_deint_models.json\n");
+    str += _T("      mode=<string> bob doubles the frame rate (default: bob)\n");
+    str += rgy_cmd_help_values(list_vpp_onnx_deint_mode);
+#if ENABLE_OPENVINO
+    str += _T("      device=<string> OpenVINO device; shared-GPU operation is required (default: GPU.0)\n");
+    str += _T("        values: GPU.0, GPU, AUTO\n");
+#endif
+    str += _T("      precision=<string> Inference precision (default: fp32)\n");
+    str += _T("        values: fp32, auto\n");
+    str += _T("      colormatrix=<string> Conversion matrix (default: auto)\n");
+    str += _T("        values: auto, auto_res, smpte170m, bt470bg, bt709, bt2020nc\n");
+    str += _T("      colorrange=<string> Conversion range (default: auto)\n");
+    str += _T("        values: auto, tv, limited, pc, full\n");
+#endif
+#if ENABLE_OPENVINO || ENCODER_NVENC
+    str += _T("\n  [other] Other settings\n   --vpp-onnx-cache-dir <path> Cache compiled OpenVINO models or TensorRT engines in this directory. (default: auto)\n");
+#endif
 #endif
 #if ENABLE_VPP_FILTER_SMOOTH
-    str += strsprintf(_T("\n")
-        _T("   --vpp-smooth [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable smooth filter.\n")
-        _T("    params\n")
-        _T("      quality=<int>         quality of filter (high=higher quality but slow)\n")
-        _T("                             (default=%d, 1-6)\n")
-        _T("      qp=<float>            strength of filter (default=%.2f, 0.0-63.0)\n")
-        _T("      prec=<string>         Select calculation precision.\n")
-        _T("                              auto (default), fp16, fp32\n"),
-        FILTER_DEFAULT_SMOOTH_QUALITY, FILTER_DEFAULT_SMOOTH_QP);
+    str += _T("\n  [denoise] Denoise\n   --vpp-smooth [<param1>=<value>][,<param2>=<value>][...]\n     Smooth denoising.\n    params\n");
+    str += strsprintf(_T("      quality=<int> Quality; larger values are slower (default: %d, range: 1..6)\n"), FILTER_DEFAULT_SMOOTH_QUALITY);
+    str += strsprintf(_T("      qp=<float> Filter strength (default: %.2f, range: 0.0..63.0)\n"), static_cast<double>(FILTER_DEFAULT_SMOOTH_QP));
+    str += _T("      prec=<string> Calculation precision (default: auto)\n");
+    str += _T("        values: auto, fp16, fp32\n");
 #endif
 #if ENABLE_VPP_FILTER_DENOISE_DCT
-    str += strsprintf(_T("\n")
-        _T("   --vpp-denoise-dct [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable dct based denoise filter.\n")
-        _T("    params\n")
-        _T("      step=<int>            quality of filter (smaller value will result higher quality)\n")
-        _T("                              1, 2 (default), 4, 8\n")
-        _T("      sigma=<float>         strength of filter (default=%.2f)\n")
-        _T("      block_size=<int>      block size of calculation.\n")
-        _T("                              8 (default), 16\n"),
-        FILTER_DEFAULT_DENOISE_DCT_SIGMA);
+    str += _T("\n  [denoise] Denoise\n   --vpp-denoise-dct [<param1>=<value>][,<param2>=<value>][...]\n     DCT-domain denoising.\n    main: sigma, step, block_size\n    params\n");
+    str += _T("      step=<int> Calculation step; smaller is higher quality (default: 2)\n");
+    str += _T("        values: 1, 2, 4, 8\n");
+    str += strsprintf(_T("      sigma=<float> Noise level for the highest-frequency bins (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_DCT_SIGMA);
+    str += _T("      sigma2=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += _T("      sigma3=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += _T("      sigma4=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += _T("      block_size=<int> Calculation block size (default: 8)\n");
+    str += _T("        values: 8, 16\n");
 #endif
 #if ENABLE_VPP_FILTER_FFT3D
-    str += strsprintf(_T("\n")
+    str += _T("\n  [denoise] Denoise\n")
         _T("   --vpp-bseam                 Repair AX700 H.264 B-picture seams (progressive 8-bit YUV420).\n")
         _T("   --vpp-mcwiener mode=<plain|box|full>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>]\n")
         _T("     strength: exact lab c, finite >=0, default1; larger admits more temporal support.\n")
         _T("     strength=0 is not bypass: Wiener/S1 remain; fixed variance multiplier8.\n")
-        _T("     MCWiener (alias --vpp-t2); extended NLF/PSD/temporal profile required; progressive 8-bit or deeper YUV; encoder depth is applied after filtering.\n")
-        _T("   --vpp-fft3d [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable fft based denoise filter.\n")
-        _T("    params\n")
-        _T("      sigma=<float>         strength of filter (default=%.2f, 0 - 100)\n")
-        _T("      amount=<float>        amount of denoising (default=%.2f, 0 - 1)\n")
-        _T("      block_size=<int>      block size of calculation.\n")
-        _T("                              8, 16, 32 (default), 64\n")
-        _T("      overlap=<float>       block overlap (default=%.2f, 0.2 - 0.8)\n")
-        //_T("      overlap2=<float>      block overlap to be averaged (default=%.2f, 0 - 0.8)\n")
-        //_T("                              overlap + overlap2 must be below 0.8.\n")
-        _T("      method=<int>          method of denoising\n")
-        _T("                              0 (default), 1\n")
-        _T("      temporal=<int>        Enable temporal filtering (default=%d)\n")
-        _T("      prec=<string>         Select calculation precision.\n")
-        _T("                              auto (default), fp16, fp32\n"),
-        FILTER_DEFAULT_DENOISE_FFT3D_SIGMA, FILTER_DEFAULT_DENOISE_FFT3D_AMOUNT, FILTER_DEFAULT_DENOISE_FFT3D_BLOCK_SIZE,
-        FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP, /* FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP2,*/ FILTER_DEFAULT_DENOISE_FFT3D_TEMPORAL);
+        _T("     MCWiener (alias --vpp-t2); extended NLF/PSD/temporal profile required; progressive 8-bit or deeper YUV; encoder depth is applied after filtering.\n");
+    str += _T("\n  [denoise] Denoise\n   --vpp-fft3d [<param1>=<value>][,<param2>=<value>][...]\n     FFT-domain spatial and temporal denoising.\n    main: sigma, amount, block_size, overlap, method, sharpen, scutoff\n    params\n");
+    str += strsprintf(_T("      sigma=<float> Noise level for the highest frequencies (default: %.2f, range: 0..100)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SIGMA);
+    str += _T("      sigma2=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += _T("      sigma3=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += _T("      sigma4=<float> Noise level follows sigma when omitted (default: derived)\n");
+    str += strsprintf(_T("      amount=<float> Denoising amount (default: %.2f, range: 0..1)\n"), FILTER_DEFAULT_DENOISE_FFT3D_AMOUNT);
+    str += _T("      block_size=<int> Calculation block size (default: 32)\n");
+    str += _T("        values: 8, 16, 32, 64\n");
+    str += strsprintf(_T("      overlap=<float> Block overlap (default: %.2f, range: 0.2..0.8)\n"), FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP);
+    str += _T("      method=<int> Denoising method (default: 0)\n");
+    str += _T("        values: 0, 1\n");
+    str += strsprintf(_T("      temporal=<int> Enable temporal filtering (default: %d)\n"), FILTER_DEFAULT_DENOISE_FFT3D_TEMPORAL);
+    str += _T("      bt=<int> Temporal radius follows temporal; 1 is spatial, -1 is sharpen-only (default: derived)\n");
+    str += _T("        values: -1, 1, 2, 3, 4\n");
+    str += _T("      sharpen=<float> Frequency-domain luma sharpening; 0 disables it (default: 0.0)\n");
+    str += strsprintf(_T("      scutoff=<float> Relative sharpening cutoff (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SCUTOFF);
+    str += strsprintf(_T("      svr=<float> Vertical sharpening ratio; 0 disables it (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SVR);
+    str += strsprintf(_T("      smin=<float> Noise-margin limit (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SMIN);
+    str += strsprintf(_T("      smax=<float> Halo-margin limit (default: %.2f)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SMAX);
+    str += _T("      degrid=<float> Grid compensation; 0 disables it, 1 is full compensation (default: 0.0)\n");
+    str += _T("      signorm=<bool> Normalize sigma and limits to noise-power units (default: false)\n");
+    str += _T("      prec=<string> Calculation precision (default: auto)\n");
+    str += _T("        values: auto, fp16, fp32\n");
+#endif
+#if ENABLE_VPP_FILTER_DEGRAIN
+    str += _T("\n  [denoise] Denoise\n   --vpp-degrain [<param1>=<value>][,<param2>=<value>][...]\n     Motion-compensated degraining and motion-analysis output.\n    params\n");
+    str += _T("      preset=<string> Surface preset (default: custom)\n");
+    str += _T("        values: custom, auto\n");
+    str += strsprintf(_T("      mode=<string> Output mode (default: %s)\n"), get_cx_desc(list_vpp_degrain_mode, (int)FILTER_DEFAULT_DEGRAIN_MODE));
+    str += rgy_cmd_help_values(list_vpp_degrain_mode);
+    str += _T("      stage=<string> Processing stage (default: auto)\n");
+    str += _T("        values: auto, tr1, tr2\n");
+    str += _T("      tr=<int> Auto-preset radius follows stage and delta when omitted (default: derived)\n");
+    str += _T("        values: 1, 2\n");
+    str += strsprintf(_T("      blksize=<int> Motion block size (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_BLKSIZE);
+    str += strsprintf(_T("      search=<int> Search radius (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_SEARCH);
+    str += strsprintf(_T("      thsad=<int> Luma SAD threshold (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_THSAD);
+    str += strsprintf(_T("      thsadc=<int> Chroma SAD threshold (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_THSADC);
+    str += strsprintf(_T("      thscd1=<int> Scene-change SAD threshold (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_THSCD1);
+    str += strsprintf(_T("      thscd2=<int> Scene-change ratio in AviSynth units (default: %d, range: 0..255)\n"), FILTER_DEFAULT_DEGRAIN_THSCD2);
+    str += strsprintf(_T("      pel=<int> Subpixel precision (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_PEL);
+    str += _T("        values: 1, 2, 4\n");
+    str += strsprintf(_T("      subpelinterp=<int> Subpixel interpolation mode (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_SUBPEL_INTERP);
+    str += strsprintf(_T("      levels=<int> Analysis levels (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_LEVELS);
+    str += strsprintf(_T("      overlap=<int> Overlap in pixels (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_OVERLAP);
+    str += strsprintf(_T("      delta=<int> Temporal radius (default: %d, range: 1..5)\n"), FILTER_DEFAULT_DEGRAIN_DELTA);
+    str += strsprintf(_T("      tr0=<int> Reference temporal prefilter radius (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_TR0);
+    str += _T("        values: 0, 1, 2\n");
+    str += strsprintf(_T("      rep0=<int> Reference repair mode (default: %d, range: 0..7)\n"), FILTER_DEFAULT_DEGRAIN_REP0);
+    str += strsprintf(_T("      search_refine=<int> Reference pre/postprocessing mode (default: %d, range: 0..3)\n"), FILTER_DEFAULT_DEGRAIN_SEARCH_REFINE);
+    str += _T("      mv_spatial_refine=<int|auto> Spatial motion-vector refinement count (default: auto)\n");
+    str += _T("        values: auto\n");
+    str += strsprintf(_T("      searchparam=<int> Motion search parameter (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_SEARCHPARAM);
+    str += strsprintf(_T("      pelsearch=<int> Motion search parameter (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_PELSEARCH);
+    str += _T("      search_early_sad=<int|off> Level-0 early SAD threshold in 8x8/8-bit units (default: off)\n");
+    str += _T("        values: off\n");
+    str += _T("      spatial_early_sad=<int|off> Level-1 refinement skip threshold in 8x8/8-bit units (default: off)\n");
+    str += _T("        values: off\n");
+    str += strsprintf(_T("      truemotion=<bool> Use true-motion tuning (default: %s)\n"), FILTER_DEFAULT_DEGRAIN_TRUEMOTION ? _T("true") : _T("false"));
+    str += strsprintf(_T("      lambda=<int> Motion penalty strength (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_LAMBDA);
+    str += strsprintf(_T("      lsad=<int> Large-SAD threshold (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_LSAD);
+    str += strsprintf(_T("      pnew=<int> New-vector penalty (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_PNEW);
+    str += strsprintf(_T("      plevel=<int> Predictor level (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_PLEVEL);
+    str += strsprintf(_T("      globalmotion=<bool> Enable global motion tuning (default: %s)\n"), FILTER_DEFAULT_DEGRAIN_GLOBALMOTION ? _T("true") : _T("false"));
+    str += strsprintf(_T("      dct=<int> DCT search mode (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_DCT);
+    str += strsprintf(_T("      useflag=<int> Reference direction: 0 both, 1 backward, 2 forward (default: %d)\n"), FILTER_DEFAULT_DEGRAIN_USEFLAG);
+    str += strsprintf(_T("      chroma=<bool> Include chroma in motion/SAD analysis (default: %s)\n"), FILTER_DEFAULT_DEGRAIN_CHROMA ? _T("true") : _T("false"));
+    str += _T("      binomial=<bool|auto> Binomial prefilter path (default: auto)\n");
+    str += _T("        values: auto, false, true\n");
+    str += strsprintf(_T("      tv_range=<bool> Expand motion analysis from TV to PC range (default: %s)\n"), FILTER_DEFAULT_DEGRAIN_TV_RANGE ? _T("true") : _T("false"));
 #endif
 #if ENABLE_VPP_FILTER_MSMOOTH
-    str += strsprintf(_T("\n")
-        _T("   --vpp-msmooth [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     detail-preserving smoothing filter.\n")
-        _T("    params\n")
-        _T("      strength=<int>            smoothing iterations (default=%d, 0 - 20)\n")
-        _T("      threshold=<float>         edge detection threshold (default=%.1f, 0.0 - 255.0)\n")
-        _T("      highq=<bool>              high quality edge detection (default=%s)\n")
-        _T("      mask=<bool>               output edge mask only (default=%s)\n"),
-        FILTER_DEFAULT_MSMOOTH_STRENGTH, FILTER_DEFAULT_MSMOOTH_THRESHOLD,
-        FILTER_DEFAULT_MSMOOTH_HIGHQ ? _T("true") : _T("false"),
-        FILTER_DEFAULT_MSMOOTH_MASK  ? _T("true") : _T("false"));
+    str += _T("\n  [denoise] Denoise\n   --vpp-msmooth [<param1>=<value>][,<param2>=<value>][...]\n     Detail-preserving smoothing.\n    params\n");
+    str += strsprintf(_T("      strength=<int> Smoothing iterations (default: %d, range: 0..20)\n"), FILTER_DEFAULT_MSMOOTH_STRENGTH);
+    str += strsprintf(_T("      threshold=<float> Luma edge threshold (default: %.1f, range: 0.0..255.0)\n"), FILTER_DEFAULT_MSMOOTH_THRESHOLD);
+    str += _T("      threshold_c=<float> Chroma edge threshold; follows threshold when omitted (default: derived)\n");
+    str += strsprintf(_T("      highq=<bool> High-quality edge detection (default: %s)\n"), FILTER_DEFAULT_MSMOOTH_HIGHQ ? _T("true") : _T("false"));
+    str += strsprintf(_T("      mask=<bool> Output only the edge mask (default: %s)\n"), FILTER_DEFAULT_MSMOOTH_MASK ? _T("true") : _T("false"));
 #endif
-    str += strsprintf(_T("\n")
-        _T("   --vpp-subburn [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     Burn in specified subtitle to the video.\n")
-        _T("    params\n")
-        _T("      track=<int>               subtitle track of the input file to burn in.\n")
-        _T("      filename=<string>         subtitle file path to burn in.\n")
-        _T("      charcode=<string>         subtitle charcter code.\n")
-        _T("      shaping=<string>          rendering quality of text.\n")
-        _T("      scale=<float>             scaling multiplizer for bitmap subtitles.\n")
-        _T("      transparency=<float>      adds additional transparency.\n")
-        _T("                                  (default=0.0, 0.0 - 1.0)\n")
-        _T("      brightness=<float>        modifies brightness of the subtitle.\n")
-        _T("                                  (default=%.1f, -1.0 - 1.0)\n")
-        _T("      contrast=<float>          modifies contrast of the subtitle.\n")
-        _T("                                  (default=%.1f, -2.0 - 2.0)\n")
-        _T("      vid_ts_offset=<bool>      add timestamp offset to match the first timestamp of\n")
-        _T("                                  the video file (default: on)\n")
-        _T("                                  (when \"track\" is used this options is always on)\n")
-        _T("      ts_offset=<float>         add offset in seconds to subtitle timestamps.\n")
-        _T("      fontsdir=<string>         directory with fonts used.\n")
-        _T("      forced_subs_only=<bool>   render forced subs only.\n"),
-        FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST);
+    str += _T("\n  [overlay] Overlay\n   --vpp-subburn [<param1>=<value>][,<param2>=<value>][...]\n     Burn subtitles into the video.\n    params\n");
+    str += _T("      track=<int> Input subtitle track ID (default: 0)\n");
+    str += _T("      filename=<path> Subtitle file path\n");
+    str += _T("      charcode=<string> Character encoding\n");
+    str += _T("      shaping=<string> Text shaping quality (default: complex)\n");
+    str += rgy_cmd_help_values(list_vpp_ass_shaping);
+    str += _T("      scale=<float> Bitmap subtitle scale is chosen automatically when omitted (default: derived)\n");
+    str += _T("      transparency=<float> Additional transparency (default: 0.0, range: 0.0..1.0)\n");
+    str += strsprintf(_T("      brightness=<float> Subtitle brightness (default: %.1f, range: -1.0..1.0)\n"), FILTER_DEFAULT_TWEAK_BRIGHTNESS);
+    str += strsprintf(_T("      contrast=<float> Subtitle contrast (default: %.1f, range: -2.0..2.0)\n"), FILTER_DEFAULT_TWEAK_CONTRAST);
+    str += _T("      vid_ts_offset=<bool> Apply the first-video-timestamp offset; always on with track (default: true)\n");
+    str += _T("      ts_offset=<float> Additional subtitle timestamp offset in seconds (default: 0.0)\n");
+    str += _T("      fontsdir=<path> Directory containing subtitle fonts\n");
+    str += _T("      forced_subs_only=<bool> Render only forced subtitles (default: false)\n");
 #if ENABLE_LIBPLACEBO
-    str += strsprintf(_T("\n")
-        _T("   --vpp-libplacebo-shader [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     Apply custom shader using libplacebo.\n")
-        _T("    params\n")
-        _T("      shader=<string>           Target shader file path.\n")
-        _T("      res=<int>x<int>           Output resolution of filter, must be positive value.\n")
-        _T("      csp=<string>              Input csp to pass to libplacebo.\n")
-        _T("                                  default: %s\n"), get_cx_desc(list_vpp_libplacebo_shader_csp, FILTER_DEFAULT_LIBPLACEBO_SHADER_CSP)
-        ) + print_list(list_vpp_libplacebo_shader_csp) + _T("\n");
-    str += strsprintf(_T("")
-        //_T("      chromaloc=<string>        Chroma location to derive chroma shift from.\n")
-        //_T("                                  default: %s\n"), get_cx_desc(list_chromaloc_str, FILTER_DEFAULT_LIBPLACEBO_SHADER_CHROMALOC)
-        ) + print_list(list_chromaloc_str) + _T("\n");
-    str += strsprintf(_T("")
-        _T("      colorsystem=<string>      Color matrix to use.\n")
-        _T("                                  default: %s\n"), get_cx_desc(list_vpp_libplacebo_colorsystem, FILTER_DEFAULT_LIBPLACEBO_SHADER_COLORSYSTEM)
-        ) + print_list(list_vpp_libplacebo_colorsystem) + _T("\n");
-    str += strsprintf(_T("")
-        _T("      transfer=<string>         Output transfer function.\n")
-        _T("                                  default: auto detect\n")
-        ) + print_list(list_vpp_libplacebo_tone_mapping_transfer) + _T("\n");
-    str += strsprintf(_T("")
-        _T("      resampler=<string>         Filter function to use when resample is required.\n")
-        _T("                                  default: %s\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_RESAMPLER_NAME
-        ) + print_list(get_libplacebo_only_resize_list().data()) + _T("\n");
-    str += strsprintf(_T("")
-        _T("      radius=<float>            Adjust the function's radius.\n")
-        _T("                                  default: %.2f, 0.0 - 16.0\n")
-        _T("      clamp=<float>             Clamping coefficient for negative weights.\n")
-        _T("                                  default: %.2f, 0.0 - 1.0\n")
-        _T("      taper=<float>             Additional taper coefficient.\n")
-        _T("                                  default: %.2f, 0.0 - 1.0\n")
-        _T("      blur=<float>              Additional blur coefficient.\n")
-        _T("                                  default: %.2f, 0.0 - 100.0\n")
-        _T("      antiring=<float>          Antiringing strength.\n")
-        _T("                                  default: %.2f, 0.0 - 1.0\n")
-        _T("      linear=<bool>             Linearize image before processing.\n")
-        _T("      sigmoid=<bool>            Enable sigmoidization during scaling.\n")
-        _T("                                  requires linear=true, effective on upscaling path\n")
-        _T("      sigmoid_center=<float>    Sigmoid center parameter.\n")
-        _T("                                  optional, 0.0 - 1.0 (default: libplacebo default)\n")
-        _T("      sigmoid_slope=<float>     Sigmoid slope parameter.\n")
-        _T("                                  optional, 1.0 - 20.0 (default: libplacebo default)\n"),
-        FILTER_DEFAULT_LIBPLACEBO_SHADER_RADIUS, FILTER_DEFAULT_LIBPLACEBO_SHADER_CLAMP, FILTER_DEFAULT_LIBPLACEBO_SHADER_TAPER,
-        FILTER_DEFAULT_LIBPLACEBO_SHADER_BLUR, FILTER_DEFAULT_LIBPLACEBO_SHADER_ANTIRING
-    );
+    str += _T("\n  [resize] Resize and geometry\n   --vpp-libplacebo-shader [<param1>=<value>][,<param2>=<value>][...]\n     Apply a custom libplacebo shader.\n    params\n");
+    str += _T("      shader=<path> Shader file path\n");
+    str += _T("      custom=<name=value> Value for a shader //!PARAM\n");
+    str += _T("      res=<int>x<int> Output resolution; positive dimensions\n");
+    str += strsprintf(_T("      csp=<string> Input CSP passed to libplacebo (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_shader_csp, FILTER_DEFAULT_LIBPLACEBO_SHADER_CSP));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_shader_csp);
+    str += strsprintf(_T("      chromaloc=<string> Chroma location used to derive chroma shift (default: %s)\n"), get_cx_desc(list_chromaloc_str, FILTER_DEFAULT_LIBPLACEBO_SHADER_CHROMALOC));
+    str += rgy_cmd_help_values(list_chromaloc_str);
+    str += strsprintf(_T("      colorsystem=<string> Color matrix (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_colorsystem, FILTER_DEFAULT_LIBPLACEBO_SHADER_COLORSYSTEM));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_colorsystem);
+    str += strsprintf(_T("      transfer=<string> Output transfer function (default: %s)\n"), get_cx_desc(list_vpp_libplacebo_tone_mapping_transfer, FILTER_DEFAULT_LIBPLACEBO_SHADER_TRANSFER));
+    str += rgy_cmd_help_values(list_vpp_libplacebo_tone_mapping_transfer);
+    str += strsprintf(_T("      resampler=<string> Scaling filter function (default: %s)\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_RESAMPLER_NAME);
+    str += rgy_cmd_help_values(get_libplacebo_only_resize_list().data());
+    str += _T("      radius=<float> Function radius follows the chosen libplacebo filter (default: derived)\n");
+    str += strsprintf(_T("      clamp=<float> Clamp coefficient (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_CLAMP);
+    str += strsprintf(_T("      taper=<float> Taper coefficient (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_TAPER);
+    str += strsprintf(_T("      blur=<float> Blur coefficient (default: %.2f, range: 0.0..100.0)\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_BLUR);
+    str += strsprintf(_T("      antiring=<float> Antiring coefficient (default: %.2f, range: 0.0..1.0)\n"), FILTER_DEFAULT_LIBPLACEBO_SHADER_ANTIRING);
+    str += _T("      linear=<bool> Linearize the image before processing (default: false)\n");
+    str += _T("      sigmoid=<bool> Use sigmoidization with linear=true on the upscaling path (default: false)\n");
+    str += _T("      sigmoid_center=<float> Uses the libplacebo default centre (default: derived)\n");
+    str += _T("      sigmoid_slope=<float> Uses the libplacebo default slope (default: derived)\n");
 #endif
 #if ENABLE_VPP_FILTER_UNSHARP
     str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
         _T("   --vpp-unsharp [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     enable unsharp filter.\n")
         _T("    params\n")
-        _T("      radius=<int>              filter range for edge detection (default=%d, 1-9)\n")
-        _T("      weight=<float>            strength of filter (default=%.2f, 0-10)\n")
-        _T("      threshold=<float>         min brightness change to be sharpened (default=%.2f, 0-255)\n"),
+        _T("      radius=<int>              filter range for edge detection (default: %d, range: 1..9)\n")
+        _T("      weight=<float>            strength of filter (default: %.2f, range: 0..10)\n")
+        _T("      threshold=<float>         min brightness change to be sharpened (default: %.2f, range: 0..255)\n"),
         FILTER_DEFAULT_UNSHARP_RADIUS, FILTER_DEFAULT_UNSHARP_WEIGHT, FILTER_DEFAULT_UNSHARP_THRESHOLD);
+#endif
+#if ENABLE_VPP_FILTER_VINVERSE
+    str += strsprintf(_T("\n")
+        _T("  [deinterlace] Deinterlace\n")
+        _T("   --vpp-vinverse [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     remove residual interlaced combing after deinterlace.\n")
+        _T("    params\n")
+        _T("      mode=<string>             filter mode (default: vinverse)\n")
+        _T("        values: vinverse, vinverse2\n")
+        _T("      sstr=<float>              contra reference strength (default: %.2f, range: 0.0..8.0)\n")
+        _T("      amnt=<float>              max delta per pixel in 8-bit scale (default: %.1f, range: 0.0..255.0)\n")
+        _T("      scl=<float>               soft clip scale (default: %.2f, range: 0.0..4.0)\n")
+        _T("      thr=<float>               untouched residual threshold in 8-bit scale (default: %.1f, range: 0.0..255.0)\n")
+        _T("      chroma=<bool>             process chroma planes (default: %s)\n"),
+        FILTER_DEFAULT_VINVERSE_SSTR, FILTER_DEFAULT_VINVERSE_AMNT,
+        FILTER_DEFAULT_VINVERSE_SCL, FILTER_DEFAULT_VINVERSE_THR,
+        FILTER_DEFAULT_VINVERSE_CHROMA ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_CHROMASHIFT
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-chromashift [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     shift chroma planes for chroma/luma alignment correction.\n")
+        _T("    params\n")
+        _T("      x=<float>                 horizontal shift in luma pixels (default: %.2f, range: -4.0..4.0)\n")
+        _T("      y=<float>                 vertical shift in luma pixels (default: %.2f, range: -4.0..4.0)\n")
+        _T("      show=<string>   diagnostic output (default: normal)\n")
+        _T("        values: normal, laplacian\n")
+        _T("      auto=<bool>               auto detect shift from early frames (default: %s)\n")
+        _T("      auto_frames=<int>         accepted analysis frames (default: %d, range: 1..100)\n")
+        _T("      auto_min_pairs=<int>      minimum zero-crossing pairs per frame (default: %d, range: 10..10000)\n"),
+        FILTER_DEFAULT_CHROMASHIFT_X, FILTER_DEFAULT_CHROMASHIFT_Y,
+        FILTER_DEFAULT_CHROMASHIFT_AUTO ? _T("true") : _T("false"),
+        FILTER_DEFAULT_CHROMASHIFT_AUTO_FRAMES, FILTER_DEFAULT_CHROMASHIFT_AUTO_MIN_PAIRS);
+#endif
+#if ENABLE_VPP_FILTER_DEBLOCK
+    str += strsprintf(_T("\n")
+        _T("  [denoise] Denoise\n")
+        _T("   --vpp-deblock [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     H.264 style spatial deblocking filter.\n")
+        _T("    params\n")
+        _T("      qp=<int>                  filter strength QP (default: %d, range: 0..51)\n")
+        _T("      alpha=<int>               alpha offset (default: %d, range: -6..6)\n")
+        _T("      beta=<int>                beta offset (default: %d, range: -6..6)\n")
+        _T("      chroma=<bool>             process planar chroma planes (default: %s)\n")
+        _T("      grid=<int>                block boundary spacing (default: %d)\n")
+        _T("                                  4: H.264/AVC, 8: MPEG-2/MPEG-4 Part 2\n")
+        _T("                                  aliases: h264, avc, mpeg2, mpeg4\n"),
+        FILTER_DEFAULT_DEBLOCK_QP, FILTER_DEFAULT_DEBLOCK_ALPHA, FILTER_DEFAULT_DEBLOCK_BETA,
+        FILTER_DEFAULT_DEBLOCK_CHROMA ? _T("true") : _T("false"),
+        FILTER_DEFAULT_DEBLOCK_GRID);
+#endif
+#if ENABLE_VPP_FILTER_DEFLICKER
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-deflicker [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     temporal brightness stabilization filter.\n")
+        _T("    params\n")
+        _T("      strength=<float>          correction blend strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      damping=<float>           temporal damping of correction (default: %.2f, range: 0.0..1.0)\n")
+        _T("      scene_threshold=<float>   scene change threshold (default: %.2f, range: 0.5..5.0)\n")
+        _T("      frames=<int>              rolling analysis window (default: %d, range: 5..300)\n")
+        _T("      predictor=<bool>          use predictor-corrector pass (default: %s)\n")
+        _T("      chroma=<bool>             process chroma planes (default: %s)\n"),
+        FILTER_DEFAULT_DEFLICKER_STRENGTH, FILTER_DEFAULT_DEFLICKER_DAMPING,
+        FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD, FILTER_DEFAULT_DEFLICKER_FRAMES,
+        FILTER_DEFAULT_DEFLICKER_PREDICTOR ? _T("true") : _T("false"),
+        FILTER_DEFAULT_DEFLICKER_CHROMA ? _T("true") : _T("false"));
+#endif
+#if ENABLE_VPP_FILTER_AUTOLEVELS
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-autolevels [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     adjust YUV levels using scene-aware luma statistics.\n")
+        _T("    params\n")
+        _T("      enable=<bool>             enable the filter (default: true)\n")
+        _T("      autolevel=<bool>           expand input levels (default: %s)\n")
+        _T("      autogamma=<bool>           estimate gamma from mean luma (default: %s)\n")
+        _T("      gamma=<float>             manual gamma > 0 (default: %.1f)\n")
+        _T("      midpoint=<float>          autogamma target, 0 < midpoint < 1 (default: %.1f)\n")
+        _T("      gammax=<float>            maximum autogamma (default: %.1f, range: 1.0..10.0)\n")
+        _T("      gammin=<float>            minimum autogamma (default: derived, range: 0.1..1.0)\n")
+        _T("                                if omitted, use 1/gammax\n")
+        _T("      radius=<int>              neighboring frames on each side (default: %d, range: 0..)\n")
+        _T("      scene_thresh=<int>        scene change threshold (default: %d, range: 0..255)\n")
+        _T("      sc2_thresh=<int>          pixel difference threshold (default: %d, range: 0..256)\n")
+        _T("                                256 disables the second scene change test\n")
+        _T("      sc2_perc=<float>          changed pixel threshold [%%], 0 <= value < 100 (default: %.2f)\n")
+        _T("      ignore=<float>            fraction to trim at each end (default: %.9f, range: 0..0.45)\n")
+        _T("      ignore_low=<float>        override dark-end trimming (default: %.9f, range: 0..0.45)\n")
+        _T("      ignore_high=<float>       override bright-end trimming (default: %.9f, range: 0..0.45)\n")
+        _T("      border=<int>              exclude border pixels from statistics (default: %d, range: 0..)\n")
+        _T("      border_l=<int>            left border, at least border (default: %d, range: 0..)\n")
+        _T("      border_r=<int>            right border, at least border (default: %d, range: 0..)\n")
+        _T("      border_t=<int>            top border, at least border (default: %d, range: 0..)\n")
+        _T("      border_b=<int>            bottom border, at least border (default: %d, range: 0..)\n")
+        _T("      min_range=<int>           fade protection, 0 disables (default: %d, range: 64..128)\n")
+        _T("      input_low=<int>           low input level, -1 for auto (default: %d, range: 0..255)\n")
+        _T("      input_high=<int>          high input level, -1 for auto (default: %d, range: 0..255)\n")
+        _T("      output_low=<int>          low output level, -1 for limited 16 or full 0 (default: %d, range: 0..255)\n")
+        _T("      output_high=<int>         high output level, -1 for limited 235 or full 255 (default: %d, range: 0..255)\n"),
+        FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL ? _T("true") : _T("false"),
+        FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA ? _T("true") : _T("false"),
+        FILTER_DEFAULT_AUTOLEVELS_GAMMA, FILTER_DEFAULT_AUTOLEVELS_MIDPOINT,
+        FILTER_DEFAULT_AUTOLEVELS_GAMMAX, FILTER_DEFAULT_AUTOLEVELS_RADIUS,
+        FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH, FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH,
+        FILTER_DEFAULT_AUTOLEVELS_SC2_PERC, FILTER_DEFAULT_AUTOLEVELS_IGNORE,
+        FILTER_DEFAULT_AUTOLEVELS_IGNORE, FILTER_DEFAULT_AUTOLEVELS_IGNORE,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_BORDER,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_BORDER,
+        FILTER_DEFAULT_AUTOLEVELS_BORDER, FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE,
+        FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO,
+        FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO, FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO);
+#endif
+#if ENABLE_VPP_FILTER_STAB
+    str += strsprintf(_T("\n")
+        _T("  [resize] Resize and geometry\n")
+        _T("   --vpp-stab [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     camera-shake stabilisation via phase correlation.\n")
+        _T("    params\n")
+        _T("      strength=<float>          correction strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      damping=<float>           temporal smoothing of detected shift (default: %.2f, range: 0.0..1.0)\n")
+        _T("      trust=<float>             minimum normalized correlation peak (default: %.2f, range: 0.0..1.0)\n")
+        _T("      max_shift=<float>         maximum shift in luma pixels (default: %.1f, range: 1.0..256.0)\n")
+        _T("      border=<string> Border mode for warped pixels (default: black)\n")
+        _T("        values: black, clamp, mirror\n")
+        _T("\n"),
+        FILTER_DEFAULT_STAB_STRENGTH,
+        FILTER_DEFAULT_STAB_DAMPING,
+        FILTER_DEFAULT_STAB_TRUST_THRESHOLD,
+        FILTER_DEFAULT_STAB_MAX_SHIFT);
+#endif
+#if ENABLE_VPP_FILTER_COLORFIX
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-colorfix [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     Correct color balance manually or from frame statistics.\n")
+        _T("    params\n")
+        _T("      mode=<string> Correction mode (default: manual)\n")
+        _T("        values: manual, auto, gray\n")
+        _T("      space=<string> Working color space (default: auto)\n")
+        _T("        values: auto, rgb, yuv\n")
+        _T("      matrix=<string> YUV/RGB conversion matrix (default: auto)\n")
+        _T("        values: auto, bt601, bt709, bt2020\n")
+        _T("      white=<rrggbb> Manual white point (default: ffffff)\n")
+        _T("      black=<rrggbb> Manual black point (default: 000000)\n")
+        _T("      frames=<int> Analysis frames for auto/gray (default: %d, range: 10..5000)\n")
+        _T("      strength=<float> Correction strength for auto/gray (default: %.2f, range: 0.0..1.0)\n")
+        _T("      variance_threshold=<float> Positive flash/fade rejection threshold (default: %.2f)\n")
+        _T("      temperature=<int> Correct source light to %d K in manual RGB mode; 0 disables correction (default: %d, range: %d..%d)\n"),
+        FILTER_DEFAULT_COLORFIX_FRAMES, FILTER_DEFAULT_COLORFIX_STRENGTH, FILTER_DEFAULT_COLORFIX_VARIANCE_THRESHOLD, FILTER_REF_COLORFIX_TEMPERATURE, FILTER_DEFAULT_COLORFIX_TEMPERATURE, FILTER_MIN_COLORFIX_TEMPERATURE, FILTER_MAX_COLORFIX_TEMPERATURE);
 #endif
 #if ENABLE_VPP_FILTER_EDGELEVEL
     str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
         _T("   --vpp-edgelevel [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     edgelevel filter to enhance edge.\n")
         _T("    params\n")
-        _T("      strength=<float>          strength (default=%d, -31 - 31)\n")
-        _T("      threshold=<float>         threshold to ignore noise (default=%.1f, 0-255)\n")
-        _T("      black=<float>             allow edge to be darker on edge enhancement\n")
-        _T("                                  (default=%.1f, 0-31)\n")
-        _T("      white=<float>             allow edge to be brighter on edge enhancement\n")
-        _T("                                  (default=%.1f, 0-31)\n"),
+        _T("      strength=<float>          strength (default: %.1f, range: -31..31)\n")
+        _T("      threshold=<float>         threshold to ignore noise (default: %.1f, range: 0..255)\n")
+        _T("      black=<float>             allow edge to be darker on edge enhancement (default: %.1f, range: 0..31)\n")
+        _T("\n")
+        _T("      white=<float>             allow edge to be brighter on edge enhancement (default: %.1f, range: 0..31)\n")
+        _T("\n"),
         FILTER_DEFAULT_EDGELEVEL_STRENGTH, FILTER_DEFAULT_EDGELEVEL_THRESHOLD, FILTER_DEFAULT_EDGELEVEL_BLACK, FILTER_DEFAULT_EDGELEVEL_WHITE);
+#endif
+#if ENABLE_VPP_FILTER_DEHALO
+    str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
+        _T("   --vpp-dehalo [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     halo removal filter. Applies correction to luma and copies chroma unchanged.\n")
+        _T("    main: mode, rx, ry, darkstr, brightstr, lowsens, highsens, ss\n    params\n")
+        _T("      mode=<string>             filter mode (default: legacy)\n")
+        _T("        values: legacy, alpha\n")
+        _T("      rx=<float>                horizontal halo radius (default: %.2f, range: 0.5..10.0)\n")
+        _T("      ry=<float>                vertical halo radius (default: %.2f, range: 0.5..10.0)\n")
+        _T("      darkstr=<float>           bright-halo darkening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      brightstr=<float>         dark-halo brightening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      lowsens=<int>             sensitivity ramp lower anchor (default: %d, range: 0..100)\n")
+        _T("      highsens=<int>            sensitivity ramp upper anchor (default: %d, range: 0..100)\n")
+        _T("      ss=<float>                supersampling ratio (default: %.2f, range: 1.0..4.0)\n")
+        _T("      search_rade=<int|auto>         alpha mode range expand radius (default: auto, range: 1..10)\n")
+        _T("        values: auto\n")
+        _T("      search_radi=<int>         alpha mode range inpand radius; follows search_rade (default: derived)\n"),
+        FILTER_DEFAULT_DEHALO_RX, FILTER_DEFAULT_DEHALO_RY,
+        FILTER_DEFAULT_DEHALO_DARKSTR, FILTER_DEFAULT_DEHALO_BRIGHTSTR,
+        FILTER_DEFAULT_DEHALO_LOWSENS, FILTER_DEFAULT_DEHALO_HIGHSENS,
+        FILTER_DEFAULT_DEHALO_SS);
+#endif
+#if ENABLE_VPP_FILTER_FINEDEHALO
+    str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
+        _T("   --vpp-finedehalo [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     fine halo removal filter. Applies correction to luma and copies chroma unchanged.\n")
+        _T("    main: mode, rx, ry, darkstr, brightstr, showmask\n    params\n")
+        _T("      mode=<string>             internal dehalo mode (default: alpha)\n")
+        _T("        values: legacy, alpha\n")
+        _T("      rx=<float>                horizontal halo radius (default: %.2f, range: 0.5..10.0)\n")
+        _T("      ry=<float>                vertical halo radius (default: %.2f, range: 0.5..10.0)\n")
+        _T("      darkstr=<float>           bright-halo darkening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      brightstr=<float>         dark-halo brightening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      lowsens=<int>             dehalo sensitivity lower anchor (default: %d, range: 0..100)\n")
+        _T("      highsens=<int>            dehalo sensitivity upper anchor (default: %d, range: 0..100)\n")
+        _T("      ss=<float>                supersampling ratio (default: %.2f, range: 1.0..4.0)\n")
+        _T("      search_rade=<int>         alpha mode range expand radius (default: %d, range: 1..10)\n")
+        _T("      search_radi=<int>         alpha mode range inpand radius; follows search_rade (default: derived)\n")
+        _T("      thmi=<int>                edge mask lower threshold (default: %d, range: 0..255)\n")
+        _T("      thma=<int>                edge mask upper threshold (default: %d, range: 0..255)\n")
+        _T("      thlimi=<int>              light edge mask lower threshold (default: %d, range: 0..255)\n")
+        _T("      thlima=<int>              light edge mask upper threshold (default: %d, range: 0..255)\n")
+        _T("      showmask=<int>            debug mask output (default: %d, range: 0..4)\n")
+        _T("                                1=outside, 2=shrink, 3=edges, 4=strong\n")
+        _T("      excl=<bool>               enable exclusion zone (default: %s)\n")
+        _T("      edgeproc=<float>          add strong edge mask to outside mask (default: %.2f, range: 0.0..1.0)\n")
+        _T("      edge=<string>             edge operator (default: %s)\n")
+        _T("        values: prewitt, sobel, scharr, kirsch, laplacian\n"),
+        FILTER_DEFAULT_DEHALO_RX, FILTER_DEFAULT_DEHALO_RY,
+        FILTER_DEFAULT_DEHALO_DARKSTR, FILTER_DEFAULT_FINEDEHALO_BRIGHTSTR,
+        FILTER_DEFAULT_DEHALO_LOWSENS, FILTER_DEFAULT_DEHALO_HIGHSENS,
+        FILTER_DEFAULT_DEHALO_SS,
+        FILTER_DEFAULT_FINEDEHALO_SEARCH_RADIUS,
+        FILTER_DEFAULT_FINEDEHALO_THMI, FILTER_DEFAULT_FINEDEHALO_THMA,
+        FILTER_DEFAULT_FINEDEHALO_THLIMI, FILTER_DEFAULT_FINEDEHALO_THLIMA,
+        FILTER_DEFAULT_FINEDEHALO_SHOWMASK,
+        FILTER_DEFAULT_FINEDEHALO_EXCL ? _T("true") : _T("false"),
+        FILTER_DEFAULT_FINEDEHALO_EDGEPROC,
+        FILTER_DEFAULT_FINEDEHALO_EDGE);
+#endif
+#if ENABLE_VPP_FILTER_GUIDEDFILTER
+    str += strsprintf(_T("\n")
+        _T("  [denoise] Denoise\n")
+        _T("   --vpp-guidedfilter [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     edge-preserving smoothing by self-guided image filtering.\n")
+        _T("    params\n")
+        _T("      radius=<int>              box-filter radius (default: %d, range: 1..32)\n")
+        _T("      eps=<float>               smoothing strength (default: %.4f, range: 0.0001..1.0)\n")
+        _T("      chroma=<bool>             filter chroma planes (default: false)\n"),
+        FILTER_DEFAULT_GUIDEDFILTER_RADIUS, FILTER_DEFAULT_GUIDEDFILTER_EPS);
+#endif
+#if ENABLE_VPP_FILTER_CLAHE
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-clahe [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     contrast limited adaptive histogram equalization.\n")
+        _T("    params\n")
+        _T("      tiles_x=<int>             horizontal tile count (default: %d, range: 2..32)\n")
+        _T("      tiles_y=<int>             vertical tile count (default: %d, range: 2..32)\n")
+        _T("      slope=<float>             contrast clip ratio (default: %.1f, range: 1.0..40.0)\n"),
+        FILTER_DEFAULT_CLAHE_TILES_X, FILTER_DEFAULT_CLAHE_TILES_Y, FILTER_DEFAULT_CLAHE_SLOPE);
+#endif
+#if ENABLE_VPP_FILTER_DEHAZE
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-dehaze [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     luminance dehazing based on the dark channel prior.\n")
+        _T("    params\n")
+        _T("      patch_radius=<int>        local minimum radius (default: %d, range: 1..15)\n")
+        _T("      omega=<float>             haze removal strength (default: %.2f, range: 0.5..1.0)\n")
+        _T("      t_floor=<float>           transmission lower bound (default: %.2f, range: 0.01..0.5)\n")
+        _T("      atm_light=<float>         atmospheric light (default: %.2f, range: 0.1..1.0)\n"),
+        FILTER_DEFAULT_DEHAZE_PATCH_RADIUS, FILTER_DEFAULT_DEHAZE_OMEGA,
+        FILTER_DEFAULT_DEHAZE_T_FLOOR, FILTER_DEFAULT_DEHAZE_ATM_LIGHT);
+#endif
+#if ENABLE_VPP_FILTER_HQDERING
+    str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
+        _T("   --vpp-hqdering [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     DCT ringing reduction filter. Applies correction to luma and copies chroma unchanged.\n")
+        _T("    main: mrad, mthr, sigma, sharp, showmask\n    params\n")
+        _T("      mrad=<int>                ring mask expansion radius (default: %d, range: 1..3)\n")
+        _T("      mthr=<int>                edge mask threshold (default: %d, range: 0..255)\n")
+        _T("      sigma=<float>             Gaussian blur sigma (default: %.2f, range: 0.5..5.0)\n")
+        _T("      showmask=<bool>           output effective mask only (default: %s)\n")
+        _T("      protect=<bool>            protect original edge pixels (default: %s)\n")
+        _T("      edge=<string>             edge operator (default: %s)\n")
+        _T("        values: log, sobel, prewitt, scharr, kirsch, laplacian\n")
+        _T("      thr=<int>                 limit for the change per pixel, 8-bit scale (default: 0)\n")
+        _T("\n")
+        _T("      elast=<float>             elastic falloff of thr (default: 2.0, range: 1.0..3.0)\n")
+        _T("      darkthr=<int>             separate limit for darkening follows thr (default: derived)\n")
+        _T("      minp=<int>                edge-core inpand iterations excluded from the (default: 0, range: 0..3)\n")
+        _T("                                  ring mask\n")
+        _T("      msmooth=<int>             ring mask smoothing iterations (default: 0, range: 0..3)\n")
+        _T("      drrep=<int>               repair blurred clip: 0=off, 1=clamp to 3x3 min/max (default: 0)\n")
+        _T("                                  of the source\n")
+        _T("      sharp=<int>               contra-sharpening level (default: 0, range: 0..3)\n")
+        _T("                                  restores line strength lost to the blur, limited\n")
+        _T("                                  so it cannot re-introduce ringing.\n")
+        _T("      planes=<string>           target planes (default: y)\n")
+        _T("        values: y, u, v, y:u, y:v, u:v, y:u:v, all\n")
+        _T("                                  all, or \":\"-separated list of y, u, v.\n"),
+        FILTER_DEFAULT_HQDERING_MRAD, FILTER_DEFAULT_HQDERING_MTHR,
+        FILTER_DEFAULT_HQDERING_SIGMA,
+        FILTER_DEFAULT_HQDERING_SHOWMASK ? _T("true") : _T("false"),
+        FILTER_DEFAULT_HQDERING_PROTECT ? _T("true") : _T("false"),
+        FILTER_DEFAULT_HQDERING_EDGE);
 #endif
 #if ENABLE_VPP_FILTER_MSHARPEN
     str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
         _T("   --vpp-msharpen [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     edge-selective sharpening filter.\n")
         _T("    params\n")
-        _T("      strength=<float>          sharpening strength (default=%.2f, 0.0 - 1.0)\n")
-        _T("      threshold=<float>         edge detection threshold (default=%.1f, 0.0 - 255.0)\n")
-        _T("      highq=<bool>              high quality edge detection (default=%s)\n")
-        _T("      mask=<bool>               output edge mask only (default=%s)\n"),
+        _T("      strength=<float>          sharpening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      threshold=<float>         edge detection threshold (default: %.1f, range: 0.0..255.0)\n")
+        _T("      slope=<float>             sigmoid soft mask slope (default: %.1f, range: 0.0..)\n")
+        _T("      luma_limit=<float>        attenuate sharpening in dark luma areas (default: %.1f, range: 0.0..255.0)\n")
+        _T("      block_protect=<float>     attenuate near DCT block boundaries (default: %.1f, range: 0.0..1.0)\n")
+        _T("      highq=<bool>              high quality edge detection (default: %s)\n")
+        _T("      mask=<bool>               output edge mask only (default: %s)\n"),
         FILTER_DEFAULT_MSHARPEN_STRENGTH, FILTER_DEFAULT_MSHARPEN_THRESHOLD,
+        FILTER_DEFAULT_MSHARPEN_SLOPE,
+        FILTER_DEFAULT_MSHARPEN_LUMA_LIMIT,
+        FILTER_DEFAULT_MSHARPEN_BLOCK_PROTECT,
         FILTER_DEFAULT_MSHARPEN_HIGHQ ? _T("true") : _T("false"),
         FILTER_DEFAULT_MSHARPEN_MASK  ? _T("true") : _T("false"));
 #endif
+#if ENABLE_VPP_FILTER_CAS
+    str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
+        _T("   --vpp-cas [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     luma-only Contrast Adaptive Sharpening filter.\n")
+        _T("    params\n")
+        _T("      sharpness=<float>         sharpening strength (default: %.2f, range: 0.0..1.0)\n")
+        _T("      hdr=<bool>                skip SDR gamma 2.0 luma approximation (default: %s)\n")
+        _T("      chroma=<bool>             also sharpen chroma planes (default: false)\n"),
+        FILTER_DEFAULT_CAS_SHARPNESS,
+        FILTER_DEFAULT_CAS_HDR ? _T("true") : _T("false"));
+#endif
 #if ENABLE_VPP_FILTER_WARPSHARP
     str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
         _T("   --vpp-warpsharp [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     warpsharp filter to enhance edge.\n")
         _T("    params\n")
-        _T("      threshold=<float>         edge mask threshold (default=%.1f, 0-255)\n")
-        _T("      blur=<int>                number of times to blur the edge mask.\n")//Increase for weaker sharpening
-        _T("                                  (default=%d, 0-)\n")
-        _T("      type=<int>                blur type, 0...13x13, 1...5x5 (default=%d)\n")
-        _T("      depth=<float>             how far to warp (default=%.1f, -128 - 128)\n")
-        _T("      chroma=<int>              0...use luma mask, 1...create chroma mask\n")
-        _T("                                  (default=%d)\n"),
+        _T("      threshold=<float>         edge mask threshold (default: %.1f, range: 0..255)\n")
+        _T("      blur=<int>                number of times to blur the edge mask. (default: %d, range: 0..)\n")// 強くぼかす場合は回数を増やす。
+        _T("\n")
+        _T("      type=<int>                blur type, 0...13x13, 1...5x5 (default: %d)\n")
+        _T("      depth=<float>             how far to warp (default: %.1f, range: -128..128)\n")
+        _T("      chroma=<int>              0...use luma mask, 1...create chroma mask (default: %d)\n")
+        _T("\n")
+        _T("      depth_min=<float>         Weak-edge depth follows depth (default: derived)\n")
+        _T("\n")
+        _T("      depth_max=<float>         Strong-edge depth follows depth (default: derived)\n")
+        _T("\n")
+        _T("      edge_thr=<float>          mask level reaching depth_max (default: %.1f, range: 1..255)\n")
+        _T("\n")
+        _T("      gamma=<float>             adaptive depth response curve (default: %.2f, range: 0.01..8.0)\n")
+        _T("\n"),
         FILTER_DEFAULT_WARPSHARP_THRESHOLD, FILTER_DEFAULT_WARPSHARP_BLUR, FILTER_DEFAULT_WARPSHARP_TYPE,
-        FILTER_DEFAULT_WARPSHARP_DEPTH, FILTER_DEFAULT_WARPSHARP_CHROMA);
+        FILTER_DEFAULT_WARPSHARP_DEPTH, FILTER_DEFAULT_WARPSHARP_CHROMA,
+        FILTER_DEFAULT_WARPSHARP_EDGE_THR, FILTER_DEFAULT_WARPSHARP_GAMMA);
+#endif
+#if ENABLE_VPP_FILTER_DETAILSHARPEN
+    str += strsprintf(_T("\n")
+        _T("  [edge] Edge enhancement\n")
+        _T("   --vpp-detailsharpen [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     detail sharpening filter to enhance fine texture.\n")
+        _T("    params\n")
+        _T("      z=<float>                 zero point (default: %.3f, range: 0.001..64.0)\n")
+        _T("      sstr=<float>              sharpening strength (default: %.3f, range: 0.0..16.0)\n")
+        _T("      power=<float>             nonlinear power (default: %.3f, range: 1.0..16.0)\n")
+        _T("      ldmp=<float>              low-amplitude damping (default: %.3f, range: 0.0..1000.0)\n")
+        _T("      mode=<int>                blur mode, 0...gauss, 1...box (default: %d)\n")
+        _T("      med=<bool>                apply 3x3 median to blur (default: %s)\n"),
+        FILTER_DEFAULT_DETAILSHARPEN_Z, FILTER_DEFAULT_DETAILSHARPEN_SSTR,
+        FILTER_DEFAULT_DETAILSHARPEN_POWER, FILTER_DEFAULT_DETAILSHARPEN_LDMP,
+        FILTER_DEFAULT_DETAILSHARPEN_MODE, FILTER_DEFAULT_DETAILSHARPEN_MED ? _T("true") : _T("false"));
 #endif
 #if ENABLE_VPP_FILTER_CURVES
     str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
         _T("   --vpp-curves [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     apply color adjustments using curves.\n")
+        _T("     Adjust colors using control-point curves.\n")
         _T("    params\n")
-        _T("      preset=<string>\n")
-        _T("        color_negative, process, darker, lighter, increase_contrast\n")
-        _T("        linear_contrast, medium_contrast, strong_contrast\n")
-        _T("        negative, vintage\n")
-        _T("      m=<string>\n")
-        _T("        set master curve points, post process for luminance.\n")
-        _T("      r=<string>\n")
-        _T("        set curve points for red. Will override preset settings.\n")
-        _T("      g=<string>\n")
-        _T("        set curve points for green. Will override preset settings.\n")
-        _T("      b=<string>\n")
-        _T("        set curve points for blue. Will override preset settings.\n")
-        _T("      all=<string>\n")
-        _T("        set curve points for r,g,b when not specified. Will override preset settings.\n"));
+        _T("      preset=<string> Color preset (default: none)\n")
+        _T("        values: none, color_negative, process, darker, lighter, increase_contrast, linear_contrast, medium_contrast, strong_contrast, negative, vintage\n")
+        _T("      interp=<string> Interpolation between points (default: spline)\n")
+        _T("        values: spline, pchip\n")
+        _T("      all=<points> Fallback points for channels without an explicit curve.\n")
+        _T("      m=<points> Master luminance curve applied after the channel curves.\n")
+        _T("      r=<points> Red curve; overrides the preset.\n")
+        _T("      g=<points> Green curve; overrides the preset.\n")
+        _T("      b=<points> Blue curve; overrides the preset.\n"));
+#endif
+#if ENABLE_VPP_FILTER_SOFTLIGHT
+    str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
+        _T("   --vpp-softlight [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     Correct color cast or boost contrast and saturation.\n")
+        _T("    params\n")
+        _T("      mode=<string> Correction mode (default: neutralize)\n")
+        _T("        values: neutralize, lightness, neutralize_boost_sat, neutralize_full, neutralize_boost, boost, saturation\n")
+        _T("      formula=<string> Blend formula (default: pegtop)\n")
+        _T("        values: pegtop, illusionshu, w3c\n")
+        _T("      skipblack=<bool> Exclude pure black pixels from averages (default: false)\n"));
 #endif
 #if ENABLE_VPP_FILTER_TWEAK
     str += strsprintf(_T("\n")
+        _T("  [color] Color adjustment\n")
         _T("   --vpp-tweak [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     apply brightness, constrast, gamma, hue adjustment.\n")
-        _T("    params\n")
-        _T("      brightness=<float>        (default=%.1f, -1.0 - 1.0)\n")
-        _T("      contrast=<float>          (default=%.1f, -2.0 - 2.0)\n")
-        _T("      gamma=<float>             (default=%.1f,  0.1 - 10.0)\n")
-        _T("      saturation=<float>        (default=%.1f,  0.0 - 3.0)\n")
-        _T("      hue=<float>               (default=%.1f, -180 - 180)\n")
-        _T("\n")
-        _T("      [y,cb,cr,r,g,b]_offset=<float> (default=%.1f, -1.0 - 1.0)\n")
-        _T("      [y,cb,cr,r,g,b]_gain=<float>   (default=%.1f, -2.0 - 2.0)\n")
-        _T("              [r,g,b]_gamma=<float>  (default=%.1f,  0.1 - 10.0)\n"),
-        FILTER_DEFAULT_TWEAK_BRIGHTNESS,
-        FILTER_DEFAULT_TWEAK_CONTRAST,
-        FILTER_DEFAULT_TWEAK_GAMMA,
-        FILTER_DEFAULT_TWEAK_SATURATION,
-        FILTER_DEFAULT_TWEAK_HUE,
-        FILTER_DEFAULT_TWEAK_BRIGHTNESS,
-        FILTER_DEFAULT_TWEAK_CONTRAST,
-        FILTER_DEFAULT_TWEAK_GAMMA
-        );
+        _T("     Adjust brightness, contrast, gamma, saturation and hue.\n")
+        _T("    main: brightness, contrast, gamma, saturation, hue, vibrance\n    params\n")
+        _T("      brightness=<float> Brightness offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      contrast=<float> Contrast multiplier (default: %.1f, range: -2.0..2.0)\n")
+        _T("      gamma=<float> Gamma correction (default: %.1f, range: 0.1..10.0)\n")
+        _T("      saturation=<float> Saturation multiplier (default: %.1f, range: 0.0..3.0)\n")
+        _T("      vibrance=<float> Selective saturation adjustment (default: %.1f, range: -1.0..2.0)\n")
+        _T("      hue=<float> Hue rotation in degrees (default: %.1f, range: -180..180)\n")
+        _T("      coring=<bool> Clamp output to TV range (default: false)\n")
+        _T("      start_hue=<float> Start of the adjusted hue range in degrees (default: 0.0)\n")
+        _T("      end_hue=<float> End of the adjusted hue range in degrees (default: 360.0)\n")
+        _T("      y_offset=<float> Y offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      y_gain=<float> Y gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      cb_offset=<float> CB offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      cb_gain=<float> CB gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      cr_offset=<float> CR offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      cr_gain=<float> CR gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      r_offset=<float> R offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      r_gain=<float> R gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      r_gamma=<float> R gamma (default: %.1f, range: 0.1..10.0)\n")
+        _T("      g_offset=<float> G offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      g_gain=<float> G gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      g_gamma=<float> G gamma (default: %.1f, range: 0.1..10.0)\n")
+        _T("      b_offset=<float> B offset (default: %.1f, range: -1.0..1.0)\n")
+        _T("      b_gain=<float> B gain (default: %.1f, range: -2.0..2.0)\n")
+        _T("      b_gamma=<float> B gamma (default: %.1f, range: 0.1..10.0)\n"),
+        FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_GAMMA, FILTER_DEFAULT_TWEAK_SATURATION, FILTER_DEFAULT_TWEAK_VIBRANCE, FILTER_DEFAULT_TWEAK_HUE, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_GAMMA, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_GAMMA, FILTER_DEFAULT_TWEAK_BRIGHTNESS, FILTER_DEFAULT_TWEAK_CONTRAST, FILTER_DEFAULT_TWEAK_GAMMA);
 #endif
     str += strsprintf(_T("\n")
-        _T("   --vpp-rotate <int>           rotate video (90, 180, 270)\n")
-    );
+        _T("  [resize] Resize and geometry\n")
+        _T("   --vpp-rotate <int>  Rotation is derived from transform flags when omitted (default: derived)\n")
+        _T("     values: 90, 180, 270\n"));
     str += strsprintf(_T("\n")
+        _T("  [resize] Resize and geometry\n")
         _T("   --vpp-transform [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     Flip or transpose the image.\n")
         _T("    params\n")
-        _T("      flip_x=<bool>\n")
-        _T("      flip_y=<bool>\n")
-        _T("      transpose=<bool>\n")
-    );
+        _T("      flip_x=<bool> Flip horizontally (default: false)\n")
+        _T("      flip_y=<bool> Flip vertically (default: false)\n")
+        _T("      transpose=<bool> Transpose rows and columns (default: false)\n"));
 #if ENABLE_VPP_FILTER_DEBAND
     str += strsprintf(_T("\n")
+        _T("  [deband] Deband\n")
         _T("   --vpp-deband [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     enable deband filter.\n")
-        _T("    params\n")
-        _T("      range=<int>               range (default=%d, 0-127)\n")
-        _T("      sample=<int>              sample (default=%d, 0-2)\n")
-        _T("      thre=<int>                threshold for y, cb & cr\n")
-        _T("      thre_y=<int>              threshold for y (default=%d, 0-31)\n")
-        _T("      thre_cb=<int>             threshold for cb (default=%d, 0-31)\n")
-        _T("      thre_cr=<int>             threshold for cr (default=%d, 0-31)\n")
-        _T("      dither=<int>              strength of dither for y, cb & cr\n")
-        _T("      dither_y=<int>            strength of dither for y (default=%d, 0-31)\n")
-        _T("      dither_c=<int>            strength of dither for cb/cr (default=%d, 0-31)\n")
-        _T("      seed=<int>                rand seed (default=%d)\n")
-        _T("      blurfirst                 blurfirst (default=%s)\n")
-        _T("      rand_each_frame           generate rand for each frame (default=%s)\n"),
+        _T("    main: range, thre, dither, sample, blurfirst\n    params\n")
+        _T("      range=<int>               range (default: %d, range: 0..127)\n")
+        _T("      sample=<int>              sample (default: %d, range: 0..2)\n")
+        _T("      thre=<int>                Set thresholds for all planes (default: derived)\n")
+        _T("      thre_y=<int>              threshold for y (default: %d, range: 0..31)\n")
+        _T("      thre_cb=<int>             threshold for cb (default: %d, range: 0..31)\n")
+        _T("      thre_cr=<int>             threshold for cr (default: %d, range: 0..31)\n")
+        _T("      dither=<int>              Set dither strength for all planes (default: derived)\n")
+        _T("      dither_y=<int>            strength of dither for y (default: %d, range: 0..31)\n")
+        _T("      dither_c=<int>            strength of dither for cb/cr (default: %d, range: 0..31)\n")
+        _T("      seed=<int>                Random seed (default: %d)\n")
+        _T("      blurfirst=<bool>          Blur before debanding (default: %s)\n")
+        _T("      rand_each_frame=<bool>    Generate a new seed per frame (default: %s)\n"),
         FILTER_DEFAULT_DEBAND_RANGE, FILTER_DEFAULT_DEBAND_MODE,
         FILTER_DEFAULT_DEBAND_THRE_Y, FILTER_DEFAULT_DEBAND_THRE_CB, FILTER_DEFAULT_DEBAND_THRE_CR,
         FILTER_DEFAULT_DEBAND_DITHER_Y, FILTER_DEFAULT_DEBAND_DITHER_C,
@@ -10311,64 +18695,66 @@ tstring gen_cmd_help_vpp() {
 #endif
 #if ENABLE_LIBPLACEBO
     str += strsprintf(_T("\n")
+        _T("  [deband] Deband\n")
         _T("   --vpp-libplacebo-deband [<param1>=<value>][,<param2>=<value>][...]\n")
         _T("     enable deband filter.\n")
         _T("    params\n")
-        _T("      iterations=<int>          iterations (default=%d, 0-)\n")
-        _T("      threshold=<float>         cut-off threshold (default=%.1f, 0-)\n")
-        _T("      radius=<float>            initial radius (default=%.1f, 0-)\n")
-        _T("      grain_y=<float>           extra noise for luma (default=%.1f, 0-)\n")
-        _T("      grain_c=<float>           extra noise for chroma (default=same as grain_y, 0-)\n")
-        _T("      dither=<string>           dither mode, only for 8bit\n")
-        _T("                                  none, blue_noise, ordered_lut, ordered_fixed, white_noise\n")
-        _T("      lut_size=<int>            size of LUT. (default=%d, 1-8)\n"),
+        _T("      iterations=<int>          iterations (default: %d, range: 0..)\n")
+        _T("      threshold=<float>         cut-off threshold (default: %.1f, range: 0..)\n")
+        _T("      radius=<float>            initial radius (default: %.1f, range: 0..)\n")
+        _T("      grain_y=<float>           extra noise for luma (default: %.1f, range: 0..)\n")
+        _T("      grain_c=<float>           Chroma grain follows grain_y (default: derived, range: 0..)\n")
+        _T("      dither=<string>           Dither mode for 8-bit output (default: blue_noise)\n")
+        _T("        values: none, blue_noise, ordered_lut, ordered_fixed, white_noise\n")
+        _T("      lut_size=<int>            LUT size (default: %d)\n")
+        _T("        values: 2, 4, 8, 16, 32, 64, 128, 256\n"),
         FILTER_DEFAULT_LIBPLACEBO_DEBAND_ITERATIONS, FILTER_DEFAULT_LIBPLACEBO_DEBAND_THRESHOLD, FILTER_DEFAULT_LIBPLACEBO_DEBAND_RADIUS,
-        FILTER_DEFAULT_LIBPLACEBO_DEBAND_GRAINY, FILTER_DEFAULT_LIBPLACEBO_DEBAND_GRAINC, FILTER_DEFAULT_LIBPLACEBO_DEBAND_DITHER,
-        rgy_pow_int<FILTER_DEFAULT_LIBPLACEBO_DEBAND_LUT_SIZE>(2));
+        FILTER_DEFAULT_LIBPLACEBO_DEBAND_GRAINY, rgy_pow_int<FILTER_DEFAULT_LIBPLACEBO_DEBAND_LUT_SIZE>(2));
 #endif
 #if ENABLE_VPP_FILTER_PAD
     str += strsprintf(_T("\n")
+        _T("  [resize] Resize and geometry\n")
         _T("   --vpp-pad <int>,<int>,<int>,<int>\n")
         _T("     add padding to left,top,right,bottom (in pixels)\n"));
 #endif
 #if ENABLE_VPP_FILTER_OVERLAY
     str += strsprintf(_T("\n")
+        _T("  [overlay] Overlay\n")
         _T("   --vpp-overlay [<param1>=<value>][,<param2>=<value>][...]\n")
+        _T("     Composite an image or video over the input.\n")
         _T("    params\n")
-        _T("      file=<string>             src file path of the image\n")
-        _T("      pos=<int>x<int>           position to add image\n")
-        _T("      size=<int>x<int>          size of image  (default: 0x0 = no resize)\n")
-        _T("      alpha=<float>             alpha value of overlay\n")
-        _T("                                  default: 1.0 (0.0 - 1.0)\n")
-        _T("      alpha_mode=<string>       override ... set value of alpha\n")
-        _T("                                mul      ... multiple original value\n")
-        _T("                                lumakey  ... set alpha depending on luma\n")
-        _T("      lumakey_threshold=<float> luma used for tranparency.\n")
-        _T("                                  default: 0.0 (dark: 0.0 - 1.0 :bright)\n")
-        _T("      lumakey_tolerance=<float> set luma range to be keyed out.\n")
-        _T("                                  default: 0.1 (0.0 - 1.0)\n")
-        _T("      lumakey_threshold=<float> set the range of softness for lumakey\n")
-        _T("      loop=<bool>\n")
-    );
+        _T("      file=<path> Source image or video file.\n")
+        _T("      pos=<int>x<int> Image position (default: 0x0)\n")
+        _T("      size=<int>x<int> Image size; 0x0 disables resizing (default: 0x0)\n")
+        _T("      alpha=<float> Overlay alpha (default: 0.0, range: 0.0..1.0)\n")
+        _T("      alpha_mode=<string> How to combine source alpha (default: override)\n")
+        _T("        values: override, mul, lumakey\n")
+        _T("      lumakey_threshold=<float> Luma key center (default: 0.0, range: 0.0..1.0)\n")
+        _T("      lumakey_tolerance=<float> Luma key range (default: 0.1, range: 0.0..1.0)\n")
+        _T("      lumakey_softness=<float> Luma key edge softness (default: 0.0, range: 0.0..1.0)\n")
+        _T("      loop=<bool> Loop the source (default: false)\n"));
 #endif
 #if ENABLE_VPP_FILTER_FRUC
     str += strsprintf(_T("\n")
+        _T("  [framerate] Frame rate and interpolation\n")
         _T("   --vpp-fruc [<param1>=<value>][,<param2>=<value>][...]\n")
-        _T("     enable frame rate up conversion filter.\n")
+        _T("     Interpolate frames. Use the bare value double to double the input rate.\n")
         _T("    params\n")
-        _T("      double                     double frame rate (fast)\n")
-        _T("      fps=<int>/<int> or <float> target frame rate\n"));
+        _T("      fps=<int>/<int> Target frame rate; decimal rates are also accepted (default: derived)\n"));
 #endif
     str += strsprintf(_T("\n")
-        _T("   --vpp-perf-monitor           check vpp perfromance (for debug)\n")
+        _T("  [other] Other settings\n")
+        _T("   --vpp-perf-monitor           check vpp performance (for debug)\n")
     );
-    return str;
+    return rgy_cmd_help_vpp_sections(str);
 }
 
 tstring gen_cmd_help_ctrl() {
     tstring str = strsprintf(_T("\n")
 #if ENABLE_PARALLEL_ENC
         _T("   --parallel <int> or auto     Enable parallel encoding by file splitting.\n")
+        _T("   --parallel-force-large-memory-filters\n")
+        _T("                                Disable large memory filter parallel count limit.\n")
 #endif
         _T("   --log <string>               set log file name\n")
         _T("   --log-level <string>         set log level\n")
@@ -10495,6 +18881,36 @@ tstring gen_cmd_help_ctrl() {
 #if ENCODER_QSV || ENCODER_VCEENC || ENCODER_MPP
     str += strsprintf(_T("\n")
         _T("   --disable-opencl             disable opencl features.\n"));
+#endif
+#if ENABLE_OPENCL
+    str += strsprintf(_T("\n")
+#if ENCODER_QSV
+        _T("   --opencl-task-threads <auto|int>  set OpenCL task thread mode.\n")
+        _T("                                  auto: 2 on IceLake or HEVC FF capable GPUs, otherwise 0 (default)\n")
+        _T("                                  0: legacy single-thread path\n")
+        _T("                                  2: acquire + release workers\n")
+#endif
+        _T("   --cl-perf-dump <dir>         dump OpenCL kernel performance data to <dir>.\n")
+        _T("                                 enables CL_QUEUE_PROFILING_ENABLE automatically.\n")
+        _T("                                 output: programs.jsonl, launches.jsonl, meta.json,\n")
+        _T("                                         binaries/<name>__<hash>.bin,\n")
+        _T("                                         build_logs/<name>__<hash>.log\n")
+#if 0        
+        _T("   --cl-perf-disasm-tool <str>  set disasm tool for --cl-perf-dump report generation.\n")
+        _T("                                 auto, ocloc, rga, none (default: auto).\n")
+#endif
+#if ENCODER_QSV
+        _T("   --ocloc-path <path>          set ocloc executable path for Intel GPU disasm.\n")
+#elif ENCODER_VCEENC
+        _T("   --rga-path <path>            set Radeon GPU Analyzer path for AMD GPU disasm.\n")
+#endif
+        _T("   --cl-perf-timeline [=<sec>]  enable per-event timeline capture for <sec> seconds (default 10).\n")
+        _T("                                requires --cl-perf-dump. output: timeline.jsonl\n"));
+#endif
+#if ENCODER_QSV || ENCODER_VCEENC || ENCODER_MPP
+    str += strsprintf(_T("\n")
+        _T("   --python <string>            set python path for --perf-monitor-plot\n")
+        _T("                                 and --cl-perf-dump report generation.\n"));
 #endif
     str += strsprintf(_T("\n")
         _T("   --disable-vulkan             disable vulkan features.\n"));

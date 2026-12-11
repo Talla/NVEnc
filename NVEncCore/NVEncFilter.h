@@ -88,13 +88,22 @@ using NVEncFilterParam = RGYFilterParam;
 
 class NVEncFilter : public RGYFilterBase {
 public:
+    static constexpr int MAX_OUTPUT_FRAMES = 16;
+
     NVEncFilter();
     virtual ~NVEncFilter();
     RGY_ERR filter(RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream);
     virtual void setCheckPerformance(const bool check) override;
+public:
+    // Reset only time-dependent state (pending queues, frame counters, cache metadata).
+    // GPU buffer allocations and built kernels are preserved.
+    virtual void resetTemporalState() {}
+    // 未監査のフィルタや未知の設定は安全側に倒し、履歴依存として扱う。
+    virtual bool dependsOnHistory(const RGYParamVpp&) const { return true; }
 protected:
     virtual RGY_ERR AllocFrameBuf(const RGYFrameInfo &frame, int frames) override;
     RGY_ERR filter_as_interlaced_pair(const RGYFrameInfo *pInputFrame, RGYFrameInfo *pOutputFrame, cudaStream_t stream);
+
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) = 0;
 
     static const TCHAR *INFO_INDENT;
@@ -120,6 +129,7 @@ class NVEncFilterParamCrop : public NVEncFilterParam {
 public:
     sInputCrop crop;
     CspMatrix matrix;
+    CspColorRange colorrange;
 
     NVEncFilterParamCrop();
     virtual ~NVEncFilterParamCrop();
@@ -130,6 +140,8 @@ class NVEncFilterCspCrop : public NVEncFilter {
 public:
     NVEncFilterCspCrop();
     virtual ~NVEncFilterCspCrop();
+    // 色変換と切り出しは現在フレームと固定の変換係数だけを参照する。
+    virtual bool dependsOnHistory(const RGYParamVpp&) const override { return false; }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
@@ -140,9 +152,9 @@ protected:
     RGY_ERR convertCspFromRGB(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream);
     RGY_ERR convertCspFromYUV444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream);
     virtual void close() override;
+    std::vector<std::unique_ptr<NVEncFilterCspCrop>> m_cropChain;
 };
 
-class NVEncFilterParamNvvfxSuperRes;
 class NVEncFilterParamNGXVSR;
 class NVEncFilterParamLibplaceboResample;
 class DeviceDX11;
@@ -150,8 +162,10 @@ class DeviceDX11;
 class NVEncFilterParamResize : public NVEncFilterParam {
 public:
     RGY_VPP_RESIZE_ALGO interp;
-    RGY_VPP_RESIZE_ALGO nvvfxSubAlgo;
-    std::shared_ptr<NVEncFilterParamNvvfxSuperRes> nvvfxSuperRes;
+    VppResizeFsr1 fsr1;
+    VppResizeDpid dpid;
+    VppResizeNis nis;
+    VppResizeBicubic bicubic;
     std::shared_ptr<NVEncFilterParamNGXVSR> ngxvsr;
     std::shared_ptr<NVEncFilterParamLibplaceboResample> libplaceboResample;
     NVEncFilterParamResize();
@@ -159,7 +173,6 @@ public:
     virtual tstring print() const override;
 };
 
-class NVEncFilterNvvfxSuperRes;
 class NVEncFilterNGXVSR;
 class NVEncFilterLibplaceboResample;
 
@@ -167,19 +180,48 @@ class NVEncFilterResize : public NVEncFilter {
 public:
     NVEncFilterResize();
     virtual ~NVEncFilterResize();
+    // 監査済みのCUDA空間補間だけを許可し、自動選択や外部実装は履歴依存として扱う。
+    virtual bool dependsOnHistory(const RGYParamVpp& prm) const override {
+        switch (prm.resize_algo) {
+        case RGY_VPP_RESIZE_NEAREST:
+        case RGY_VPP_RESIZE_BILINEAR:
+        case RGY_VPP_RESIZE_BICUBIC:
+        case RGY_VPP_RESIZE_SPLINE16:
+        case RGY_VPP_RESIZE_SPLINE36:
+        case RGY_VPP_RESIZE_SPLINE64:
+        case RGY_VPP_RESIZE_LANCZOS2:
+        case RGY_VPP_RESIZE_LANCZOS3:
+        case RGY_VPP_RESIZE_LANCZOS4:
+        case RGY_VPP_RESIZE_LANCZOS5:
+        case RGY_VPP_RESIZE_LANCZOS6:
+        case RGY_VPP_RESIZE_LANCZOS7:
+        case RGY_VPP_RESIZE_LANCZOS8:
+        case RGY_VPP_RESIZE_AREA:
+        case RGY_VPP_RESIZE_MITCHELL:
+        case RGY_VPP_RESIZE_CATMULL_ROM:
+        case RGY_VPP_RESIZE_HERMITE:
+            return false;
+        default:
+            return true;
+        }
+    }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
     RGY_ERR resizeNppi(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream);
     RGY_ERR resizeNppiYUV444(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream);
-    RGY_ERR initNvvfxFilter(NVEncFilterParamResize *param);
-    RGY_ERR resizeNvvfxSuperRes(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame);
     virtual void close() override;
 
     bool m_bInterlacedWarn;
     std::unique_ptr<CUMemBuf> m_weightSpline;
     RGY_VPP_RESIZE_ALGO m_weightSplineAlgo;
-    std::unique_ptr<NVEncFilterNvvfxSuperRes> m_nvvfxSuperRes;
+    std::unique_ptr<CUFrameBuf> m_fsr1Easu;
+    std::unique_ptr<CUMemBuf> m_weightJinc;        // windowed-jinc EWA LUT (1024 floats), rebuilt per radius
+    RGY_VPP_RESIZE_ALGO m_weightJincAlgo;
+    std::unique_ptr<CUMemBuf> m_nisCoefScale;      // NIS coef_scale LUT (64x8 floats), uploaded once
+    std::unique_ptr<CUMemBuf> m_nisCoefUsm;        // NIS coef_usm LUT (64x8 floats), uploaded once
+    int m_nisStages;                               // NIS cascade stage count (1 for <=2x, N for larger ratios)
+    std::vector<std::unique_ptr<CUFrameBuf>> m_nisCascadeInter; // NIS cascade intermediate frames (stages-1)
     std::unique_ptr<NVEncFilterNGXVSR> m_ngxVSR;
     std::unique_ptr<NVEncFilterLibplaceboResample> m_libplaceboResample;
 };
@@ -219,6 +261,8 @@ class NVEncFilterPad : public NVEncFilter {
 public:
     NVEncFilterPad();
     virtual ~NVEncFilterPad();
+    // 余白は固定色で埋め、現在フレームだけを配置する。
+    virtual bool dependsOnHistory(const RGYParamVpp&) const override { return false; }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;

@@ -523,6 +523,30 @@ public:
 protected:
 };
 
+class ColorspaceOpHDR2SDRBT2446A : public ColorspaceOpHDR2SDR {
+public:
+    ColorspaceOpHDR2SDRBT2446A() : ColorspaceOpHDR2SDR(HDR2SDR_BT2446A),
+        m_preview(false), m_exposure(0.0f), m_input_info(), m_output_info() {};
+    ColorspaceOpHDR2SDRBT2446A(bool preview, double source_peak, double ldr_nits,
+        const std::string& input_info, const std::string& output_info) :
+        ColorspaceOpHDR2SDR(preview ? HDR2SDR_BT2446A_PREVIEW : HDR2SDR_BT2446A, source_peak, ldr_nits, 0.0, 0.0, 0.0),
+        m_preview(preview),
+        m_exposure(preview ? bt2446a_preview_exposure() : 0.0f),
+        m_input_info(input_info),
+        m_output_info(output_info) {
+        m_type = COLORSPACE_OP_TYPE_HDR2SDR;
+    };
+    virtual ~ColorspaceOpHDR2SDRBT2446A() {};
+    virtual std::string print() override;
+    virtual std::string printInfo() override;
+    virtual bool add(const ColorspaceOp *op) override { UNREFERENCED_PARAMETER(op); return false; }
+protected:
+    bool m_preview;
+    float m_exposure;
+    std::string m_input_info;
+    std::string m_output_info;
+};
+
 class ColorspaceOpRange : public ColorspaceOp {
 public:
     ColorspaceOpRange() : m_scale_y(0), m_offset_y(0), m_scale_uv(0), m_offset_uv(0), m_int2float(false) {};
@@ -576,8 +600,8 @@ struct ColorspaceOpLUT3DPreLUT {
 
 class ColorspaceOpLUT3D : public ColorspaceOp {
 public:
-    ColorspaceOpLUT3D() : m_table_file(), m_interp(LUT3DInterp::Nearest), m_rgbscale(), m_tableSize0(0), m_tableSize01(0), m_preLUT() { m_type = COLORSPACE_OP_TYPE_LUT3D; };
-    ColorspaceOpLUT3D(const tstring& table_file, LUT3DInterp interp, std::shared_ptr<RGYLog> log) : m_table_file(table_file), m_interp(interp), m_rgbscale(), m_tableSize0(0), m_tableSize01(0), m_preLUT(), m_log(log) {
+    ColorspaceOpLUT3D() : m_table_file(), m_interp(LUT3DInterp::Nearest), m_rgbmin(), m_rgbscale(), m_tableSize0(0), m_tableSize01(0), m_preLUT() { m_type = COLORSPACE_OP_TYPE_LUT3D; };
+    ColorspaceOpLUT3D(const tstring& table_file, LUT3DInterp interp, std::shared_ptr<RGYLog> log) : m_table_file(table_file), m_interp(interp), m_rgbmin(), m_rgbscale(), m_tableSize0(0), m_tableSize01(0), m_preLUT(), m_log(log) {
         m_type = COLORSPACE_OP_TYPE_LUT3D;
     };
     virtual ~ColorspaceOpLUT3D() {};
@@ -592,6 +616,7 @@ protected:
     void clearTable();
     tstring m_table_file;
     LUT3DInterp m_interp;
+    vec3f m_rgbmin;
     vec3f m_rgbscale;
     int m_tableSize0;
     int m_tableSize01;
@@ -627,14 +652,16 @@ std::string ColorspaceOpLUT3D::print() {
         //lut3d main
         const int lutSize0  = %d;
         const int lutSize01 = %d;
-        const float lut_max_idx = (float)(lutSize0 - 1) + 1e-6f; 
-        x.x = clamp(x.x * %.16ef, 0.0f, lut_max_idx);
-        x.y = clamp(x.y * %.16ef, 0.0f, lut_max_idx);
-        x.z = clamp(x.z * %.16ef, 0.0f, lut_max_idx);
+        const float lut_max_idx = (float)(lutSize0 - 1) + 1e-6f;
+        x.x = clamp((x.x - %.16ef) * %.16ef, 0.0f, lut_max_idx);
+        x.y = clamp((x.y - %.16ef) * %.16ef, 0.0f, lut_max_idx);
+        x.z = clamp((x.z - %.16ef) * %.16ef, 0.0f, lut_max_idx);
         x = lut3d_interp_%s(x, getDevParamsLut(params), lutSize0, lutSize01);
     })",
         m_tableSize0, m_tableSize01,
-        scale_to_table((int)LUT3DIDX::r), scale_to_table((int)LUT3DIDX::b), scale_to_table((int)LUT3DIDX::b),
+        m_rgbmin((int)LUT3DIDX::r), scale_to_table((int)LUT3DIDX::r),
+        m_rgbmin((int)LUT3DIDX::g), scale_to_table((int)LUT3DIDX::g),
+        m_rgbmin((int)LUT3DIDX::b), scale_to_table((int)LUT3DIDX::b),
         tchar_to_string(get_cx_desc(list_vpp_colorspace_lut3d_interp, (int)m_interp)).c_str());
     return str;
 }
@@ -653,6 +680,7 @@ void ColorspaceOpLUT3D::clearTable() {
     m_preLUT.scale = vec3f(0.0f, 0.0f, 0.0f);
     m_tableSize0 = 0;
     m_tableSize01 = 0;
+    m_rgbmin = vec3f(0.0f, 0.0f, 0.0f);
     m_rgbscale = vec3f(0.0f, 0.0f, 0.0f);
 }
 
@@ -713,8 +741,18 @@ RGY_ERR ColorspaceOpLUT3D::parseCube(std::vector<uint8_t>& additionalParams) {
         return RGY_ERR_INVALID_DATA_TYPE;
     }
     for (int i = 0; i < 3; i++) {
-        m_rgbscale(i) = clamp(1.0f / (lutmax[i] - lutmin[i]), 0.0f, 1.0f);
-        m_log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("lut3d cube file: rgbscale(%d): %f\n"), i, m_rgbscale(i));
+        // LUTの添字は (入力値 - DOMAIN_MIN) / (DOMAIN_MAX - DOMAIN_MIN) で求める。
+        const float range = lutmax[i] - lutmin[i];
+        if (!(range > 0.0f)) {
+            m_log->write(RGY_LOG_ERROR, RGY_LOGT_VPP,
+                _T("Invalid lut3d cube file: DOMAIN_MAX must exceed DOMAIN_MIN on axis %d (%f, %f)\n"),
+                i, lutmin[i], lutmax[i]);
+            return RGY_ERR_INVALID_DATA_TYPE;
+        }
+        m_rgbmin(i) = lutmin[i];
+        m_rgbscale(i) = 1.0f / range;
+        m_log->write(RGY_LOG_DEBUG, RGY_LOGT_VPP, _T("lut3d cube file: rgbmin(%d): %f, rgbscale(%d): %f\n"),
+            i, m_rgbmin(i), i, m_rgbscale(i));
     }
     setAdditionalParams(additionalParams, luttable);
     return RGY_ERR_NONE;
@@ -1016,6 +1054,25 @@ std::string ColorspaceOpHDR2SDRBT2390::printInfo() {
         + printDesatInfo();
 }
 
+std::string ColorspaceOpHDR2SDRBT2446A::print() {
+    return strsprintf(R"(
+    { //hdr2sdr bt2446a
+        x = hdr2sdr_bt2446a(x, %d, %.16ef);
+    })",
+        m_preview ? 1 : 0, m_exposure);
+}
+
+std::string ColorspaceOpHDR2SDRBT2446A::printInfo() {
+    return strsprintf("hdr2sdr(%s): source_peak=%.2f ldr_nits=%.2f\n"
+        "                             input %s\n"
+        "                             output %s\n"
+        "                             reference white correction %s",
+        m_preview ? "bt2446a-preview" : "bt2446a",
+        m_source_peak, m_ldr_nits,
+        m_input_info.c_str(), m_output_info.c_str(),
+        m_preview ? "on" : "off");
+}
+
 std::string ColorspaceOpRange::print() {
     return strsprintf(R"(
     { //range %s
@@ -1067,6 +1124,12 @@ tstring ColorspaceOpCtrl::printInfoAll() const {
                 str += _T("\n                           ");
             }
             str += op_str.substr(1);
+            // 方式Aは入出力の色情報も変えるため、経路表示に加えて方式名を残す。
+            if (op.ops->getType() == COLORSPACE_OP_TYPE_HDR2SDR
+                || op.ops->getType() == COLORSPACE_OP_TYPE_LUT3D) {
+                str += _T("\n                           ");
+                str += char_to_tstring(op.ops->printInfo());
+            }
         } else if (op.ops->getType() == COLORSPACE_OP_TYPE_HDR2SDR
                 || op.ops->getType() == COLORSPACE_OP_TYPE_LUT3D) {
             if (str.length() > 0) {
@@ -1082,8 +1145,21 @@ tstring ColorspaceOpCtrl::printInfoAll() const {
     return str;
 }
 
-VideoVUIInfo ColorspaceOpCtrl::VuiOut() const {
-    return operations.back().to;
+VideoVUIInfo ColorspaceOpCtrl::VuiOut(const VideoVUIInfo& input) const {
+    auto output = input;
+    const auto keepKnown = [&](const VideoVUIInfo& value) {
+        if (value.matrix >= 0 && value.matrix != RGY_MATRIX_UNSPECIFIED && value.matrix != COLOR_VALUE_AUTO_RESOLUTION) output.matrix = value.matrix;
+        if (value.colorprim > 0 && value.colorprim != RGY_PRIM_UNSPECIFIED && value.colorprim != COLOR_VALUE_AUTO_RESOLUTION) output.colorprim = value.colorprim;
+        if (value.transfer > 0 && value.transfer != RGY_TRANSFER_UNSPECIFIED && value.transfer != COLOR_VALUE_AUTO_RESOLUTION) output.transfer = value.transfer;
+        if (value.chromaloc > RGY_CHROMALOC_UNSPECIFIED && value.chromaloc != COLOR_VALUE_AUTO_RESOLUTION) output.chromaloc = value.chromaloc;
+    };
+    // 演算を変えず、途中で変更された項目は最後の値、変更のない項目は入口の値を残す。
+    if (!m_path.empty()) keepKnown(m_path.front().from);
+    for (const auto& operation : m_path) keepKnown(operation.to);
+    // 整数出力の実正規化は、最終toがFULLのときだけfull、それ以外はlimitedになる。
+    output.colorrange = operations.back().to.colorrange == RGY_COLORRANGE_FULL ? RGY_COLORRANGE_FULL : RGY_COLORRANGE_LIMITED;
+    output.setDescriptPreset();
+    return output;
 }
 
 RGY_ERR ColorspaceOpCtrl::addColorspaceOpNclYUV2RGB(vector<ColorspaceOpInfo> &ops, const VideoVUIInfo &from, const VideoVUIInfo &to) {
@@ -1206,7 +1282,8 @@ RGY_ERR ColorspaceOpCtrl::addColorspaceOpClYUV2RGB(vector<ColorspaceOpInfo> &ops
     }
     auto func = getTrasferFunc(from.transfer, source_peak, true);
     if (func.to_linear) {
-        auto mat = from.matrix == RGY_MATRIX_DERIVED_CL ? matrixYUV2RGBfromPrim(from.colorprim) : matrixYUV2RGB(from.matrix);
+        // CL2RGBはg=(y-kr*r-kb*b)/kgで緑を復元するため、RGB→YUV行列の順方向輝度係数が必要
+        auto mat = from.matrix == RGY_MATRIX_DERIVED_CL ? matrixRGB2YUVfromPrim(from.colorprim) : matrixRGB2YUV(from.matrix);
         ops.push_back(ColorspaceOpInfo(from, to, make_unique<ColorspaceOpCL2RGB>(mat(0, 0), mat(0, 1), mat(0, 2), func.to_linear_scale, func)));
     }
     return RGY_ERR_NONE;
@@ -1415,7 +1492,63 @@ RGY_ERR ColorspaceOpCtrl::setLUT3D(const VideoVUIInfo &in, const VideoVUIInfo &o
     return RGY_ERR_NONE;
 }
 
+RGY_ERR ColorspaceOpCtrl::setHDR2SDRBT2446A(const VideoVUIInfo &in, const VideoVUIInfo &out, bool approx_gamma, bool scene_ref, const HDR2SDRParams& prm, int height) {
+    const bool preview = prm.tonemap == HDR2SDR_BT2446A_PREVIEW;
+    const TCHAR *mode_name = preview ? _T("bt2446a-preview") : _T("bt2446a");
+    if (std::abs(prm.hdr_source_peak - 1000.0) > 1e-3 || std::abs(prm.ldr_nits - 100.0) > 1e-3) {
+        AddMessage(RGY_LOG_ERROR, _T("hdr2sdr=%s supports only source_peak=1000 and ldr_nits=100.\n"), mode_name);
+        return RGY_ERR_INVALID_PARAM;
+    }
+    if (approx_gamma || scene_ref) {
+        AddMessage(RGY_LOG_ERROR, _T("hdr2sdr=%s does not support approx_gamma or scene_ref.\n"), mode_name);
+        return RGY_ERR_INVALID_PARAM;
+    }
+    if (std::abs(prm.desat_base - FILTER_DEFAULT_HDR2SDR_DESAT_BASE) > 1e-4
+        || std::abs(prm.desat_strength - FILTER_DEFAULT_HDR2SDR_DESAT_STRENGTH) > 1e-4
+        || std::abs(prm.desat_exp - FILTER_DEFAULT_HDR2SDR_DESAT_EXP) > 1e-4) {
+        AddMessage(RGY_LOG_WARN, _T("desat_* is not applied to hdr2sdr=%s.\n"), mode_name);
+    }
+    if (in.matrix != RGY_MATRIX_BT2020_NCL || in.transfer != RGY_TRANSFER_ARIB_B67 || in.colorprim != RGY_PRIM_BT2020) {
+        AddMessage(RGY_LOG_ERROR, _T("hdr2sdr=%s requires BT.2020 non-constant luminance HLG input (matrix=bt2020nc, colorprim=bt2020, transfer=arib-std-b67).\n"), mode_name);
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto color_is_bt709 = [](int value, int bt709) {
+        return value == bt709;
+    };
+    auto color_is_unset = [](int value) {
+        return value == COLOR_VALUE_AUTO || value == COLOR_VALUE_AUTO_RESOLUTION;
+    };
+    if (!(color_is_bt709(out.matrix, RGY_MATRIX_BT709) || out.matrix == RGY_MATRIX_UNSPECIFIED || color_is_unset(out.matrix))
+        || !(color_is_bt709(out.transfer, RGY_TRANSFER_BT709) || out.transfer == RGY_TRANSFER_UNSPECIFIED || out.transfer == RGY_TRANSFER_UNKNOWN || color_is_unset(out.transfer))
+        || !(color_is_bt709(out.colorprim, RGY_PRIM_BT709) || out.colorprim == RGY_PRIM_UNSPECIFIED || out.colorprim == RGY_PRIM_UNKNOWN || color_is_unset(out.colorprim))) {
+        AddMessage(RGY_LOG_ERROR, _T("hdr2sdr=%s outputs BT.709. Leave matrix, colorprim, and transfer unset or set them to bt709.\n"), mode_name);
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto csp_signal_rgb = in.to(RGY_MATRIX_RGB);
+    CHECK(setPath(in, csp_signal_rgb, 100.0, false, false, height));
+
+    auto csp_linear_709 = csp_signal_rgb.to(RGY_TRANSFER_LINEAR).to(RGY_PRIM_BT709);
+    auto csp_to = out;
+    csp_to.matrix = RGY_MATRIX_BT709;
+    csp_to.transfer = RGY_TRANSFER_BT709;
+    csp_to.colorprim = RGY_PRIM_BT709;
+    if (csp_to.colorrange == RGY_COLORRANGE_UNSPECIFIED || csp_to.colorrange == RGY_COLORRANGE_AUTO) {
+        csp_to.colorrange = in.colorrange;
+    }
+    m_path.push_back(ColorspaceOpInfo(csp_signal_rgb, csp_linear_709, make_unique<ColorspaceOpHDR2SDRBT2446A>(
+        preview, prm.hdr_source_peak, prm.ldr_nits, tchar_to_string(in.print_main()), tchar_to_string(csp_to.print_main()))));
+    CHECK(setPath(csp_linear_709, csp_to, 100.0, false, false, height));
+    AddMessage(RGY_LOG_INFO, _T("hdr2sdr=%s: input %s -> output %s, reference white correction %s.\n"),
+        mode_name, in.print_main().c_str(), csp_to.print_main().c_str(), preview ? _T("on") : _T("off"));
+    return RGY_ERR_NONE;
+}
+
 RGY_ERR ColorspaceOpCtrl::setHDR2SDR(const VideoVUIInfo &in, const VideoVUIInfo &out, double sdr_source_peak, bool approx_gamma, bool scene_ref, const HDR2SDRParams& prm, int height) {
+    if (hdr2sdr_is_bt2446a(prm.tonemap)) {
+        return setHDR2SDRBT2446A(in, out, approx_gamma, scene_ref, prm, height);
+    }
     auto csp_from1 = in;
     if (csp_from1.matrix == RGY_MATRIX_UNSPECIFIED) {
         csp_from1 = csp_from1.to(RGY_MATRIX_BT2020_NCL);
@@ -1488,6 +1621,9 @@ RGY_ERR ColorspaceOpCtrl::setPath(const VideoVUIInfo &in, const VideoVUIInfo &ou
     }
     auto out_target = out;
     out_target.apply_auto(in, height);
+    // rangeは整数との入出力で処理し、正規化済みfloatの色空間探索には含めない。
+    const auto output_vui = out_target;
+    out_target.colorrange = in.colorrange;
     AddMessage(RGY_LOG_DEBUG, _T("Search path from %s -> %s"), in.print_main().c_str(), out_target.print_main().c_str());
 
     std::deque<VideoVUIInfo> queue;
@@ -1532,6 +1668,10 @@ RGY_ERR ColorspaceOpCtrl::setPath(const VideoVUIInfo &in, const VideoVUIInfo &ou
     }
     for (auto it = path.rbegin(); it != path.rend(); it++) {
         m_path.push_back(std::move(*it));
+    }
+    // 最後のrangeだけを復元し、出口のfloat→int正規化へ渡す。
+    if (out_target.colorrange != output_vui.colorrange) {
+        m_path.push_back(ColorspaceOpInfo(out_target, output_vui, std::make_unique<ColorspaceOpNone>()));
     }
     return RGY_ERR_NONE;
 }
@@ -1792,9 +1932,29 @@ RGY_ERR NVEncFilterColorspace::init(shared_ptr<NVEncFilterParam> pParam, shared_
         }
     }
 
-    //入力ファイルのVUIが取得されていれば、これを使用する
-    auto &firstVUI = prmCsp->colorspace.convs.begin()->from;
-    firstVUI.apply_auto(prmCsp->VuiIn, prmCsp->frameIn.height);
+    // 書かなかった項目は変えず、入口と直前の結果から実際の演算前に解決する。
+    const auto inheritMissing = [&](VideoVUIInfo value, const VideoVUIInfo& previous) {
+        if (value.matrix == RGY_MATRIX_UNSPECIFIED) value.matrix = previous.matrix;
+        if (value.colorprim == RGY_PRIM_UNSPECIFIED) value.colorprim = previous.colorprim;
+        if (value.transfer == RGY_TRANSFER_UNSPECIFIED) value.transfer = previous.transfer;
+        if (value.colorrange == RGY_COLORRANGE_UNSPECIFIED) value.colorrange = previous.colorrange;
+        if (value.chromaloc == RGY_CHROMALOC_UNSPECIFIED) value.chromaloc = previous.chromaloc;
+        value.apply_auto(previous, prmCsp->frameIn.height);
+        return value;
+    };
+    // HDR2SDRとLUTの行列・色域・伝達特性は専用処理の既定出力を残す。
+    const bool specialOutput = prmCsp->colorspace.hdr2sdr.tonemap != HDR2SDR_DISABLED || !prmCsp->colorspace.lut3d.table_file.empty();
+    auto previousVui = prmCsp->VuiIn;
+    for (auto& conversion : prmCsp->colorspace.convs) {
+        conversion.from = inheritMissing(conversion.from, previousVui);
+        if (!specialOutput) {
+            conversion.to = inheritMissing(conversion.to, conversion.from);
+        } else {
+            if (conversion.to.colorrange == RGY_COLORRANGE_UNSPECIFIED) conversion.to.colorrange = conversion.from.colorrange;
+            if (conversion.to.chromaloc == RGY_CHROMALOC_UNSPECIFIED) conversion.to.chromaloc = conversion.from.chromaloc;
+        }
+        previousVui = conversion.to;
+    }
 
     auto prmPrev = std::dynamic_pointer_cast<NVEncFilterParamColorspace>(m_param);
     if (!prmPrev || prmPrev->colorspace != prmCsp->colorspace) {
@@ -1896,7 +2056,8 @@ RGY_ERR NVEncFilterColorspace::init(shared_ptr<NVEncFilterParam> pParam, shared_
 }
 
 VideoVUIInfo NVEncFilterColorspace::VuiOut() const {
-    return opCtrl->VuiOut();
+    const auto param = std::dynamic_pointer_cast<NVEncFilterParamColorspace>(m_param);
+    return opCtrl->VuiOut(param->VuiIn);
 }
 
 tstring NVEncFilterParamColorspace::print() const {

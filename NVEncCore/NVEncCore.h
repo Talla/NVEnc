@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <atomic>
 #include "NVEncPipeline.h"
 #include "NVEncFilterSsim.h"
 #include "rgy_device_usage.h"
@@ -46,6 +47,8 @@ tstring get_codec_level_name(RGY_CODEC codec, int level);
 
 class NVEncCore : public NVEncCtrl {
 public:
+    // GPU初期化なしで有効処理の列挙だけを取得する。
+    static std::vector<VppType> CreateVppFilterOrder(const InEncodeVideoParam *inputParam, const bool cspConvRequired, const bool cropRequired, const RGY_VPP_RESIZE_TYPE resizeRequired);
     NVEncCore();
     virtual ~NVEncCore();
 
@@ -66,6 +69,7 @@ public:
 
     //ユーザーからの中断を知らせるフラグへのポインタをセット
     void SetAbortFlagPointer(bool *abortFlag);
+    void SetPreviewAbortFlagPointer(std::atomic<bool> *abortFlag);
 protected:
     bool encodeIsHighBitDepth(const InEncodeVideoParam *inputParam) const;
 
@@ -180,6 +184,8 @@ protected:
 
     bool                        *m_pAbortByUser;          //ユーザーからの中断指令
 
+    std::atomic<bool>           *m_pPreviewAbort;
+
     CUctx_flags                  m_cudaSchedule;          //CUDAのスケジュール
 
     NV_ENC_INITIALIZE_PARAMS     m_stCreateEncodeParams;  //エンコーダの初期化パラメータ
@@ -218,6 +224,11 @@ protected:
 
     std::vector<VppVilterBlock> m_vpFilters;
     std::shared_ptr<NVEncFilterParam>    m_pLastFilterParam;
+    //以下4つは入力途中の解像度変更対応用。PipelineTaskCUDAVppへ渡され、解像度変更時のフィルタチェーン再構成に使われる
+    std::shared_ptr<NVEncFilterParamResize> m_normalizeResizeParam; //元の解像度へ戻す正規化resizeのパラメータ雛形
+    RGY_CSP m_normalizeFilterCsp;                                   //フィルタチェーンで使用するplanarのcsp
+    int m_inputCropOffsetW;                                         //入力サーフェスとフィルタ入力の解像度差(=cropで削られる分)
+    int m_inputCropOffsetH;
 #if ENABLE_SSIM
     std::unique_ptr<NVEncFilterSsim>  m_videoQualityMetric;
 #endif //#if ENABLE_SSIM

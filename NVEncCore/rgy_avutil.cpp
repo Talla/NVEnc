@@ -36,11 +36,6 @@ extern "C" {
 #include <libavutil/timestamp.h>
 }
 
-// v * from / to
-int64_t rational_rescale(int64_t v, rgy_rational<int> from, rgy_rational<int> to) {
-    return av_rescale_q(v, av_make_q(from), av_make_q(to));
-}
-
 //必要なavcodecのdllがそろっているかを確認
 bool check_avcodec_dll() {
 #if defined(_WIN32) || defined(_WIN64)
@@ -700,7 +695,7 @@ tstring getTimestampString(int64_t ts, const AVRational& timebase) {
 
 uint32_t tagFromStr(std::string tagstr) {
     uint32_t tag = 0x00;
-    for (size_t i = 0; i < std::max<size_t>(tagstr.length(), 4); i++) {
+    for (size_t i = 0; i < std::min<size_t>(tagstr.length(), 4); i++) {
         tag |= tagstr[i] << (i*8);
     }
     return tag;

@@ -35,7 +35,13 @@
 #include "rgy_thread_affinity.h"
 #include "rgy_simd.h"
 #include "rgy_hdr10plus.h"
+#include <array>
 #include <optional>
+
+// ENABLE_NVVFXはNVEncでのみ定義されるため、他エンコーダでも条件式として使えるようにしておく
+#ifndef ENABLE_NVVFX
+#define ENABLE_NVVFX 0
+#endif
 
 static const int BITSTREAM_BUFFER_SIZE =  4 * 1024 * 1024;
 static const int OUTPUT_BUF_SIZE       = 16 * 1024 * 1024;
@@ -55,27 +61,63 @@ static const int RGY_AUDIO_QUALITY_DEFAULT = 0;
 #endif
 #define ENABLE_VPP_FILTER_AFS          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_NNEDI        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_NNEDI_UPSCALE (ENCODER_QSV   || ENCODER_NVENC)
+#define ENABLE_VPP_FILTER_BWDIF        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_MAA          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC_BOB    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_RTGMC_SEARCH_PREFILTER (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC_EDI    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC_RETOUCH (ENCODER_QSV  || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC_SHIMMER_REPAIR (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_RTGMC_PRIMITIVE (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_KFM          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_VINVERSE     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_YADIF        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_DECOMB       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_IVTC         (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_RFF          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_RFF_AVHW     (ENCODER_QSV   || ENCODER_NVENC                   || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_SELECT_EVERY (ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_DECIMATE     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_MPDECIMATE   (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_DEGRAIN      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_PAD          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_NLMEANS      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_PMD          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_HQDN3D       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_DESCALE      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_ANIME4K      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_ONNX         ((ENABLE_OPENVINO && ENCODER_QSV) || (ENABLE_ONNXRUNTIME && (ENCODER_NVENC || ENCODER_VCEENC)))
+#define ENABLE_VPP_FILTER_RIFE_OV      ((ENABLE_OPENVINO && ENCODER_QSV) || (ENABLE_ONNXRUNTIME && (ENCODER_NVENC || ENCODER_VCEENC)))
+#define ENABLE_VPP_FILTER_ONNX_DEINT   ((ENABLE_OPENVINO && ENCODER_QSV) || (ENABLE_ONNXRUNTIME && ENCODER_NVENC))
 #define ENABLE_VPP_FILTER_DENOISE_DCT  (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_DENOISE_BM3D (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_SMOOTH       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_FFT3D        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_SMDEGRAIN    (ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_MSMOOTH      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_CONVOLUTION3D (ENCODER_QSV  || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_UNSHARP      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_CHROMASHIFT  (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_DEBLOCK      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_DEFLICKER    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_AUTOLEVELS   (ENCODER_QSV || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_STAB         (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_COLORFIX     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_DEHALO       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_FINEDEHALO   (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_HQDERING     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_GUIDEDFILTER (ENCODER_QSV || ENCODER_NVENC)
+#define ENABLE_VPP_FILTER_CLAHE        (ENCODER_QSV || ENCODER_NVENC)
+#define ENABLE_VPP_FILTER_DEHAZE       (ENCODER_QSV || ENCODER_NVENC)
 #define ENABLE_VPP_FILTER_WARPSHARP    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_DETAILSHARPEN (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_EDGELEVEL    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_MSHARPEN     (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
+#define ENABLE_VPP_FILTER_CAS          (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_CURVES       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
+#define ENABLE_VPP_FILTER_SOFTLIGHT    (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_TWEAK        (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
 #define ENABLE_VPP_FILTER_OVERLAY      (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP)
 #define ENABLE_VPP_FILTER_DEBAND       (ENCODER_QSV   || ENCODER_NVENC || ENCODER_VCEENC || ENCODER_MPP || CLFILTERS_AUF)
@@ -108,7 +150,7 @@ enum class VppType : int {
     MFX_MAX,
 #if ENCODER_NVENC || CLFILTERS_AUF
     NVVFX_DENOISE,
-    NVVFX_ARTIFACT_REDUCTION,
+    NVVFX_FRAME_GENERATION,
 #endif
     NVVFX_MAX,
 #if ENCODER_NVENC || CLFILTERS_AUF
@@ -147,25 +189,53 @@ enum class VppType : int {
     CL_LIBPLACEBO_TONEMAP,
     CL_AFS,
     CL_NNEDI,
+    CL_NNEDI_UPSCALE,
+    CL_BWDIF,
+    CL_RTGMC,
+    CL_RTGMC_BOB,
+    CL_RTGMC_SEARCH_PREFILTER,
+    CL_RTGMC_EDI,
+    CL_KFM,
     CL_YADIF,
     CL_DECOMB,
+    CL_ONNX_DEINT,
+    CL_IVTC,
     CL_DECIMATE,
     CL_MPDECIMATE,
     CL_RFF,
     CL_DELOGO,
     CL_SELECT_EVERY,
     CL_TRANSFORM,
+    CL_LENSCORRECTION,
+    CL_V360,
 
     CL_CONVOLUTION3D,
     CL_DENOISE_KNN,
     CL_DENOISE_NLMEANS,
     CL_DENOISE_PMD,
+    CL_DENOISE_HQDN3D,
+    CL_DESCALE,
+    CL_ANIME4K,
+    CL_ONNX,
+    CL_RIFE_OV,
+
     CL_DENOISE_DCT,
+    CL_DENOISE_BM3D,
     CL_DENOISE_SMOOTH,
     CL_DENOISE_FFT3D,
     CL_SMDEGRAIN,
     CL_T2,
     CL_BSEAM,
+    CL_DEGRAIN,
+    CL_DEGRAIN_ANALYZE,
+    CL_DEGRAIN_APPLY_TR1,
+    CL_DEGRAIN_APPLY_TR2,
+    CL_RTGMC_RETOUCH,
+    CL_RTGMC_SHIMMER_REPAIR,
+    CL_RTGMC_SHIMMER_REPAIR_REP1,
+    CL_RTGMC_SHIMMER_REPAIR_REP2,
+    CL_RTGMC_PRIMITIVE,
+    CL_VINVERSE,
     CL_MSMOOTH,
 
     CL_LIBPLACEBO_SHADER,
@@ -175,11 +245,26 @@ enum class VppType : int {
     CL_SUBBURN,
 
     CL_UNSHARP,
+    CL_CHROMASHIFT,
+    CL_DEBLOCK,
+    CL_DEFLICKER,
+    CL_STAB,
+    CL_COLORFIX,
+    CL_DEHALO,
+    CL_FINEDEHALO,
+    CL_HQDERING,
+    CL_GUIDEDFILTER,
+    CL_CLAHE,
+    CL_DEHAZE,
     CL_EDGELEVEL,
     CL_MSHARPEN,
     CL_WARPSHARP,
+    CL_DETAILSHARPEN,
+    CL_CAS,
+    CL_MAA,
 
     CL_CURVES,
+    CL_SOFTLIGHT,
     CL_TWEAK,
 
     CL_OVERLAY,
@@ -190,6 +275,8 @@ enum class VppType : int {
     CL_FRUC,
 
     CL_PAD,
+
+    CL_AUTOLEVELS,
 
     CL_MAX,
 };
@@ -332,6 +419,22 @@ static const int   FILTER_DEFAULT_DECOMB_THRESHOLD = 20;
 static const int   FILTER_DEFAULT_DECOMB_DTHRESHOLD = 7;
 static const bool  FILTER_DEFAULT_DECOMB_BLEND = false;
 
+static const int   FILTER_DEFAULT_BWDIF_MODE = 0;
+static const int   FILTER_DEFAULT_BWDIF_ORDER = -1;
+static const float FILTER_DEFAULT_BWDIF_THR = 0.0f;
+static const int   FILTER_DEFAULT_BWDIF_DEINT = 0;
+static const bool  FILTER_DEFAULT_BWDIF_LOG = false;
+
+// MAA (Masked Anti-Aliasing) defaults — see analysis/maa2_investigation/05_parameter_design.md
+static const float FILTER_DEFAULT_MAA_SS       = 2.0f;   // supersample factor; range 1.0..4.0
+static const int   FILTER_DEFAULT_MAA_AA       = 48;     // luma AA strength; range 0..255
+static const int   FILTER_DEFAULT_MAA_AAC      = 40;     // chroma AA strength = aa - 8 (default form); range 0..255
+static const bool  FILTER_DEFAULT_MAA_MASK     = true;   // edge masking gate
+static const int   FILTER_DEFAULT_MAA_MTHRESH  = 7;      // edge threshold; range 1..255
+static const bool  FILTER_DEFAULT_MAA_CHROMA   = false;  // process chroma planes
+static const int   FILTER_DEFAULT_MAA_SHOW     = 0;      // debug overlay 0..2
+static const TCHAR *FILTER_DEFAULT_MAA_EDGE     = _T("sobel");
+
 static const int   FILTER_DEFAULT_DECIMATE_CYCLE = 5;
 static const int   FILTER_DEFAULT_DECIMATE_DROP = 1;
 static const float FILTER_DEFAULT_DECIMATE_THRE_DUP = 1.1f;
@@ -342,9 +445,34 @@ static const bool  FILTER_DEFAULT_DECIMATE_PREPROCESSED = false;
 static const bool  FILTER_DEFAULT_DECIMATE_CHROMA = true;
 static const bool  FILTER_DEFAULT_DECIMATE_LOG = false;
 
+static const int   FILTER_DEFAULT_IVTC_TFF = -1;
+static const int   FILTER_DEFAULT_IVTC_GUIDE = 1;
+static const int   FILTER_DEFAULT_IVTC_POST = 2;
+static const int   FILTER_DEFAULT_IVTC_CYCLE = -1;
+static const int   FILTER_DEFAULT_IVTC_DROP = 1;
+static const float FILTER_DEFAULT_IVTC_COMB_THRESH = 0.12f;
+static const float FILTER_DEFAULT_IVTC_CLEAN_FRAC = 0.20f;
+static const int   FILTER_DEFAULT_IVTC_DTHRESH = 7;
+static const bool  FILTER_DEFAULT_IVTC_CHROMA = false;
+static const int   FILTER_DEFAULT_IVTC_BACK = 0;
+static const int   FILTER_DEFAULT_IVTC_Y0 = 0;
+static const int   FILTER_DEFAULT_IVTC_Y1 = 0;
+static const int   FILTER_DEFAULT_IVTC_NT = 10;        // マッチ評価のノイズ許容値（8bit基準）
+static const int   FILTER_DEFAULT_IVTC_CTHRESH = 4;    // マッチ評価の画素単位の縞閾値（8bit基準）
+static const int   FILTER_DEFAULT_IVTC_COMBPEL = 8;    // ブロックを縞ありと判定する縞画素数
+static const float FILTER_DEFAULT_IVTC_SCTHRESH = 0.0f; // 0は適応シーンチェンジ閾値
+static const int   FILTER_DEFAULT_IVTC_CADENCE_LOCK = -1;
+static const int   FILTER_DEFAULT_IVTC_GTHRESH = 10;
+static const int   FILTER_DEFAULT_IVTC_EXPAND = -1;
+static const int   FILTER_DEFAULT_IVTC_MIXED = 0;
+static const int   FILTER_DEFAULT_IVTC_VTHRESH = 50;
+static const float FILTER_DEFAULT_IVTC_HYSTERESIS = 0.0f;
+static const bool  FILTER_DEFAULT_IVTC_LOG = false;
+
 static const int   FILTER_DEFAULT_MPDECIMATE_HI = 768;
 static const int   FILTER_DEFAULT_MPDECIMATE_LO = 320;
 static const bool  FILTER_DEFAULT_MPDECIMATE_MAX = 0;
+static const int   FILTER_DEFAULT_MPDECIMATE_KEEP = 0; // 0 = drop as soon as similar (legacy)
 static const float FILTER_DEFAULT_MPDECIMATE_FRAC = 0.33f;
 static const bool  FILTER_DEFAULT_MPDECIMATE_LOG = false;
 
@@ -358,16 +486,36 @@ static const float FILTER_DEFAULT_KNN_STRENGTH = 0.08f;
 static const float FILTER_DEFAULT_KNN_LERPC = 0.20f;
 static const float FILTER_DEFAULT_KNN_WEIGHT_THRESHOLD = 0.01f;
 static const float FILTER_DEFAULT_KNN_LERPC_THRESHOLD = 0.80f;
+static const int   FILTER_DEFAULT_KNN_D = 0; // 時間方向半径 (0 = 空間方向のみ)
 
 static const float FILTER_DEFAULT_NLMEANS_FILTER_SIGMA = 0.005f;
 static const int   FILTER_DEFAULT_NLMEANS_PATCH_SIZE = 5;
 static const int   FILTER_DEFAULT_NLMEANS_SEARCH_SIZE = 11;
 static const float FILTER_DEFAULT_NLMEANS_H = 0.05f;
+static const int   FILTER_DEFAULT_NLMEANS_D = 0;
+static const int   FILTER_NLMEANS_D_MAX = 5;
 
 static const float FILTER_DEFAULT_PMD_STRENGTH = 100.0f;
 static const float FILTER_DEFAULT_PMD_THRESHOLD = 100.0f;
 static const int   FILTER_DEFAULT_PMD_APPLY_COUNT = 2;
 static const bool  FILTER_DEFAULT_PMD_USE_EXP = true;
+
+static const float FILTER_DEFAULT_HQDN3D_LUMA_SPATIAL = 4.0f;
+static const float FILTER_DEFAULT_HQDN3D_CHROMA_SPATIAL = 3.0f;
+static const float FILTER_DEFAULT_HQDN3D_LUMA_TEMPORAL = 6.0f;
+static const float FILTER_DEFAULT_HQDN3D_CHROMA_TEMPORAL = 4.5f;
+
+static const float FILTER_DEFAULT_DESCALE_BICUBIC_B    = 0.0f;
+static const float FILTER_DEFAULT_DESCALE_BICUBIC_C    = 0.5f;
+static const float FILTER_DEFAULT_DESCALE_SRC_LEFT     = 0.0f;
+static const float FILTER_DEFAULT_DESCALE_SRC_TOP      = 0.0f;
+static const int   FILTER_DEFAULT_DESCALE_SEARCH_STEP  = 1;
+static const int   FILTER_DEFAULT_DESCALE_DETECT_FRAMES = 10;
+
+static const int   FILTER_DEFAULT_ANIME4K_SCALE = 2;
+static const float FILTER_DEFAULT_ANIME4K_STRENGTH = 0.5f;
+static const float FILTER_ANIME4K_STRENGTH_MIN = 0.2f;
+static const float FILTER_ANIME4K_STRENGTH_MAX = 4.0f;
 
 static const int   FILTER_DEFAULT_SMOOTH_QUALITY = 3;
 static const int   FILTER_DEFAULT_SMOOTH_QP = 12;
@@ -378,16 +526,88 @@ static const float FILTER_DEFAULT_SMOOTH_B_RATIO = 0.5f;
 static const int   FILTER_DEFAULT_SMOOTH_MAX_QPTABLE_ERR = 10;
 
 static const float FILTER_DEFAULT_DENOISE_DCT_SIGMA = 4.0f;
+
+// BM3D: block-matching + 3D collaborative filter, from Dabov 2007,
+// "Image denoising by sparse 3D transform-domain collaborative
+// filtering". Two step: a hard-threshold basic estimate then a Wiener
+// final estimate. radius>0 enables the V-BM3D temporal extension.
+// Defaults match the reference plugin's "fast" profile.
+static const float FILTER_DEFAULT_DENOISE_BM3D_SIGMA      = 3.0f;
+static const int   FILTER_DEFAULT_DENOISE_BM3D_BLOCK_STEP = 8;
+static const int   FILTER_DEFAULT_DENOISE_BM3D_GROUP_SIZE = 8;
+static const int   FILTER_DEFAULT_DENOISE_BM3D_BM_RANGE   = 9;
+static const int   FILTER_DEFAULT_DENOISE_BM3D_RADIUS     = 0;
+static const bool  FILTER_DEFAULT_DENOISE_BM3D_CHROMA     = false;
+static const float FILTER_DEFAULT_DENOISE_DCT_SIGMA2 = 0.0f; // 0 = follow sigma
+static const float FILTER_DEFAULT_DENOISE_DCT_SIGMA3 = 0.0f; // 0 = follow sigma
+static const float FILTER_DEFAULT_DENOISE_DCT_SIGMA4 = 0.0f; // 0 = follow sigma
 static const int   FILTER_DEFAULT_DENOISE_DCT_STEP = 2;
 static const int   FILTER_DEFAULT_DENOISE_DCT_BLOCK_SIZE = 8;
 
 static const float FILTER_DEFAULT_DENOISE_FFT3D_SIGMA = 1.0f;
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SIGMA2 = 0.0f; // 0 = follow sigma
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SIGMA3 = 0.0f; // 0 = follow sigma
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SIGMA4 = 0.0f; // 0 = follow sigma
 static const float FILTER_DEFAULT_DENOISE_FFT3D_AMOUNT = 1.0f;
 static const int   FILTER_DEFAULT_DENOISE_FFT3D_BLOCK_SIZE = 32;
 static const float FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP  = 0.5;
 static const float FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP2 = 0.0;
 static const int   FILTER_DEFAULT_DENOISE_FFT3D_METHOD = 0;
 static const int   FILTER_DEFAULT_DENOISE_FFT3D_TEMPORAL = 1;
+static const int   FILTER_DEFAULT_DENOISE_FFT3D_BT = 0; // 0 = follow 'temporal' (temporal=0 -> bt1, temporal=1 -> bt3)
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SHARPEN = 0.0f; // 0 = off
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SCUTOFF = 0.3f;
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SVR = 1.0f;
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SMIN = 10.0f;  // classic FFT3DFilter default is 4, but this
+static const float FILTER_DEFAULT_DENOISE_FFT3D_SMAX = 100.0f; // filter's sigma/power scale needs larger values (like sigma)
+static const float FILTER_DEFAULT_DENOISE_FFT3D_DEGRID = 0.0f; // 0 = off (keep current default output); 1.0 recommended
+
+static const int   FILTER_DEFAULT_DEGRAIN_BLKSIZE = 16;
+static const int   FILTER_DEFAULT_DEGRAIN_SEARCH = 4;
+static const int   FILTER_DEFAULT_DEGRAIN_THSAD = 640;
+static const int   FILTER_DEFAULT_DEGRAIN_THSCD1 = 180;
+static const int   FILTER_DEFAULT_DEGRAIN_THSCD2 = 98;
+static const int   FILTER_DEFAULT_DEGRAIN_PEL = 1;
+static const int   FILTER_DEFAULT_DEGRAIN_LEVELS = 2;
+static const int   FILTER_DEFAULT_DEGRAIN_OVERLAP = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_DELTA = 1;
+static const int   FILTER_DEFAULT_DEGRAIN_TR0 = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_REP0 = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_SEARCH_REFINE = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_SUBPEL_INTERP = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_SEARCHPARAM = 2;
+static const int   FILTER_DEFAULT_DEGRAIN_PELSEARCH = 2;
+static const int   FILTER_DEFAULT_DEGRAIN_SEARCH_EARLY_SAD = -1;
+static const int   FILTER_MIN_DEGRAIN_SEARCH_EARLY_SAD = -1;
+static const int   FILTER_MAX_DEGRAIN_SEARCH_EARLY_SAD = 65535;
+static const int   FILTER_DEFAULT_KFM_SEARCH_EARLY_SAD_OVERRIDE = -2;
+static const int   FILTER_DEFAULT_DEGRAIN_SPATIAL_EARLY_SAD = -1;
+static const int   FILTER_DEFAULT_KFM_SPATIAL_EARLY_SAD_OVERRIDE = -2;
+static const bool  FILTER_DEFAULT_DEGRAIN_TRUEMOTION = false;
+static const int   FILTER_DEFAULT_DEGRAIN_LAMBDA = 400;
+static const int   FILTER_DEFAULT_DEGRAIN_LSAD = 400;
+static const int   FILTER_DEFAULT_DEGRAIN_PNEW = 25;
+static const int   FILTER_DEFAULT_DEGRAIN_PLEVEL = 0;
+static const bool  FILTER_DEFAULT_DEGRAIN_GLOBALMOTION = true;
+static const int   FILTER_DEFAULT_DEGRAIN_DCT = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_USEFLAG = 0;
+static const int   FILTER_DEFAULT_DEGRAIN_THSADC = FILTER_DEFAULT_DEGRAIN_THSAD;
+static const bool  FILTER_DEFAULT_DEGRAIN_CHROMA = false;
+static const int   FILTER_DEFAULT_DEGRAIN_BINOMIAL = -1; // -1:auto, 0:false, 1:true
+static const bool  FILTER_DEFAULT_DEGRAIN_TV_RANGE = false;
+static const int   FILTER_DEFAULT_DEGRAIN_MV_SPATIAL_REFINE = -1;
+static const int   FILTER_DEFAULT_RTGMC_MV_SPATIAL_REFINE = -1;
+static const float FILTER_DEFAULT_RTGMC_RETOUCH_SHARPNESS = 1.0f;
+static const float FILTER_DEFAULT_RTGMC_RETOUCH_LIMIT = 0.0f;
+static const int   FILTER_DEFAULT_RTGMC_RETOUCH_SMODE = 2;
+static const int   FILTER_DEFAULT_RTGMC_RETOUCH_SLMODE = 2;
+static const int   FILTER_DEFAULT_RTGMC_RETOUCH_SLRAD = 1;
+static const int   FILTER_DEFAULT_RTGMC_RETOUCH_SOVS = 0;
+static const float FILTER_DEFAULT_RTGMC_RETOUCH_SVTHIN = 0.0f;
+static const int   FILTER_DEFAULT_RTGMC_RETOUCH_SBB = 0;
+static const int   FILTER_DEFAULT_RTGMC_PRIMITIVE_MODE = 0;
+static const float FILTER_DEFAULT_RTGMC_PRIMITIVE_WEIGHT = 0.5f;
+static const bool  FILTER_DEFAULT_RTGMC_PRIMITIVE_CHROMA = true;
 
 // SMDegrain motion-compensated temporal denoise (nvenc-smdegrain port).
 // Clean-room reimplementation of the SMDegrain function from havsfunc/MVTools.
@@ -401,12 +621,16 @@ static const int   FILTER_DEFAULT_SMDEGRAIN_SEARCH      = 3;    // search mode (
 
 static const int   FILTER_DEFAULT_MSMOOTH_STRENGTH = 3;
 static const float FILTER_DEFAULT_MSMOOTH_THRESHOLD = 15.0f;
+static const float FILTER_DEFAULT_MSMOOTH_THRESHOLD_C = -1.0f;
 static const bool  FILTER_DEFAULT_MSMOOTH_HIGHQ = true;
 static const bool  FILTER_DEFAULT_MSMOOTH_MASK = false;
 
 static const float FILTER_DEFAULT_TWEAK_BRIGHTNESS = 0.0f;
 static const float FILTER_DEFAULT_TWEAK_CONTRAST = 1.0f;
 static const float FILTER_DEFAULT_TWEAK_GAMMA = 1.0f;
+static const float FILTER_DEFAULT_TWEAK_VIBRANCE = 0.0f;
+static const float FILTER_MIN_TWEAK_VIBRANCE = -1.0f;
+static const float FILTER_MAX_TWEAK_VIBRANCE = 2.0f;
 static const float FILTER_DEFAULT_TWEAK_SATURATION = 1.0f;
 static const float FILTER_DEFAULT_TWEAK_HUE = 0.0f;
 
@@ -415,10 +639,27 @@ static const float FILTER_DEFAULT_EDGELEVEL_THRESHOLD = 20.0f;
 static const float FILTER_DEFAULT_EDGELEVEL_BLACK = 0.0f;
 static const float FILTER_DEFAULT_EDGELEVEL_WHITE = 0.0f;
 
+static const int   FILTER_DEFAULT_GUIDEDFILTER_RADIUS = 4;
+static const float FILTER_DEFAULT_GUIDEDFILTER_EPS = 0.01f;
+
+static const int   FILTER_DEFAULT_CLAHE_TILES_X = 8;
+static const int   FILTER_DEFAULT_CLAHE_TILES_Y = 8;
+static const float FILTER_DEFAULT_CLAHE_SLOPE = 3.0f;
+
+static const int   FILTER_DEFAULT_DEHAZE_PATCH_RADIUS = 7;
+static const float FILTER_DEFAULT_DEHAZE_OMEGA = 0.95f;
+static const float FILTER_DEFAULT_DEHAZE_T_FLOOR = 0.1f;
+static const float FILTER_DEFAULT_DEHAZE_ATM_LIGHT = 0.95f;
+
 static const float FILTER_DEFAULT_MSHARPEN_STRENGTH = 1.0f;
 static const float FILTER_DEFAULT_MSHARPEN_THRESHOLD = 15.0f;
+static const float FILTER_DEFAULT_MSHARPEN_SLOPE = 0.0f;
+static const float FILTER_DEFAULT_MSHARPEN_LUMA_LIMIT = 0.0f;
+static const float FILTER_DEFAULT_MSHARPEN_BLOCK_PROTECT = 0.0f;
 static const bool  FILTER_DEFAULT_MSHARPEN_HIGHQ = true;
 static const bool  FILTER_DEFAULT_MSHARPEN_MASK = false;
+static const float FILTER_DEFAULT_CAS_SHARPNESS = 0.4f;
+static const bool  FILTER_DEFAULT_CAS_HDR = false;
 
 static const TCHAR *FILTER_DEFAULT_LIBPLACEBO_SHADER_RESAMPLER_NAME = _T("libplacebo-ewa-lanczos");
 static const int   FILTER_DEFAULT_LIBPLACEBO_SHADER_CSP = 0;
@@ -436,12 +677,118 @@ static const bool  FILTER_DEFAULT_LIBPLACEBO_SHADER_SIGMOID = false;
 static const int   FILTER_DEFAULT_UNSHARP_RADIUS = 3;
 static const float FILTER_DEFAULT_UNSHARP_WEIGHT = 0.5f;
 static const float FILTER_DEFAULT_UNSHARP_THRESHOLD = 10.0f;
+static const float FILTER_DEFAULT_VINVERSE_SSTR = 2.7f;
+static const float FILTER_DEFAULT_VINVERSE_AMNT = 255.0f;
+static const float FILTER_DEFAULT_VINVERSE_SCL = 0.25f;
+static const float FILTER_DEFAULT_VINVERSE_THR = 0.0f;
+static const bool  FILTER_DEFAULT_VINVERSE_CHROMA = true;
+static const float FILTER_DEFAULT_CHROMASHIFT_X = 0.0f;
+static const float FILTER_DEFAULT_CHROMASHIFT_Y = 0.0f;
+static const int   FILTER_DEFAULT_CHROMASHIFT_SHOW = 0;
+static const bool  FILTER_DEFAULT_CHROMASHIFT_AUTO = false;
+static const int   FILTER_DEFAULT_CHROMASHIFT_AUTO_FRAMES = 30;
+static const int   FILTER_DEFAULT_CHROMASHIFT_AUTO_MIN_PAIRS = 200;
+static const int   FILTER_DEFAULT_DEBLOCK_QP = 24;
+static const int   FILTER_DEFAULT_DEBLOCK_ALPHA = 0;
+static const int   FILTER_DEFAULT_DEBLOCK_BETA = 0;
+static const bool  FILTER_DEFAULT_DEBLOCK_CHROMA = false;
+static const int   FILTER_DEFAULT_DEBLOCK_GRID = 4;
+static const float FILTER_DEFAULT_DEFLICKER_STRENGTH = 1.0f;
+static const float FILTER_DEFAULT_DEFLICKER_DAMPING = 0.8f;
+static const float FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD = 2.0f;
+static const int   FILTER_DEFAULT_DEFLICKER_FRAMES = 30;
+static const bool  FILTER_DEFAULT_DEFLICKER_PREDICTOR = true;
+static const bool  FILTER_DEFAULT_DEFLICKER_CHROMA = false;
+
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL = true;
+static const bool   FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA = false;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMA = 1.0;
+static const double FILTER_DEFAULT_AUTOLEVELS_MIDPOINT = 0.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMAX = 1.5;
+static const double FILTER_DEFAULT_AUTOLEVELS_GAMMIN = -1.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_RADIUS = 7;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH = 20;
+static const int    FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH = 12;
+static const double FILTER_DEFAULT_AUTOLEVELS_SC2_PERC = 33.33;
+static const double FILTER_DEFAULT_AUTOLEVELS_IGNORE = 1.0 / 512.0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_BORDER = 0;
+static const int    FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE = 100;
+static const int    FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO = -1;
+static const float FILTER_DEFAULT_STAB_STRENGTH = 1.0f;
+static const float FILTER_DEFAULT_STAB_DAMPING = 0.9f;
+static const float FILTER_DEFAULT_STAB_TRUST_THRESHOLD = 0.3f;
+static const float FILTER_DEFAULT_STAB_MAX_SHIFT = 32.0f;
+enum VppStabBorder {
+    VPP_STAB_BORDER_BLACK  = 0,
+    VPP_STAB_BORDER_CLAMP  = 1,
+    VPP_STAB_BORDER_MIRROR = 2,
+};
+static const int FILTER_DEFAULT_STAB_BORDER = VPP_STAB_BORDER_BLACK;
+static const int   FILTER_DEFAULT_COLORFIX_MODE = 0;
+static const int   FILTER_DEFAULT_COLORFIX_SPACE = 0;
+static const int   FILTER_DEFAULT_COLORFIX_MATRIX = 0;
+static const int   FILTER_DEFAULT_COLORFIX_WHITE = 255;
+static const int   FILTER_DEFAULT_COLORFIX_BLACK = 0;
+static const int   FILTER_DEFAULT_COLORFIX_FRAMES = 30;
+static const float FILTER_DEFAULT_COLORFIX_STRENGTH = 1.0f;
+static const float FILTER_DEFAULT_COLORFIX_VARIANCE_THRESHOLD = 2.0f;
+static const int   FILTER_DEFAULT_COLORFIX_TEMPERATURE = 0;
+static const int   FILTER_MIN_COLORFIX_TEMPERATURE = 2500;
+static const int   FILTER_MAX_COLORFIX_TEMPERATURE = 15000;
+static const int   FILTER_REF_COLORFIX_TEMPERATURE = 6500;
+
+static const float FILTER_DEFAULT_DEHALO_RX = 2.0f;
+static const float FILTER_DEFAULT_DEHALO_RY = 2.0f;
+static const float FILTER_DEFAULT_DEHALO_DARKSTR = 1.0f;
+static const float FILTER_DEFAULT_DEHALO_BRIGHTSTR = 0.0f;
+static const float FILTER_DEFAULT_FINEDEHALO_BRIGHTSTR = 1.0f;
+static const int   FILTER_DEFAULT_DEHALO_LOWSENS = 50;
+static const int   FILTER_DEFAULT_DEHALO_HIGHSENS = 50;
+static const float FILTER_DEFAULT_DEHALO_SS = 1.5f;
+static const int   FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO = -1;
+static const int   FILTER_DEFAULT_FINEDEHALO_SEARCH_RADIUS = 1;
+static const int   FILTER_DEFAULT_FINEDEHALO_THMI = 80;
+static const int   FILTER_DEFAULT_FINEDEHALO_THMA = 128;
+static const int   FILTER_DEFAULT_FINEDEHALO_THLIMI = 50;
+static const int   FILTER_DEFAULT_FINEDEHALO_THLIMA = 100;
+static const int   FILTER_DEFAULT_FINEDEHALO_SHOWMASK = 0;
+static const bool  FILTER_DEFAULT_FINEDEHALO_EXCL = true;
+static const float FILTER_DEFAULT_FINEDEHALO_EDGEPROC = 0.0f;
+static const TCHAR *FILTER_DEFAULT_FINEDEHALO_EDGE = _T("prewitt");
+
+enum VppDehaloMode {
+    VPP_DEHALO_MODE_LEGACY,
+    VPP_DEHALO_MODE_ALPHA,
+};
+
+const CX_DESC list_vpp_dehalo_mode[] = {
+    { _T("legacy"), VPP_DEHALO_MODE_LEGACY },
+    { _T("alpha"),  VPP_DEHALO_MODE_ALPHA  },
+    { NULL, 0 }
+};
+static const int   FILTER_DEFAULT_HQDERING_MRAD = 1;
+static const int   FILTER_DEFAULT_HQDERING_MTHR = 10;
+static const float FILTER_DEFAULT_HQDERING_SIGMA = 1.5f;
+static const bool  FILTER_DEFAULT_HQDERING_SHOWMASK = false;
+static const bool  FILTER_DEFAULT_HQDERING_PROTECT = true;
+static const TCHAR *FILTER_DEFAULT_HQDERING_EDGE = _T("log");
 
 static const float FILTER_DEFAULT_WARPSHARP_THRESHOLD = 128.0f;
 static const int   FILTER_DEFAULT_WARPSHARP_BLUR = 2;
 static const int   FILTER_DEFAULT_WARPSHARP_TYPE = 0;
 static const float FILTER_DEFAULT_WARPSHARP_DEPTH = 16.0f;
 static const int   FILTER_DEFAULT_WARPSHARP_CHROMA = 0;
+static const float FILTER_DEFAULT_WARPSHARP_DEPTH_MIN = 1.0e9f;
+static const float FILTER_DEFAULT_WARPSHARP_DEPTH_MAX = 1.0e9f;
+static const float FILTER_DEFAULT_WARPSHARP_EDGE_THR = 192.0f;
+static const float FILTER_DEFAULT_WARPSHARP_GAMMA = 1.0f;
+
+static const float FILTER_DEFAULT_DETAILSHARPEN_Z = 4.0f;
+static const float FILTER_DEFAULT_DETAILSHARPEN_SSTR = 1.5f;
+static const float FILTER_DEFAULT_DETAILSHARPEN_POWER = 4.0f;
+static const float FILTER_DEFAULT_DETAILSHARPEN_LDMP = 1.0f;
+static const int   FILTER_DEFAULT_DETAILSHARPEN_MODE = 1;
+static const bool  FILTER_DEFAULT_DETAILSHARPEN_MED = false;
 
 static const int   FILTER_DEFAULT_DEBAND_RANGE = 15;
 static const int   FILTER_DEFAULT_DEBAND_THRE_Y = 15;
@@ -488,16 +835,22 @@ const CX_DESC list_vpp_denoise[] = {
     { _T("knn"),     1 },
     { _T("nlmeans"), 9 },
     { _T("pmd"),     2 },
+    { _T("hqdn3d"), 13 },
     { _T("denoise-dct"), 8 },
     { _T("smooth"),  3 },
     { _T("fft3d"), 10 },
     { _T("convolution3d"),  5 },
+#if ENABLE_VPP_FILTER_MSMOOTH
+    { _T("msmooth"), 11 },
+#endif
+#if ENABLE_VPP_FILTER_DEGRAIN
+    { _T("degrain"), 12 },
+#endif
 #if ENCODER_VCEENC
     { _T("preprocess"), 4 },
 #endif
 #if ENCODER_NVENC
     { _T("nvvfx-denoise"), 6 },
-    { _T("nvvfx-artifact-reduction"), 7 },
 #endif
     { NULL, 0 }
 };
@@ -510,6 +863,12 @@ const CX_DESC list_vpp_detail_enahance[] = {
     { _T("unsharp"),    1 },
     { _T("edgelevel"),  2 },
     { _T("warpsharp"),  3 },
+#if ENABLE_VPP_FILTER_MSHARPEN
+    { _T("msharpen"),   5 },
+#endif
+#if ENCODER_QSV
+    { _T("cas"),        6 },
+#endif
     { NULL, 0 }
 };
 
@@ -526,14 +885,22 @@ enum HDR2SDRToneMap {
     HDR2SDR_MOBIUS,
     HDR2SDR_REINHARD,
     HDR2SDR_BT2390,
+    HDR2SDR_BT2446A,
+    HDR2SDR_BT2446A_PREVIEW,
 };
 
+static inline bool hdr2sdr_is_bt2446a(HDR2SDRToneMap tonemap) {
+    return tonemap == HDR2SDR_BT2446A || tonemap == HDR2SDR_BT2446A_PREVIEW;
+}
+
 const CX_DESC list_vpp_hdr2sdr[] = {
-    { _T("none"),     HDR2SDR_DISABLED },
-    { _T("hable"),    HDR2SDR_HABLE },
-    { _T("mobius"),   HDR2SDR_MOBIUS },
-    { _T("reinhard"), HDR2SDR_REINHARD },
-    { _T("bt2390"),   HDR2SDR_BT2390 },
+    { _T("none"),             HDR2SDR_DISABLED },
+    { _T("hable"),            HDR2SDR_HABLE },
+    { _T("mobius"),           HDR2SDR_MOBIUS },
+    { _T("reinhard"),         HDR2SDR_REINHARD },
+    { _T("bt2390"),           HDR2SDR_BT2390 },
+    { _T("bt2446a"),          HDR2SDR_BT2446A },
+    { _T("bt2446a-preview"),  HDR2SDR_BT2446A_PREVIEW },
     { NULL, 0 }
 };
 
@@ -559,6 +926,22 @@ enum RGY_VPP_RESIZE_ALGO {
     RGY_VPP_RESIZE_LANCZOS2,
     RGY_VPP_RESIZE_LANCZOS3,
     RGY_VPP_RESIZE_LANCZOS4,
+    RGY_VPP_RESIZE_LANCZOS5,
+    RGY_VPP_RESIZE_LANCZOS6,
+    RGY_VPP_RESIZE_LANCZOS7,
+    RGY_VPP_RESIZE_LANCZOS8,
+    RGY_VPP_RESIZE_MITCHELL,
+    RGY_VPP_RESIZE_CATMULL_ROM,
+    RGY_VPP_RESIZE_HERMITE,
+    RGY_VPP_RESIZE_GAUSS,
+    RGY_VPP_RESIZE_FSR1,
+    RGY_VPP_RESIZE_NIS,
+    RGY_VPP_RESIZE_JINC36,
+    RGY_VPP_RESIZE_JINC64,
+    RGY_VPP_RESIZE_JINC144,
+    RGY_VPP_RESIZE_JINC256,
+    RGY_VPP_RESIZE_AREA,
+    RGY_VPP_RESIZE_DPID,
     RGY_VPP_RESIZE_OPENCL_CUDA_MAX,
 #if ENCODER_QSV
     RGY_VPP_RESIZE_MFX_NEAREST_NEIGHBOR,
@@ -579,10 +962,6 @@ enum RGY_VPP_RESIZE_ALGO {
     RGY_VPP_RESIZE_NPPI_INTER_LANCZOS3_ADVANCED,       /**<  Generic Lanczos filtering with order 3. */
     RGY_VPP_RESIZE_NPPI_SMOOTH_EDGE, /**<  Smooth edge filtering. */
     RGY_VPP_RESIZE_NPPI_MAX,
-#endif
-#if (ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO)) || CUFILTERS || CLFILTERS_AUF
-    RGY_VPP_RESIZE_NVVFX_SUPER_RES,
-    RGY_VPP_RESIZE_NVVFX_MAX,
 #endif
 #if (ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO)) || CUFILTERS || CLFILTERS_AUF
     RGY_VPP_RESIZE_NGX_VSR,
@@ -645,7 +1024,6 @@ enum RGY_VPP_RESIZE_TYPE {
     RGY_VPP_RESIZE_TYPE_NPPI,
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
-    RGY_VPP_RESIZE_TYPE_NVVFX,
     RGY_VPP_RESIZE_TYPE_NGX,
 #endif
 #if ((ENCODER_NVENC || ENCODER_QSV || ENCODER_VCEENC) && (ENABLE_VPP_FILTER_LIBPLACEBO || FOR_AUO)) || CUFILTERS || CLFILTERS_AUF
@@ -674,15 +1052,6 @@ static bool isQSVMFXResizeFiter(const RGY_VPP_RESIZE_ALGO interp) {
 static bool isNppResizeFiter(const RGY_VPP_RESIZE_ALGO interp) {
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
     return getVppResizeType(interp) == RGY_VPP_RESIZE_TYPE_NPPI;
-#else
-    UNREFERENCED_PARAMETER(interp);
-    return false;
-#endif
-}
-
-static bool isNvvfxResizeFiter(const RGY_VPP_RESIZE_ALGO interp) {
-#if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
-    return getVppResizeType(interp) == RGY_VPP_RESIZE_TYPE_NVVFX;
 #else
     UNREFERENCED_PARAMETER(interp);
     return false;
@@ -729,6 +1098,22 @@ const CX_DESC list_vpp_resize[] = {
     { _T("lanczos2"), RGY_VPP_RESIZE_LANCZOS2 },
     { _T("lanczos3"), RGY_VPP_RESIZE_LANCZOS3 },
     { _T("lanczos4"), RGY_VPP_RESIZE_LANCZOS4 },
+    { _T("lanczos5"),    RGY_VPP_RESIZE_LANCZOS5 },
+    { _T("lanczos6"),    RGY_VPP_RESIZE_LANCZOS6 },
+    { _T("lanczos7"),    RGY_VPP_RESIZE_LANCZOS7 },
+    { _T("lanczos8"),    RGY_VPP_RESIZE_LANCZOS8 },
+    { _T("mitchell"),    RGY_VPP_RESIZE_MITCHELL },
+    { _T("catmull-rom"), RGY_VPP_RESIZE_CATMULL_ROM },
+    { _T("hermite"),     RGY_VPP_RESIZE_HERMITE },
+    { _T("gauss"),    RGY_VPP_RESIZE_GAUSS },
+    { _T("fsr1"),     RGY_VPP_RESIZE_FSR1 },
+    { _T("nis"),      RGY_VPP_RESIZE_NIS },
+    { _T("jinc36"),   RGY_VPP_RESIZE_JINC36 },
+    { _T("jinc64"),   RGY_VPP_RESIZE_JINC64 },
+    { _T("jinc144"),  RGY_VPP_RESIZE_JINC144 },
+    { _T("jinc256"),  RGY_VPP_RESIZE_JINC256 },
+    { _T("area"),     RGY_VPP_RESIZE_AREA },
+    { _T("dpid"),     RGY_VPP_RESIZE_DPID },
 #if ENCODER_QSV
   #if !FOR_AUO
     { _T("bilinear"), RGY_VPP_RESIZE_MFX_BILINEAR },
@@ -753,7 +1138,6 @@ const CX_DESC list_vpp_resize[] = {
     //{ _T("smooth_edge"),   RGY_VPP_RESIZE_NPPI_SMOOTH_EDGE },
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
-    { _T("nvvfx-superres"),  RGY_VPP_RESIZE_NVVFX_SUPER_RES },
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
     { _T("ngx-vsr"),      RGY_VPP_RESIZE_NGX_VSR },
@@ -815,6 +1199,22 @@ const CX_DESC list_vpp_resize_help[] = {
     { _T("lanczos2"), RGY_VPP_RESIZE_LANCZOS2 },
     { _T("lanczos3"), RGY_VPP_RESIZE_LANCZOS3 },
     { _T("lanczos4"), RGY_VPP_RESIZE_LANCZOS4 },
+    { _T("lanczos5"),    RGY_VPP_RESIZE_LANCZOS5 },
+    { _T("lanczos6"),    RGY_VPP_RESIZE_LANCZOS6 },
+    { _T("lanczos7"),    RGY_VPP_RESIZE_LANCZOS7 },
+    { _T("lanczos8"),    RGY_VPP_RESIZE_LANCZOS8 },
+    { _T("mitchell"),    RGY_VPP_RESIZE_MITCHELL },
+    { _T("catmull-rom"), RGY_VPP_RESIZE_CATMULL_ROM },
+    { _T("hermite"),     RGY_VPP_RESIZE_HERMITE },
+    { _T("gauss"),    RGY_VPP_RESIZE_GAUSS },
+    { _T("fsr1"),     RGY_VPP_RESIZE_FSR1 },
+    { _T("nis"),      RGY_VPP_RESIZE_NIS },
+    { _T("jinc36"),   RGY_VPP_RESIZE_JINC36 },
+    { _T("jinc64"),   RGY_VPP_RESIZE_JINC64 },
+    { _T("jinc144"),  RGY_VPP_RESIZE_JINC144 },
+    { _T("jinc256"),  RGY_VPP_RESIZE_JINC256 },
+    { _T("area"),     RGY_VPP_RESIZE_AREA },
+    { _T("dpid"),     RGY_VPP_RESIZE_DPID },
 #if ENCODER_QSV
     { _T("bilinear"), RGY_VPP_RESIZE_MFX_BILINEAR },
     { _T("advanced"), RGY_VPP_RESIZE_MFX_ADVANCED },
@@ -835,7 +1235,6 @@ const CX_DESC list_vpp_resize_help[] = {
     //{ _T("smooth_edge"),   RGY_VPP_RESIZE_NPPI_SMOOTH_EDGE },
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
-    { _T("nvvfx-superres"),  RGY_VPP_RESIZE_NVVFX_SUPER_RES },
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
     { _T("ngx-vsr"),      RGY_VPP_RESIZE_NGX_VSR },
@@ -886,8 +1285,92 @@ const CX_DESC list_vpp_resize_help[] = {
 };
 
 static const char *paramsResizeLibPlacebo[] = { "algo", "pl-radius", "pl-clamp", "pl-taper", "pl-blur", "pl-antiring"/*, "pl-cplace"*/ };
-static const char *paramsResizeNVEnc[] = { "superres-mode", "superres-strength", "vsr-quality" };
+static const char *paramsResizeNVEnc[] = { "superres-mode", "superres-strength", "vsr-quality", "vsr-strength" };
 static const char *paramsResizeQSVEnc[] = { "superres-mode", "superres-algo" };
+static const char *paramsResizeFsr1[] = { "sharpness" };
+static const char *paramsResizeNis[]      = { "cascade", "sharpness", "hdr", "opt" };
+static const char *paramsResizeBicubic[]  = { "b", "c" };
+static const char *paramsResizeDpid[]     = { "dpid_lambda" };
+
+static const float FILTER_DEFAULT_RESIZE_FSR1_SHARPNESS = 0.5f;
+
+static const float FILTER_DEFAULT_RESIZE_DPID_LAMBDA = 1.0f;
+static const float FILTER_MIN_RESIZE_DPID_LAMBDA = 0.0f;
+static const float FILTER_MAX_RESIZE_DPID_LAMBDA = 4.0f;
+
+struct VppResizeDpid {
+    float lambda; // 大きいほど周囲と異なる画素を強く残す
+
+    VppResizeDpid();
+    bool operator==(const VppResizeDpid &x) const;
+    bool operator!=(const VppResizeDpid &x) const;
+    tstring print() const;
+};
+
+struct VppResizeFsr1 {
+    float sharpness;
+
+    VppResizeFsr1();
+    bool operator==(const VppResizeFsr1 &x) const;
+    bool operator!=(const VppResizeFsr1 &x) const;
+    tstring print() const;
+};
+
+static const float FILTER_DEFAULT_RESIZE_BICUBIC_B = 0.0f;
+static const float FILTER_DEFAULT_RESIZE_BICUBIC_C = 0.6f;
+
+struct VppResizeBicubic {
+    float b;
+    float c;
+
+    VppResizeBicubic();
+    bool operator==(const VppResizeBicubic &x) const;
+    bool operator!=(const VppResizeBicubic &x) const;
+    tstring print() const;
+};
+
+static const float FILTER_DEFAULT_RESIZE_NIS_SHARPNESS = 0.5f;
+
+enum RGY_NIS_CASCADE  { RGY_NIS_CASCADE_AUTO, RGY_NIS_CASCADE_ON, RGY_NIS_CASCADE_OFF };
+enum RGY_NIS_HDR_MODE { RGY_NIS_HDR_AUTO, RGY_NIS_HDR_SDR, RGY_NIS_HDR_PQ };
+enum RGY_NIS_OPT {
+    RGY_NIS_OPT_DEFAULT,
+    RGY_NIS_OPT_FAST,
+};
+
+static const int FILTER_DEFAULT_RESIZE_NIS_CASCADE = RGY_NIS_CASCADE_AUTO;
+static const int FILTER_DEFAULT_RESIZE_NIS_HDR     = RGY_NIS_HDR_AUTO;
+static const int FILTER_DEFAULT_RESIZE_NIS_OPT     = RGY_NIS_OPT_DEFAULT;
+
+const CX_DESC list_vpp_resize_nis_cascade[] = {
+    { _T("auto"), RGY_NIS_CASCADE_AUTO },
+    { _T("on"),   RGY_NIS_CASCADE_ON },
+    { _T("off"),  RGY_NIS_CASCADE_OFF },
+    { NULL, 0 }
+};
+const CX_DESC list_vpp_resize_nis_hdr[] = {
+    { _T("auto"), RGY_NIS_HDR_AUTO },
+    { _T("sdr"),  RGY_NIS_HDR_SDR },
+    { _T("pq"),   RGY_NIS_HDR_PQ },
+    { NULL, 0 }
+};
+const CX_DESC list_vpp_resize_nis_opt[] = {
+    { _T("default"), RGY_NIS_OPT_DEFAULT },
+    { _T("fast"),    RGY_NIS_OPT_FAST },
+    { NULL, 0 }
+};
+
+struct VppResizeNis {
+    int   cascade;
+    float sharpness;
+    int   hdrMode;
+    int   opt;
+
+    VppResizeNis();
+    bool operator==(const VppResizeNis &x) const;
+    bool operator!=(const VppResizeNis &x) const;
+    tstring print() const;
+};
 
 const CX_DESC list_vpp_resize_res_mode[] = {
     { _T("normal"),   (int)RGYResizeResMode::Normal },
@@ -928,24 +1411,21 @@ const CX_DESC list_vpp_denoise_dct_step[] = {
 };
 
 enum VppNnediField {
-    VPP_NNEDI_FIELD_UNKNOWN = 0,
-    VPP_NNEDI_FIELD_BOB_AUTO,
-    VPP_NNEDI_FIELD_USE_AUTO,
-    VPP_NNEDI_FIELD_USE_TOP,
-    VPP_NNEDI_FIELD_USE_BOTTOM,
-    VPP_NNEDI_FIELD_BOB_TOP_BOTTOM,
-    VPP_NNEDI_FIELD_BOB_BOTTOM_TOP,
-
-    VPP_NNEDI_FIELD_MAX,
+    VPP_NNEDI_FIELD_BOB = -2,
+    VPP_NNEDI_FIELD_AUTO = -1,
+    VPP_NNEDI_FIELD_BOTTOM = 0,
+    VPP_NNEDI_FIELD_TOP = 1,
+    VPP_NNEDI_FIELD_BOB_BOTTOM = 2,
+    VPP_NNEDI_FIELD_BOB_TOP = 3,
 };
 
 const CX_DESC list_vpp_nnedi_field[] = {
-    { _T("bob"),     VPP_NNEDI_FIELD_BOB_AUTO },
-    { _T("auto"),    VPP_NNEDI_FIELD_USE_AUTO },
-    { _T("top"),     VPP_NNEDI_FIELD_USE_TOP },
-    { _T("bottom"),  VPP_NNEDI_FIELD_USE_BOTTOM },
-    { _T("bob_tff"), VPP_NNEDI_FIELD_BOB_TOP_BOTTOM },
-    { _T("bob_bff"), VPP_NNEDI_FIELD_BOB_BOTTOM_TOP },
+    { _T("bob"),        VPP_NNEDI_FIELD_BOB },
+    { _T("auto"),       VPP_NNEDI_FIELD_AUTO },
+    { _T("top"),        VPP_NNEDI_FIELD_TOP },
+    { _T("bottom"),     VPP_NNEDI_FIELD_BOTTOM },
+    { _T("bob_tff"),    VPP_NNEDI_FIELD_BOB_TOP },
+    { _T("bob_bff"),    VPP_NNEDI_FIELD_BOB_BOTTOM },
     { NULL, 0 }
 };
 
@@ -994,50 +1474,6 @@ enum VppNnediQuality {
 const CX_DESC list_vpp_nnedi_quality[] = {
     { _T("fast"), VPP_NNEDI_QUALITY_FAST },
     { _T("slow"), VPP_NNEDI_QUALITY_SLOW },
-    { NULL, 0 }
-};
-
-enum VppNnediPreScreen : uint32_t {
-    VPP_NNEDI_PRE_SCREEN_NONE            = 0x00,
-    VPP_NNEDI_PRE_SCREEN_ORIGINAL        = 0x01,
-    VPP_NNEDI_PRE_SCREEN_NEW             = 0x02,
-    VPP_NNEDI_PRE_SCREEN_MODE            = 0x07,
-    VPP_NNEDI_PRE_SCREEN_BLOCK           = 0x10,
-    VPP_NNEDI_PRE_SCREEN_ONLY            = 0x20,
-    VPP_NNEDI_PRE_SCREEN_ORIGINAL_BLOCK  = VPP_NNEDI_PRE_SCREEN_ORIGINAL | VPP_NNEDI_PRE_SCREEN_BLOCK,
-    VPP_NNEDI_PRE_SCREEN_NEW_BLOCK       = VPP_NNEDI_PRE_SCREEN_NEW      | VPP_NNEDI_PRE_SCREEN_BLOCK,
-    VPP_NNEDI_PRE_SCREEN_ORIGINAL_ONLY   = VPP_NNEDI_PRE_SCREEN_ORIGINAL | VPP_NNEDI_PRE_SCREEN_ONLY,
-    VPP_NNEDI_PRE_SCREEN_NEW_ONLY        = VPP_NNEDI_PRE_SCREEN_NEW      | VPP_NNEDI_PRE_SCREEN_ONLY,
-
-    VPP_NNEDI_PRE_SCREEN_MAX,
-};
-
-static VppNnediPreScreen operator|(VppNnediPreScreen a, VppNnediPreScreen b) {
-    return (VppNnediPreScreen)((uint32_t)a | (uint32_t)b);
-}
-
-static VppNnediPreScreen operator|=(VppNnediPreScreen& a, VppNnediPreScreen b) {
-    a = a | b;
-    return a;
-}
-
-static VppNnediPreScreen operator&(VppNnediPreScreen a, VppNnediPreScreen b) {
-    return (VppNnediPreScreen)((uint32_t)a & (uint32_t)b);
-}
-
-static VppNnediPreScreen operator&=(VppNnediPreScreen& a, VppNnediPreScreen b) {
-    a = (VppNnediPreScreen)((uint32_t)a & (uint32_t)b);
-    return a;
-}
-
-const CX_DESC list_vpp_nnedi_pre_screen[] = {
-    { _T("none"),           VPP_NNEDI_PRE_SCREEN_NONE },
-    { _T("original"),       VPP_NNEDI_PRE_SCREEN_ORIGINAL },
-    { _T("new"),            VPP_NNEDI_PRE_SCREEN_NEW },
-    { _T("original_block"), VPP_NNEDI_PRE_SCREEN_ORIGINAL_BLOCK },
-    { _T("new_block"),      VPP_NNEDI_PRE_SCREEN_NEW_BLOCK },
-    { _T("original_only"),  VPP_NNEDI_PRE_SCREEN_ORIGINAL_ONLY },
-    { _T("new_only"),       VPP_NNEDI_PRE_SCREEN_NEW_ONLY },
     { NULL, 0 }
 };
 
@@ -1185,6 +1621,7 @@ struct VppLibplaceboDeband {
 };
 
 enum class VppLibplaceboColorsystem {
+    // libplaceboの列挙値はAPIで変わるため、この並びを同期させず変換関数を通す。
     UNKNOWN,
     BT_601,
     BT_709,
@@ -1197,6 +1634,8 @@ enum class VppLibplaceboColorsystem {
     YCGCO,
     RGB,
     XYZ,
+    YCGCO_RE,
+    YCGCO_RO,
     COUNT
 };
 
@@ -1226,6 +1665,8 @@ const CX_DESC list_vpp_libplacebo_colorsystem[] = {
     { _T("ycgco"),       (int)VppLibplaceboColorsystem::YCGCO },
     { _T("rgb"),         (int)VppLibplaceboColorsystem::RGB },
     { _T("xyz"),         (int)VppLibplaceboColorsystem::XYZ },
+    { _T("ycgco-re"),    (int)VppLibplaceboColorsystem::YCGCO_RE },
+    { _T("ycgco-ro"),    (int)VppLibplaceboColorsystem::YCGCO_RO },
     { NULL, 0 }
 };
 
@@ -1412,7 +1853,7 @@ enum class VppLibplaceboToneMappingTransfer {
     HLG,
     VLog,
     SLog1,
-    SLog2,  
+    SLog2,
 };
 
 const CX_DESC list_vpp_libplacebo_tone_mapping_transfer[] = {
@@ -1534,6 +1975,7 @@ struct VppLibplaceboShader {
     int width;
     int height;
     std::vector<std::pair<tstring, tstring>> params;
+    std::vector<std::pair<tstring, tstring>> custom_params;
     VppLibplaceboInputCSP csp;
     RGY_VPP_RESIZE_ALGO resize_algo;
     VppLibplaceboColorsystem colorsystem;
@@ -1835,6 +2277,324 @@ struct VppYadif {
     tstring print() const;
 };
 
+enum class VppBwdifMode {
+    Frame,  // same-rate output: 1 output frame per input
+    Bob,    // double-rate output: 2 output frames per input
+};
+
+const CX_DESC list_vpp_bwdif_mode[] = {
+    { _T("frame"),  (int)VppBwdifMode::Frame },
+    { _T("bob"),    (int)VppBwdifMode::Bob   },
+    { NULL, 0 }
+};
+
+enum class VppBwdifOrder {
+    Auto = -1,
+    BFF = 0,
+    TFF = 1
+};
+
+const CX_DESC list_vpp_bwdif_order[] = {
+    { _T("auto"),   (int)VppBwdifOrder::Auto },
+    { _T("tff"),    (int)VppBwdifOrder::TFF  },
+    { _T("bff"),    (int)VppBwdifOrder::BFF  },
+    { NULL, 0 }
+};
+
+enum class VppBwdifDeint {
+    All,         // deinterlace every frame
+    Interlaced,  // only frames with RGY_PICSTRUCT_INTERLACED; progressive passes through
+};
+
+struct VppBwdif {
+    bool enable;
+    VppBwdifMode mode;    // Frame = same-rate (1 out/in); Bob = double-rate (2 out/in)
+    VppBwdifOrder order;  // Auto = from input picstruct
+    float thr;            // noise threshold, 0.0..100.0 (% of value range); motion <= thr -> temporal avg
+    VppBwdifDeint deint;  // gate: All (default) or Interlaced only
+    bool log;             // enable per-frame TSV log
+    tstring logPath;      // file path; empty = log to stdout via AddMessage DEBUG
+
+    bool isbob() const { return mode == VppBwdifMode::Bob; }
+
+    VppBwdif();
+    bool operator==(const VppBwdif &x) const;
+    bool operator!=(const VppBwdif &x) const;
+    tstring print() const;
+};
+
+enum class VppRtgmcBobOrder {
+    Auto = -1,
+    BFF = 0,
+    TFF = 1
+};
+
+const CX_DESC list_vpp_rtgmc_bob_order[] = {
+    { _T("auto"),   (int)VppRtgmcBobOrder::Auto },
+    { _T("tff"),    (int)VppRtgmcBobOrder::TFF  },
+    { _T("bff"),    (int)VppRtgmcBobOrder::BFF  },
+    { NULL, 0 }
+};
+
+enum class VppRtgmcPreset {
+    Placebo = 0,
+    VerySlow,
+    Slower,
+    Slow,
+    Medium,
+    Fast,
+    Faster,
+    VeryFast,
+    SuperFast,
+    UltraFast,
+    Draft,
+};
+
+const CX_DESC list_vpp_rtgmc_preset[] = {
+    { _T("slower"),     (int)VppRtgmcPreset::Slower    },
+    { _T("slow"),       (int)VppRtgmcPreset::Slow      },
+    { _T("medium"),     (int)VppRtgmcPreset::Medium    },
+    { _T("fast"),       (int)VppRtgmcPreset::Fast      },
+    { _T("faster"),     (int)VppRtgmcPreset::Faster    },
+    { _T("veryfast"),   (int)VppRtgmcPreset::VeryFast  },
+    { _T("superfast"),  (int)VppRtgmcPreset::SuperFast },
+    { _T("ultrafast"),  (int)VppRtgmcPreset::UltraFast },
+    { _T("draft"),      (int)VppRtgmcPreset::Draft     },
+    { NULL, 0 }
+};
+
+enum class VppRtgmcTuning {
+    None = 0,
+    DVSD,
+    DVHD,
+};
+
+const CX_DESC list_vpp_rtgmc_tuning[] = {
+    { _T("none"),  (int)VppRtgmcTuning::None },
+    { _T("dv-sd"), (int)VppRtgmcTuning::DVSD },
+    { _T("dv-hd"), (int)VppRtgmcTuning::DVHD },
+    { NULL, 0 }
+};
+
+struct VppRtgmcBob {
+    bool enable;
+    VppRtgmcBobOrder order;
+
+    VppRtgmcBob();
+    bool operator==(const VppRtgmcBob& x) const;
+    bool operator!=(const VppRtgmcBob& x) const;
+    tstring print() const;
+};
+
+struct VppRtgmcSearchPrefilter {
+    bool enable;
+    int tr0;
+    int rep0Thin;
+    int rep0Pad;
+    int searchRefine;
+    bool tvRange;
+    bool chromaMotion;
+    tstring dumpY4m;
+    tstring dumpStage;
+    int dumpMaxFrames;
+
+    VppRtgmcSearchPrefilter();
+    bool operator==(const VppRtgmcSearchPrefilter& x) const;
+    bool operator!=(const VppRtgmcSearchPrefilter& x) const;
+    tstring print() const;
+};
+
+enum class VppRtgmcNoiseDenoiser {
+    NLMeans,
+    FFT3D,
+};
+
+const CX_DESC list_vpp_rtgmc_noise_denoiser[] = {
+    { _T("nlmeans"),     (int)VppRtgmcNoiseDenoiser::NLMeans     },
+    { _T("fft3d"),       (int)VppRtgmcNoiseDenoiser::FFT3D       },
+    { NULL, 0 }
+};
+
+enum class VppRtgmcNoiseDeint {
+    None,
+    Bob,
+    Generate,
+};
+
+const CX_DESC list_vpp_rtgmc_noise_deint[] = {
+    { _T("none"),     (int)VppRtgmcNoiseDeint::None     },
+    { _T("bob"),      (int)VppRtgmcNoiseDeint::Bob      },
+    { _T("generate"), (int)VppRtgmcNoiseDeint::Generate },
+    { NULL, 0 }
+};
+
+struct VppRtgmcNoise {
+    int noiseProcess;
+    float ezDenoise;
+    float ezKeepGrain;
+    VppRtgmcNoiseDenoiser denoiser;
+    VppRtgmcNoiseDeint noiseDeint;
+    float sigma;
+    bool chromaNoise;
+    bool denoiseMC;
+    int noiseTR;
+    float grainRestore;
+    float noiseRestore;
+
+    VppRtgmcNoise();
+    bool operator==(const VppRtgmcNoise& x) const;
+    bool operator!=(const VppRtgmcNoise& x) const;
+    tstring print() const;
+};
+
+enum class VppRtgmcEdiMode {
+    Passthrough = 0,
+    Bob = 1,
+    BobChromaMerge = Bob,
+    Yadif = 2,
+    cYadif = 3,
+    TDeint = 4,
+    RepYadif = 5,
+    RepcYadif = 6,
+    NNEDI3 = 7,
+};
+
+enum class VppRtgmcChromaEdiMode {
+    None = 0,
+    NNEDI3 = 1,
+};
+
+const CX_DESC list_vpp_rtgmc_edi_mode[] = {
+    { _T("passthrough"),      (int)VppRtgmcEdiMode::Passthrough     },
+    { _T("bob"),              (int)VppRtgmcEdiMode::Bob             },
+    { _T("yadif"),            (int)VppRtgmcEdiMode::Yadif           },
+    { _T("cyadif"),           (int)VppRtgmcEdiMode::cYadif          },
+    { _T("repyadif"),         (int)VppRtgmcEdiMode::RepYadif        },
+    { _T("repcyadif"),        (int)VppRtgmcEdiMode::RepcYadif       },
+    { _T("nnedi3"),           (int)VppRtgmcEdiMode::NNEDI3          },
+    { NULL, 0 }
+};
+
+const CX_DESC list_vpp_rtgmc_chroma_edi_mode[] = {
+    { _T("none"),             (int)VppRtgmcChromaEdiMode::None   },
+    { _T("nnedi3"),           (int)VppRtgmcChromaEdiMode::NNEDI3 },
+    { NULL, 0 }
+};
+
+struct VppRtgmcEdi {
+    bool enable;
+    VppRtgmcEdiMode mode;
+    VppRtgmcChromaEdiMode chromaEdi;
+    int nnsize;
+    int nneurons;
+    int ediqual;
+
+    VppRtgmcEdi();
+    bool operator==(const VppRtgmcEdi& x) const;
+    bool operator!=(const VppRtgmcEdi& x) const;
+    tstring print() const;
+};
+
+struct VppRtgmcRetouch {
+    bool enable;
+    float sharpness;
+    float limit;
+    int smode;
+    int slmode;
+    int slrad;
+    int sovs;
+    float svthin;
+    int sbb;
+    bool precise;
+    int tr1;
+    int tr2;
+
+    VppRtgmcRetouch();
+    bool operator==(const VppRtgmcRetouch& x) const;
+    bool operator!=(const VppRtgmcRetouch& x) const;
+    tstring print() const;
+};
+
+enum class VppRtgmcShimmerRepairStage {
+    Rep1 = 0,
+    Rep2 = 1,
+};
+
+const CX_DESC list_vpp_rtgmc_shimmer_repair_stage[] = {
+    { _T("rep1"), (int)VppRtgmcShimmerRepairStage::Rep1 },
+    { _T("rep2"), (int)VppRtgmcShimmerRepairStage::Rep2 },
+    { NULL, 0 }
+};
+
+struct VppRtgmcShimmerRepair {
+    bool enable;
+    VppRtgmcShimmerRepairStage stage;
+    int repThin;
+    int repPad;
+    bool repChroma;
+
+    VppRtgmcShimmerRepair();
+    bool operator==(const VppRtgmcShimmerRepair& x) const;
+    bool operator!=(const VppRtgmcShimmerRepair& x) const;
+    tstring print() const;
+};
+
+enum class VppRtgmcPrimitiveOp {
+    Copy = 0,
+    MakeDiff,
+    AddDiff,
+    AddWeightedDiff,
+    RemoveGrain,
+    Repair,
+    Merge,
+    GaussResize,
+    VerticalMin5,
+    VerticalMax5,
+    LogicMin,
+    LogicMax,
+};
+
+const CX_DESC list_vpp_rtgmc_primitive_op[] = {
+    { _T("copy"),        (int)VppRtgmcPrimitiveOp::Copy },
+    { _T("makediff"),    (int)VppRtgmcPrimitiveOp::MakeDiff },
+    { _T("adddiff"),     (int)VppRtgmcPrimitiveOp::AddDiff },
+    { _T("addweighteddiff"), (int)VppRtgmcPrimitiveOp::AddWeightedDiff },
+    { _T("removegrain"), (int)VppRtgmcPrimitiveOp::RemoveGrain },
+    { _T("repair"),      (int)VppRtgmcPrimitiveOp::Repair },
+    { _T("merge"),       (int)VppRtgmcPrimitiveOp::Merge },
+    { _T("gaussresize"), (int)VppRtgmcPrimitiveOp::GaussResize },
+    { _T("verticalmin5"), (int)VppRtgmcPrimitiveOp::VerticalMin5 },
+    { _T("verticalmax5"), (int)VppRtgmcPrimitiveOp::VerticalMax5 },
+    { _T("logicmin"),    (int)VppRtgmcPrimitiveOp::LogicMin },
+    { _T("logicmax"),    (int)VppRtgmcPrimitiveOp::LogicMax },
+    { NULL, 0 }
+};
+
+enum class VppRtgmcPrimitiveRef {
+    Disabled = 0,
+    RemoveGrain20,
+};
+
+const CX_DESC list_vpp_rtgmc_primitive_ref[] = {
+    { _T("none"),          (int)VppRtgmcPrimitiveRef::Disabled },
+    { _T("removegrain20"), (int)VppRtgmcPrimitiveRef::RemoveGrain20 },
+    { NULL, 0 }
+};
+
+struct VppRtgmcPrimitive {
+    bool enable;
+    VppRtgmcPrimitiveOp op;
+    VppRtgmcPrimitiveRef ref;
+    int mode;
+    float weight;
+    bool chroma;
+
+    VppRtgmcPrimitive();
+    bool operator==(const VppRtgmcPrimitive& x) const;
+    bool operator!=(const VppRtgmcPrimitive& x) const;
+    tstring print() const;
+};
+
 struct VppDecomb {
     bool enable;
     bool full;
@@ -1849,20 +2609,32 @@ struct VppDecomb {
 };
 
 struct VppNnedi {
-    bool              enable;
-    VppNnediField     field;
-    int               nns;
-    VppNnediNSize     nsize;
-    VppNnediQuality   quality;
-    VppFpPrecision precision;
-    VppNnediPreScreen pre_screen;
+    bool enable;
+    std::array<bool, 3> planes; //Y, U, V
+    VppNnediField field;
+    VppNnediNSize nsize;
+    int nns;
+    VppNnediQuality quality;
+    int prescreen;
     VppNnediErrorType errortype;
-    tstring           weightfile;
+    int clamp;
+    bool doubleHeight;
+    tstring weightfile;
 
-    bool isbob();
     VppNnedi();
-    bool operator==(const VppNnedi &x) const;
-    bool operator!=(const VppNnedi &x) const;
+    bool operator==(const VppNnedi& x) const;
+    bool operator!=(const VppNnedi& x) const;
+    tstring print() const;
+};
+
+struct VppNnediUpscale {
+    bool enable;
+    VppNnedi nnedi;
+    bool shiftCubic;
+
+    VppNnediUpscale();
+    bool operator==(const VppNnediUpscale& x) const;
+    bool operator!=(const VppNnediUpscale& x) const;
     tstring print() const;
 };
 
@@ -1904,9 +2676,78 @@ struct VppDecimate {
     tstring print() const;
 };
 
+struct VppIvtc {
+    bool enable;
+    int tff;              // -1=auto, 0=BFF, 1=TFF
+    int guide;            // 0=min-combing, 1=2-way + combed-override, 2=PAL 2:2
+    int post;             // 0=off, 2=adaptive per-pixel vertical blend
+    int cycle;            // -1=auto, 0=off, 2..16 (5 = NTSC 3:2, 2 = PAL 2:2)
+    int drop;             // 1 supported
+    float combThresh;     // 0..1 per-pixel combing threshold
+    float cleanFrac;      // 0..1 fraction of frame pixels allowed combed while still "clean"
+    int dthresh;          // per-pixel deinterlace threshold (0..255 on 8-bit; scaled to bit depth).
+                          //   Only missing-field pixels whose |cur - (cur[iy-1]+cur[iy+1])/2|
+                          //   exceeds dthresh get replaced by the BWDIF / SP-cubic reconstruction;
+                          //   clean pixels pass through unchanged. 0 disables the gate (legacy behaviour).
+    bool chroma;          // include U+V planes in match-quality scoring (luma-only by default).
+                          //   chromaBlend = (scoreU + scoreV) >> 2 added to luma score.
+    int back;             // 0 = always test P; 1 = only test P when current appears combed
+    int y0;               // exclusion band: inclusive top row (0 = no band)
+    int y1;               // exclusion band: inclusive bottom row (0 = no band)
+    int nt;               // match-metric noise tolerance, 0..255 on the 8-bit scale (scaled to bit depth)
+    int cthresh;          // per-pixel comb threshold used in match scoring, 0..255 on the 8-bit scale
+    int combPel;          // combed pixels per 32x8 block before the block counts as combed (1..256)
+    float scThresh;       // scene-change threshold as fraction of max SAD (0 = adaptive, legacy)
+    int cadenceLock;      // 5-frame cadence tracker + pattern-predicted match override.
+                          //   -1 = auto (enable when guide >= 1), 0 = off, 1 = on.
+                          //   Auto-mode fires when guide mode is active because
+                          //   the tracker only produces useful predictions when
+                          //   a pulldown pattern is present (guide=1 NTSC 3:2 or
+                          //   guide=2 PAL 2:2). Default -1 (auto).
+    int gthresh;          // 0..100 percentage: tolerance for cadence-predicted match override.
+                          //   Predicted match wins over argmin only if |predicted_score -
+                          //   argmin_score| / predicted_score < gthresh%. Default 10.
+                          //   0 disables override (cadence is diagnostic-only).
+    int expand;           // RFF-based internal expansion (DGDecode-equivalent).
+                          //   -1 = auto (enable when guide>=1 && inputBPulldownDetected),
+                          //   0  = off (default behaviour, 24fps coded in → 24fps out),
+                          //   1  = on (expand 4 coded → 5 ring entries per 3:2 cycle,
+                          //            force cycle=5 drop=1 decimation internally;
+                          //            external baseFps unchanged).
+                          //   Algorithm: follows DGDecode vfapidec.cpp:682-709.
+                          //   After current coded frame is pushed to the ring, if it
+                          //   carried RFF, an additional "display frame" is synthesised
+                          //   by overlaying the previous coded frame's complementary
+                          //   field (CopyBot for TFF, CopyTop for BFF — stride*2 blit).
+    int mixed;            // RFF/progressive + interlaced mixed mode.
+                          //   0 = off, 1 = on. When enabled, RFF frames are
+                          //   field-reconstructed and interlaced sections are IVTC'd.
+    int vthresh;          // post-assembly combing veto threshold (TFM vmetric analogue,
+                          //   Telecide.cpp:376-397). Layered ON TOP of the picstruct-class
+                          //   applyBlend gate (mislabeled/unknownCombed/progressiveCombed/
+                          //   strongMatch): if the gate says "blend" but the chosen
+                          //   candidate's post-assembly cComb < vthresh, blend is vetoed.
+                          //   Because scoreCandidates already measures cComb on assembled
+                          //   field pairs (see rgy_filter_ivtc.cl pix_match), chosenCombScore
+                          //   IS the post-assembly metric — no separate re-scoring needed.
+                          //   Default 50 — deliberately below combThreshProg (65) so the
+                          //   veto only removes clearly-clean frames that slipped through
+                          //   the strongMatch branch, never frames caught by the cComb-
+                          //   gated branches. 0 disables the veto.
+    float hysteresis;     // 0..1 bias against match-type flipping between frames
+    bool log;
+    tstring logPath;
+
+    VppIvtc();
+    bool operator==(const VppIvtc &x) const;
+    bool operator!=(const VppIvtc &x) const;
+    tstring print() const;
+};
+
 struct VppMpdecimate {
     bool enable;
     int lo, hi, max;
+    int keep; //連続してsimilarなフレームをこの数まで保持してからドロップを開始する
     float frac;
     bool log;
 
@@ -1955,6 +2796,7 @@ struct VppConvolution3d {
 struct VppKnn {
     bool  enable;
     int   radius;
+    int   d;      // 時間方向半径 (0 = 空間方向のみ、1-2 = 重み付け窓に前後フレームを含める)
     float strength;
     float lerpC;
     float weight_threshold;
@@ -1999,8 +2841,11 @@ struct VppNLMeans {
     int   patchSize;
     int   searchSize;
     float h;
+    int   d;
+    int   searchSizeT;
     VppNLMeansFP16Opt fp16;
     bool sharedMem;
+    bool processChroma;
 
     VppNLMeans();
     bool operator==(const VppNLMeans &x) const;
@@ -2018,6 +2863,33 @@ struct VppPmd {
     VppPmd();
     bool operator==(const VppPmd &x) const;
     bool operator!=(const VppPmd &x) const;
+    tstring print() const;
+};
+
+struct VppDenoiseBm3d {
+    bool  enable;
+    float sigma;
+    int   block_step;
+    int   group_size;
+    int   bm_range;
+    int   radius;
+    bool  chroma;
+    VppDenoiseBm3d();
+    bool operator==(const VppDenoiseBm3d &x) const;
+    bool operator!=(const VppDenoiseBm3d &x) const;
+    tstring print() const;
+};
+
+struct VppHqdn3d {
+    bool enable;
+    float luma_spatial;
+    float chroma_spatial;
+    float luma_temporal;
+    float chroma_temporal;
+
+    VppHqdn3d();
+    bool operator==(const VppHqdn3d &x) const;
+    bool operator!=(const VppHqdn3d &x) const;
     tstring print() const;
 };
 
@@ -2040,6 +2912,9 @@ struct VppSmooth {
 struct VppDenoiseDct {
     bool enable;
     float sigma;
+    float sigma2; // threshold for mid-high frequency DCT bins (0 = follow sigma)
+    float sigma3; // threshold for mid-low frequency DCT bins  (0 = follow sigma)
+    float sigma4; // threshold for the lowest frequency DCT bins (0 = follow sigma)
     int step;
     int block_size;
     VppDenoiseDct();
@@ -2059,6 +2934,9 @@ const CX_DESC list_vpp_fft3d_block_size[] = {
 struct VppDenoiseFFT3D {
     bool enable;
     float sigma;
+    float sigma2; // noise level for mid-high frequencies (0 = follow sigma)
+    float sigma3; // noise level for mid-low frequencies  (0 = follow sigma)
+    float sigma4; // noise level for lowest frequencies    (0 = follow sigma)
     float amount;
     int block_size;
     float overlap;
@@ -2066,6 +2944,14 @@ struct VppDenoiseFFT3D {
     int method;
     int temporal;
     int tbsize; // 0 = derive from `temporal` (legacy: 0->1, 1->3). Explicit 1/3/5 overrides.
+    int bt; // temporal radius 1..4 (0 = follow 'temporal': 0->bt1 spatial, 1->bt3 prev+cur+next); -1 = sharpen/degrid only
+    float sharpen;  // sharpening strength (0 = off, ~0.3 - 1.0)
+    float scutoff;  // sharpening cutoff frequency, relative to max (0 - 1)
+    float svr;      // sharpening vertical ratio (0 = no vertical sharpening, 1 = isotropic)
+    float smin;     // minimum limit (noise margin) for sharpening
+    float smax;     // maximum limit (oversharpening margin) for sharpening
+    float degrid;   // grid artifact compensation strength (0 = off, 1.0 = full)
+    bool signorm;   // normalise sigma/smin/smax to real noise-power units (sigma = noise level, like the original FFT3DFilter)
     VppFpPrecision precision;
     std::vector<std::pair<float, float>> sigma_curve; // (normalized_freq, sigma) pairs; empty -> use scalar sigma. dfttest-style slocation.
     bool sigma_curve_dfttest; // true when given as slocation=: dfttest units/mapping (power, per-dimension product)
@@ -2073,8 +2959,8 @@ struct VppDenoiseFFT3D {
     bool operator==(const VppDenoiseFFT3D &x) const;
     bool operator!=(const VppDenoiseFFT3D &x) const;
     tstring print() const;
-    // Effective temporal window size (1, 3, or 5). Derived from tbsize/temporal.
-    int effectiveTbsize() const { return (tbsize > 0) ? tbsize : (temporal ? 3 : 1); }
+    // Effective temporal window size (1 - 5). Explicit tbsize wins over bt, then temporal.
+    int effectiveTbsize() const { return (tbsize > 0) ? tbsize : (bt != 0) ? ((bt > 0) ? bt : 1) : (temporal ? 3 : 1); }
 };
 
 struct VppBSeam {
@@ -2105,10 +2991,202 @@ struct VppSMDegrain {
     tstring print() const;
 };
 
+enum class VppDegrainMode {
+    Source,
+    Analyze,
+    MotionBack,
+    MotionForw,
+    MotionBack2,
+    MotionForw2,
+    Degrain,
+    MV,
+    SAD,
+};
+
+const CX_DESC list_vpp_degrain_mode[] = {
+    { _T("source"),      (int)VppDegrainMode::Source      },
+    { _T("analyze"),     (int)VppDegrainMode::Analyze     },
+    { _T("compb"),       (int)VppDegrainMode::MotionBack  },
+    { _T("compf"),       (int)VppDegrainMode::MotionForw  },
+    { _T("compb2"),      (int)VppDegrainMode::MotionBack2 },
+    { _T("compf2"),      (int)VppDegrainMode::MotionForw2 },
+    { _T("degrain"),     (int)VppDegrainMode::Degrain     },
+    { _T("mv"),          (int)VppDegrainMode::MV          },
+    { _T("sad"),         (int)VppDegrainMode::SAD         },
+    { NULL, 0 }
+};
+
+static const auto FILTER_DEFAULT_DEGRAIN_MODE = VppDegrainMode::Degrain;
+
+enum class VppDegrainPreset {
+    Custom,
+    Auto,
+};
+
+const CX_DESC list_vpp_degrain_preset[] = {
+    { _T("custom"), (int)VppDegrainPreset::Custom },
+    { _T("auto"),   (int)VppDegrainPreset::Auto   },
+    { NULL, 0 }
+};
+
+enum class VppDegrainStage {
+    Auto,
+    TR1,
+    TR2,
+};
+
+const CX_DESC list_vpp_degrain_stage[] = {
+    { _T("auto"), (int)VppDegrainStage::Auto },
+    { _T("tr1"),  (int)VppDegrainStage::TR1  },
+    { _T("tr2"),  (int)VppDegrainStage::TR2  },
+    { NULL, 0 }
+};
+
+struct VppDegrain {
+    bool enable;
+    VppDegrainPreset preset;
+    VppDegrainMode mode;
+    VppDegrainStage stage;
+    int blksize;
+    int search;
+    int thsad;
+    int thscd1;
+    int thscd2;
+    int pel;
+    int levels;
+    int overlap;
+    int delta;
+    int tr0;
+    int rep0;
+    int searchRefine;
+    int subpelInterp;
+    int searchParam;
+    int pelSearch;
+    int searchEarlySad;
+    int spatialEarlySad;
+    bool trueMotion;
+    int lambda;
+    int lsad;
+    int pnew;
+    int plevel;
+    bool globalMotion;
+    int dct;
+    int useFlag;
+    int thsadc;
+    bool chroma;
+    int binomial;
+    bool tvRange;
+    int mvSpatialRefine;
+
+    VppDegrain();
+    bool operator==(const VppDegrain &x) const;
+    bool operator!=(const VppDegrain &x) const;
+    tstring print() const;
+};
+
+struct VppRtgmc {
+    bool enable;
+    VppRtgmcPreset preset;
+    VppRtgmcTuning tuning;
+    bool border;
+    int lossless;
+    int inputType;
+    float progSADMask;
+    float progSADMaskGamma;
+    int mvSpatialRefine;
+    int sourceMatch;
+    int matchTR1;
+    int matchTR2;
+    float matchEnhance;
+    VppRtgmcBob bob;
+    VppRtgmcSearchPrefilter searchPrefilter;
+    VppDegrain analyze;
+    VppRtgmcNoise noise;
+    VppRtgmcEdi edi;
+    VppRtgmcEdi matchEdi;
+    VppDegrain tr1;
+    VppRtgmcShimmerRepair rep1;
+    VppRtgmcRetouch retouch;
+    VppDegrain tr2;
+    VppRtgmcShimmerRepair rep2;
+
+    VppRtgmc();
+    bool operator==(const VppRtgmc& x) const;
+    bool operator!=(const VppRtgmc& x) const;
+    tstring print() const;
+};
+
+void apply_vpp_rtgmc_preset(VppRtgmc& rtgmc, VppRtgmcPreset preset, VppRtgmcTuning tuning);
+int get_vpp_rtgmc_search_early_sad(VppRtgmcPreset preset);
+
+enum class VppKfmMode {
+    VFR,
+    P60,
+    P24,
+};
+const CX_DESC list_vpp_kfm_mode[] = {
+    { _T("vfr"),   (int)VppKfmMode::VFR },
+    { _T("60"),    (int)VppKfmMode::P60 },
+    { _T("24"),    (int)VppKfmMode::P24 },
+    { nullptr, 0 }
+};
+
+enum class VppKfmTiming {
+    Realtime,
+    RealtimePlus,
+    Strict,
+};
+const CX_DESC list_vpp_kfm_timing[] = {
+    { _T("realtime"),  (int)VppKfmTiming::Realtime },
+    { _T("realtime+"), (int)VppKfmTiming::RealtimePlus },
+    { _T("strict"),    (int)VppKfmTiming::Strict },
+    { nullptr, 0 }
+};
+
+enum class VppKfmDebugStage {
+    None,
+    SwitchFlag,
+    ContainsCombe,
+    CombeMask,
+};
+const CX_DESC list_vpp_kfm_debug_stage[] = {
+    { _T("none"),           (int)VppKfmDebugStage::None },
+    { _T("switch-flag"),    (int)VppKfmDebugStage::SwitchFlag },
+    { _T("switch-flag-min"), (int)VppKfmDebugStage::SwitchFlag },
+    { _T("contains-combe"), (int)VppKfmDebugStage::ContainsCombe },
+    { _T("combe-mask"),     (int)VppKfmDebugStage::CombeMask },
+    { _T("combe-mask-min"), (int)VppKfmDebugStage::CombeMask },
+    { nullptr, 0 }
+};
+
+struct VppKfm {
+    bool enable;
+    VppKfmMode mode;
+    VppRtgmcPreset preset;
+    VppKfmTiming timing;
+    int pastCycles;
+    float thswitch;
+    bool ucf;
+    bool nr;
+    bool is120;
+    bool rff;
+    bool debug;
+    VppKfmDebugStage debugStage;
+    tstring timecode;
+    int searchEarlySadOverride;
+    int spatialEarlySadOverride;
+
+    VppKfm();
+    bool operator==(const VppKfm& x) const;
+    bool operator!=(const VppKfm& x) const;
+    tstring print() const;
+};
+
 struct VppMsmooth {
     bool  enable;
     int   strength;
     float threshold;
+    float threshold_c;
     bool  highq;
     bool  mask;
 
@@ -2151,6 +3229,163 @@ struct VppUnsharp {
     tstring print() const;
 };
 
+enum class VppVinverseMode {
+    Vinverse = 0,
+    Vinverse2,
+};
+
+const CX_DESC list_vpp_vinverse_mode[] = {
+    { _T("vinverse"),  (int)VppVinverseMode::Vinverse  },
+    { _T("vinverse2"), (int)VppVinverseMode::Vinverse2 },
+    { NULL, 0 }
+};
+
+struct VppVinverse {
+    bool enable;
+    VppVinverseMode mode;
+    float sstr;
+    float amnt;
+    float scl;
+    float thr;
+    bool chroma;
+
+    VppVinverse();
+    bool operator==(const VppVinverse &x) const;
+    bool operator!=(const VppVinverse &x) const;
+    tstring print() const;
+};
+
+struct VppChromaShift {
+    bool  enable;
+    float x;
+    float y;
+    int   show;
+    bool  auto_detect;
+    int   auto_frames;
+    int   auto_min_pairs;
+
+    VppChromaShift();
+    bool operator==(const VppChromaShift &x) const;
+    bool operator!=(const VppChromaShift &x) const;
+    tstring print() const;
+};
+
+struct VppDeblock {
+    bool enable;
+    int  qp;
+    int  alpha;
+    int  beta;
+    bool chroma;
+    // フィルタを適用するブロック境界の間隔。H.264/AVCは4、MPEG-2/MPEG-4 Part 2は8。
+    int  grid;
+
+    VppDeblock();
+    bool operator==(const VppDeblock &x) const;
+    bool operator!=(const VppDeblock &x) const;
+    tstring print() const;
+};
+
+struct VppDeflicker {
+    bool  enable;
+    float strength;
+    float damping;
+    float scene_threshold;
+    int   frames;
+    bool  predictor;
+    bool  chroma;
+
+    VppDeflicker();
+    bool operator==(const VppDeflicker &x) const;
+    bool operator!=(const VppDeflicker &x) const;
+    tstring print() const;
+};
+
+struct VppAutoLevels {
+    bool enable;
+    bool autolevel;
+    bool autogamma;
+    double gamma;
+    double midpoint;
+    double gammax;
+    double gammin;
+    int radius;
+    int scene_thresh;
+    int sc2_thresh;
+    double sc2_perc;
+    double ignore_low;
+    double ignore_high;
+    int border;
+    int border_l;
+    int border_r;
+    int border_t;
+    int border_b;
+    int min_range;
+    int input_low;
+    int input_high;
+    int output_low;
+    int output_high;
+
+    VppAutoLevels();
+    bool operator==(const VppAutoLevels &x) const;
+    bool operator!=(const VppAutoLevels &x) const;
+    tstring print() const;
+};
+
+struct VppStab {
+    bool  enable;
+    float strength;
+    float damping;
+    float trust_threshold;
+    float max_shift;
+    int   border;
+
+    VppStab();
+    bool operator==(const VppStab &x) const;
+    bool operator!=(const VppStab &x) const;
+    tstring print() const;
+};
+
+enum VppColorFixMode {
+    VPP_COLORFIX_MODE_MANUAL = 0,
+    VPP_COLORFIX_MODE_AUTO,
+    VPP_COLORFIX_MODE_GRAY,
+};
+
+enum VppColorFixSpace {
+    VPP_COLORFIX_SPACE_AUTO = 0,
+    VPP_COLORFIX_SPACE_RGB,
+    VPP_COLORFIX_SPACE_YUV,
+};
+
+enum VppColorFixMatrix {
+    VPP_COLORFIX_MATRIX_AUTO = 0,
+    VPP_COLORFIX_MATRIX_BT601,
+    VPP_COLORFIX_MATRIX_BT709,
+    VPP_COLORFIX_MATRIX_BT2020,
+};
+
+struct VppColorFix {
+    bool  enable;
+    int   mode;
+    int   space;
+    int   matrix;
+    int   whiteR;
+    int   whiteG;
+    int   whiteB;
+    int   blackR;
+    int   blackG;
+    int   blackB;
+    int   frames;
+    float strength;
+    float varianceThreshold;
+    int   temperature;   // 撮影光源の色温度（K）、0で無効
+
+    VppColorFix();
+    bool operator==(const VppColorFix &x) const;
+    bool operator!=(const VppColorFix &x) const;
+    tstring print() const;
+};
+
 struct VppEdgelevel {
     bool  enable;
     float strength;
@@ -2164,10 +3399,82 @@ struct VppEdgelevel {
     tstring print() const;
 };
 
+struct VppDehalo {
+    bool enable;
+    VppDehaloMode mode;
+    float rx;
+    float ry;
+    float darkstr;
+    float brightstr;
+    int lowsens;
+    int highsens;
+    float ss;
+    int searchRade;
+    int searchRadi;
+
+    VppDehalo();
+    bool operator==(const VppDehalo& x) const;
+    bool operator!=(const VppDehalo& x) const;
+    tstring print() const;
+};
+
+struct VppFineDehalo {
+    bool enable;
+    VppDehaloMode mode;
+    float rx;
+    float ry;
+    float darkstr;
+    float brightstr;
+    int lowsens;
+    int highsens;
+    float ss;
+    int searchRade;
+    int searchRadi;
+    int thmi;
+    int thma;
+    int thlimi;
+    int thlima;
+    int showmask;
+    bool excl;
+    float edgeproc;
+    tstring edge;
+
+    VppFineDehalo();
+    bool operator==(const VppFineDehalo& x) const;
+    bool operator!=(const VppFineDehalo& x) const;
+    tstring print() const;
+};
+
+struct VppDering {
+    bool enable;
+    int mrad;
+    int mthr;
+    float sigma;
+    bool showmask;
+    bool protect;
+    tstring edge;
+    int thr;      //LimitFilter形式の変化量制限 (8bitスケール, 0=無効=従来動作)
+    float elast;  //thrの弾性減衰幅 (1.0 - 3.0)
+    int darkthr;  //暗くなる方向の個別制限 (-1=thrに追従)
+    int minp;     //エッジ芯のinpand回数 (リングマスクから除外, 0=従来動作)
+    int msmooth;  //リングマスクの3x3平滑化回数 (0=従来動作)
+    int drrep;    //ブラー結果の修復: 0=無効, 1=3x3min/maxへクランプ
+    int sharp;    //コントラシャープ: 0=無効, 1-3=強度 (ブラーで失われた線を安全な範囲で戻す)
+    std::array<bool, 3> planes; //Y, U, V (default: Yのみ = 従来動作)
+
+    VppDering();
+    bool operator==(const VppDering& x) const;
+    bool operator!=(const VppDering& x) const;
+    tstring print() const;
+};
+
 struct VppMsharpen {
     bool  enable;
     float strength;
     float threshold;
+    float slope;
+    float luma_limit;
+    float block_protect;
     bool  highq;
     bool  mask;
 
@@ -2184,10 +3491,361 @@ struct VppWarpsharp {
     int type;
     float depth;
     int chroma;
+    float depth_min;
+    float depth_max;
+    float edge_thr;
+    float gamma;
 
     VppWarpsharp();
     bool operator==(const VppWarpsharp& x) const;
     bool operator!=(const VppWarpsharp& x) const;
+    tstring print() const;
+};
+
+struct VppDetailSharpen {
+    bool  enable;
+    float z;
+    float sstr;
+    float power;
+    float ldmp;
+    int   mode;
+    bool  med;
+
+    VppDetailSharpen();
+    bool operator==(const VppDetailSharpen &x) const;
+    bool operator!=(const VppDetailSharpen &x) const;
+    tstring print() const;
+};
+
+struct VppCas {
+    bool enable;
+    float sharpness;
+    bool chroma; //色差プレーンにも適用する (default: false = 従来のluma-only)
+    bool hdr;
+
+    VppCas();
+    bool operator==(const VppCas& x) const;
+    bool operator!=(const VppCas& x) const;
+    tstring print() const;
+};
+
+struct VppMaa {
+    bool enable;
+    float ss;       // supersample factor; 1.0..4.0
+    int aa;         // luma AA strength; 0..255
+    int aac;        // chroma AA strength; 0..255 (only used when chroma=true)
+    bool mask;      // edge mask gate
+    int mthresh;    // edge threshold; 1..255 (only used when mask=true)
+    bool chroma;    // process chroma planes
+    int show;       // debug overlay 0..2
+    tstring edge;   // edge operator
+
+    VppMaa();
+    bool operator==(const VppMaa &x) const;
+    bool operator!=(const VppMaa &x) const;
+    tstring print() const;
+};
+
+enum class VppDescaleKernel {
+    Bilinear,
+    Bicubic,
+    Spline16,
+    Spline36,
+    Spline64,
+    Lanczos2,
+    Lanczos3,
+    Lanczos4,
+    Auto,
+};
+
+enum class VppDescaleBorder {
+    Mirror,
+    Zero,
+    Repeat,
+};
+
+const CX_DESC list_vpp_descale_kernel[] = {
+    { _T("bilinear"), (int)VppDescaleKernel::Bilinear },
+    { _T("bicubic"),  (int)VppDescaleKernel::Bicubic  },
+    { _T("spline16"), (int)VppDescaleKernel::Spline16 },
+    { _T("spline36"), (int)VppDescaleKernel::Spline36 },
+    { _T("spline64"), (int)VppDescaleKernel::Spline64 },
+    { _T("lanczos2"), (int)VppDescaleKernel::Lanczos2 },
+    { _T("lanczos3"), (int)VppDescaleKernel::Lanczos3 },
+    { _T("lanczos4"), (int)VppDescaleKernel::Lanczos4 },
+    { _T("auto"),     (int)VppDescaleKernel::Auto     },
+    { NULL, 0 }
+};
+
+const CX_DESC list_vpp_descale_border[] = {
+    { _T("mirror"), (int)VppDescaleBorder::Mirror },
+    { _T("zero"),   (int)VppDescaleBorder::Zero   },
+    { _T("repeat"), (int)VppDescaleBorder::Repeat },
+    { NULL, 0 }
+};
+
+struct VppDescale {
+    bool enable;
+    VppDescaleKernel kernel;
+    int width;
+    int height;
+    float b;
+    float c;
+    float src_left;
+    float src_top;
+    float src_width;  //0=無効: 元の実効幅 (小数可, アナモルフィック/非整数ネイティブ寸法用)
+    float src_height; //0=無効: 元の実効高さ
+    VppDescaleBorder border;
+    bool autoDetect;
+    int search_min;
+    int search_max;
+    int search_step;
+    int detect_frames;
+    bool show_scores;
+
+    VppDescale();
+    bool operator==(const VppDescale &x) const;
+    bool operator!=(const VppDescale &x) const;
+    tstring print() const;
+};
+
+enum class VppAnime4kMode {
+    Original  = 0,
+    Deblur    = 1,
+    DarkenHQ  = 2,
+    ThinHQ    = 3,
+    DogSharpen = 7,
+    Dog        = 8,
+    Dtd        = 9,
+};
+
+enum class VppAnime4kChromaResize {
+    Spline36 = 0,
+    Bilinear = 1,
+    Bicubic  = 2,
+    Lanczos3 = 3,
+    Joint    = 4,
+};
+
+const CX_DESC list_vpp_anime4k_mode[] = {
+    { _T("ani4k_original"),    (int)VppAnime4kMode::Original   },
+    { _T("ani4k_deblur"),      (int)VppAnime4kMode::Deblur     },
+    { _T("ani4k_darken_hq"),   (int)VppAnime4kMode::DarkenHQ   },
+    { _T("ani4k_thin_hq"),     (int)VppAnime4kMode::ThinHQ     },
+    { _T("ani4k_dog_sharpen"), (int)VppAnime4kMode::DogSharpen },
+    { _T("ani4k_dog"),         (int)VppAnime4kMode::Dog        },
+    { _T("ani4k_dtd"),         (int)VppAnime4kMode::Dtd        },
+    { NULL, 0 }
+};
+
+const CX_DESC list_vpp_anime4k_chroma_resize[] = {
+    { _T("spline36"), (int)VppAnime4kChromaResize::Spline36 },
+    { _T("bilinear"), (int)VppAnime4kChromaResize::Bilinear },
+    { _T("bicubic"),  (int)VppAnime4kChromaResize::Bicubic  },
+    { _T("lanczos3"), (int)VppAnime4kChromaResize::Lanczos3 },
+    { _T("joint"),    (int)VppAnime4kChromaResize::Joint    },
+    { NULL, 0 }
+};
+
+enum class VppAnime4kDarken {
+    Off      = 0,
+    HQ       = 1,
+    Fast     = 2,
+    VeryFast = 3,
+};
+
+enum class VppAnime4kThin {
+    Off      = 0,
+    HQ       = 1,
+    Fast     = 2,
+    VeryFast = 3,
+};
+
+enum class VppAnime4kDenoise {
+    Off    = 0,
+    Mean   = 1,
+    Median = 2,
+    Mode   = 3,
+};
+
+const CX_DESC list_vpp_anime4k_darken[] = {
+    { _T("off"),      (int)VppAnime4kDarken::Off      },
+    { _T("hq"),       (int)VppAnime4kDarken::HQ       },
+    { _T("fast"),     (int)VppAnime4kDarken::Fast     },
+    { _T("veryfast"), (int)VppAnime4kDarken::VeryFast },
+    { _T("false"),    (int)VppAnime4kDarken::Off      },
+    { _T("true"),     (int)VppAnime4kDarken::HQ       },
+    { NULL, 0 }
+};
+
+const CX_DESC list_vpp_anime4k_thin[] = {
+    { _T("off"),      (int)VppAnime4kThin::Off        },
+    { _T("hq"),       (int)VppAnime4kThin::HQ         },
+    { _T("fast"),     (int)VppAnime4kThin::Fast       },
+    { _T("veryfast"), (int)VppAnime4kThin::VeryFast   },
+    { _T("false"),    (int)VppAnime4kThin::Off        },
+    { _T("true"),     (int)VppAnime4kThin::HQ         },
+    { NULL, 0 }
+};
+
+const CX_DESC list_vpp_anime4k_denoise[] = {
+    { _T("off"),    (int)VppAnime4kDenoise::Off    },
+    { _T("mean"),   (int)VppAnime4kDenoise::Mean   },
+    { _T("median"), (int)VppAnime4kDenoise::Median },
+    { _T("mode"),   (int)VppAnime4kDenoise::Mode   },
+    { _T("false"),  (int)VppAnime4kDenoise::Off    },
+    { NULL, 0 }
+};
+
+struct VppAnime4k {
+    bool enable;
+    VppAnime4kMode mode;
+    int scale;
+    float strength;
+    VppAnime4kChromaResize chromaResize;
+    bool chroma;
+    VppAnime4kDarken darken;
+    VppAnime4kThin   thin;
+    VppAnime4kDenoise denoise;
+    float denoiseIntensity;
+    float denoiseSpatial;
+    float denoiseCurve;
+    float denoiseHistReg;
+    VppAnime4kDenoise prefilterDenoise;
+    bool                 clampHighlights;
+    float                antiring;
+    int                  postResizeW;
+    int                  postResizeH;
+    RGY_VPP_RESIZE_ALGO  postResizeAlgo;
+    VppAnime4k();
+    bool operator==(const VppAnime4k &x) const;
+    bool operator!=(const VppAnime4k &x) const;
+    tstring print() const;
+};
+
+struct VppOnnx {
+    bool    enable;
+    tstring modelFile;   // path to the ONNX (or OpenVINO IR .xml) model
+    tstring device;      // OpenVINO device: "GPU.0" (default), "GPU", "CPU", "AUTO", "NPU"
+    tstring interop;     // "auto" (default), "ocl" (zero-copy shared context), "host" (readback)
+    tstring provider;
+    tstring precision;   // "auto" (default), "fp16", "fp32"
+    tstring cacheDir;    // OpenVINOのCACHE_DIR (コンパイル済みモデルのキャッシュ先, ""=無効=従来動作)
+    CspMatrix colormatrix;    // 入力側YUV->RGB変換のマトリクス。auto=SD/HDで自動判定。
+    CspMatrix colormatrixOut; // 出力側RGB->YUV変換のマトリクス。auto=入力と同じ=従来動作。
+                              // SDR->HDR等、モデルが色空間を変えるとき用 (例: bt709入力/bt2020nc出力)
+    CspColorRange colorrange; // auto=tv
+    tstring colorspace;  // 3ch models: "rgb" (default) or "ycbcr" (ArtCNN *_YCbCr / JPEG-YCbCr)
+    int     noise;       // noise sigma (0..255) fed to the conditioning channel of noise models (default 15)
+    int     frames;      // ONNX時系列窓のフレーム数（1は単一フレーム）
+    tstring maskFile;     // ユーザー提供マスク画像（2入力inpaintingモデル用）
+    int                  postResizeW;
+    int                  postResizeH;
+    RGY_VPP_RESIZE_ALGO  postResizeAlgo;
+
+    VppOnnx();
+    bool operator==(const VppOnnx &x) const;
+    bool operator!=(const VppOnnx &x) const;
+    tstring print() const;
+};
+
+struct VppRifeOV {
+    bool    enable;
+    tstring modelFile;
+    tstring device;
+    int     multi;
+    rgy_rational<int> fps; // 変換先フレームレート。未指定時はmultiを使う。
+    tstring colormatrix;
+    tstring colorrange;
+
+    VppRifeOV();
+    bool operator==(const VppRifeOV &x) const;
+    bool operator!=(const VppRifeOV &x) const;
+    tstring print() const;
+};
+
+// 公開オプションの選択を保持する。未指定は既存設定との互換性のためデインターレースとして扱う。
+enum class VppOnnxDeintOperation {
+    Unspecified,
+    Deinterlace,
+    VhsRestore,
+};
+
+enum class VppOnnxDeintMode {
+    Bob,
+    Normal,
+};
+
+// モデルごとのフィールドの与え方。チャンネル数からは判別できない
+// (DDDとDeFはどちらも9ch入力/3ch出力だが、DDDは転置したフィールド、DeFは行補間した
+//  フレームを受け取る)ため、明示的に指定する。
+enum class VppOnnxDeintArchitecture {
+    StDeint,
+    DDD,
+    VhsRestore,
+};
+
+extern const CX_DESC list_vpp_onnx_deint_mode[];
+struct VppOnnxDeint {
+    bool    enable;
+    VppOnnxDeintOperation operation;
+    tstring modelFile;
+    tstring device;
+    tstring precision;
+    VppOnnxDeintMode mode;
+    CspMatrix colormatrix;
+    CspColorRange colorrange;
+
+    VppOnnxDeint();
+    bool operator==(const VppOnnxDeint& x) const;
+    bool operator!=(const VppOnnxDeint& x) const;
+    tstring print() const;
+};
+
+
+enum class VppSoftLightMode {
+    NEUTRALIZE,
+    LIGHTNESS,
+    NEUTRALIZE_BOOST_SAT,
+    NEUTRALIZE_FULL,
+    NEUTRALIZE_BOOST,
+    BOOST,
+    SATURATION,
+};
+
+const CX_DESC list_vpp_softlight_mode[] = {
+    { _T("neutralize"),           (int)VppSoftLightMode::NEUTRALIZE },
+    { _T("lightness"),            (int)VppSoftLightMode::LIGHTNESS },
+    { _T("neutralize_boost_sat"), (int)VppSoftLightMode::NEUTRALIZE_BOOST_SAT },
+    { _T("neutralize_full"),      (int)VppSoftLightMode::NEUTRALIZE_FULL },
+    { _T("neutralize_boost"),     (int)VppSoftLightMode::NEUTRALIZE_BOOST },
+    { _T("boost"),                (int)VppSoftLightMode::BOOST },
+    { _T("saturation"),           (int)VppSoftLightMode::SATURATION },
+    { NULL, 0 }
+};
+
+enum class VppSoftLightFormula {
+    PEGTOP,
+    ILLUSIONSHU,
+    W3C,
+};
+
+const CX_DESC list_vpp_softlight_formula[] = {
+    { _T("pegtop"),      (int)VppSoftLightFormula::PEGTOP },
+    { _T("illusionshu"), (int)VppSoftLightFormula::ILLUSIONSHU },
+    { _T("w3c"),         (int)VppSoftLightFormula::W3C },
+    { NULL, 0 }
+};
+
+struct VppSoftLight {
+    bool enable;
+    VppSoftLightMode mode;
+    VppSoftLightFormula formula;
+    bool skipblack;
+
+    VppSoftLight();
+    bool operator==(const VppSoftLight& x) const;
+    bool operator!=(const VppSoftLight& x) const;
     tstring print() const;
 };
 
@@ -2209,8 +3867,12 @@ struct VppTweak {
     float contrast;   // -2.0 - 2.0 (1.0)
     float gamma;      //  0.1 - 10.0 (1.0)
     float saturation; //  0.0 - 3.0 (1.0)
+    float vibrance;   // -1.0 - 2.0 (0.0)、低彩度の色を優先して調整
     float hue;        // -180 - 180 (0.0)
     bool swapuv;
+    bool coring;      //出力をTVレンジ相当にクランプ (default false)
+    float startHue;   //hue/saturation適用範囲の開始角(度, atan2(Cr,Cb)基準) (default 0)
+    float endHue;     //hue/saturation適用範囲の終了角(度) (default 360 = 全範囲)
 
     VppTweakChannel y, cb, cr;
     VppTweakChannel r, g, b;
@@ -2234,6 +3896,55 @@ struct VppTransform {
     bool setRotate(int rotate);
     bool operator==(const VppTransform &x) const;
     bool operator!=(const VppTransform &x) const;
+    tstring print() const;
+};
+
+struct VppLensCorrection {
+    bool enable;
+    float k1;
+    float k2;
+    float cx;
+    float cy;
+    float vignette;   // 四隅の明るさ補正量。正値で周辺減光を除去し、0で無効
+
+    VppLensCorrection();
+    bool operator==(const VppLensCorrection &x) const;
+    bool operator!=(const VppLensCorrection &x) const;
+    tstring print() const;
+};
+
+enum class VppV360Proj {
+    EQUIRECT = 0,
+    FLAT = 1,
+    CUBE3X2 = 2,
+};
+
+const CX_DESC list_vpp_v360_proj[] = {
+    { _T("e"),           (int)VppV360Proj::EQUIRECT },
+    { _T("equirect"),    (int)VppV360Proj::EQUIRECT },
+    { _T("flat"),        (int)VppV360Proj::FLAT },
+    { _T("rectilinear"), (int)VppV360Proj::FLAT },
+    { _T("c3x2"),        (int)VppV360Proj::CUBE3X2 },
+    { _T("cubemap"),     (int)VppV360Proj::CUBE3X2 },
+    { _T("cube"),        (int)VppV360Proj::CUBE3X2 },
+    { NULL, 0 }
+};
+
+struct VppV360 {
+    bool enable;
+    int in_proj;
+    int out_proj;
+    float yaw;
+    float pitch;
+    float roll;
+    float in_hfov;
+    float out_hfov;
+    int w;
+    int h;
+
+    VppV360();
+    bool operator==(const VppV360 &x) const;
+    bool operator!=(const VppV360 &x) const;
     tstring print() const;
 };
 
@@ -2267,6 +3978,17 @@ const CX_DESC list_vpp_curves_preset[] = {
     { NULL, 0 }
 };
 
+enum class VppCurvesInterp {
+    SPLINE, //自然3次スプライン (従来)
+    PCHIP,  //単調エルミート (Fritsch-Carlson): 点間でオーバーシュートしない
+};
+
+const CX_DESC list_vpp_curves_interp[] = {
+    { _T("spline"), (int)VppCurvesInterp::SPLINE },
+    { _T("pchip"),  (int)VppCurvesInterp::PCHIP  },
+    { NULL, 0 }
+};
+
 struct VppCurveParams {
     tstring r, g, b, m;
 
@@ -2281,6 +4003,7 @@ struct VppCurves {
     VppCurvesPreset preset;
     VppCurveParams prm;
     tstring all;
+    VppCurvesInterp interp;
 
     VppCurves();
     bool operator==(const VppCurves &x) const;
@@ -2366,18 +4089,79 @@ struct VppFruc {
     tstring print() const;
 };
 
+enum class VppDeintCsp {
+    Input,
+    Output,
+};
+
+extern const CX_DESC list_vpp_deint_csp[];
+
+// 自己ガイド型のエッジ保持平滑化フィルタ。
+struct VppGuidedfilter {
+    bool enable;
+    int radius;
+    float eps;
+    bool chroma;
+
+    VppGuidedfilter();
+    bool operator==(const VppGuidedfilter& x) const;
+    bool operator!=(const VppGuidedfilter& x) const;
+    tstring print() const;
+};
+
+// タイル単位の局所ヒストグラム均等化フィルタ。
+struct VppClahe {
+    bool enable;
+    int tiles_x;
+    int tiles_y;
+    float slope;
+
+    VppClahe();
+    bool operator==(const VppClahe& x) const;
+    bool operator!=(const VppClahe& x) const;
+    tstring print() const;
+};
+
+// dark channel priorによる輝度プレーンの霧除去。
+struct VppDehaze {
+    bool enable;
+    int patch_radius;
+    float omega;
+    float t_floor;
+    float atm_light;
+
+    VppDehaze();
+    bool operator==(const VppDehaze& x) const;
+    bool operator!=(const VppDehaze& x) const;
+    tstring print() const;
+};
+
 struct RGYParamVpp {
     std::vector<VppType> filterOrder;
     RGY_VPP_RESIZE_ALGO resize_algo;
     RGY_VPP_RESIZE_MODE resize_mode;
+    VppDeintCsp deintCsp;
     VppLibplaceboResample resize_libplacebo;
-    VppColorspace colorspace;
+    VppResizeFsr1    resize_fsr1;
+    VppResizeDpid    resize_dpid;
+    VppResizeNis     resize_nis;
+    VppResizeBicubic resize_bicubic;
+    VppColorspace    colorspace;
     VppLibplaceboToneMapping libplacebo_tonemapping;
     VppDelogo delogo;
     VppAfs afs;
     VppNnedi nnedi;
+    VppNnediUpscale nnediUpscale;
+    VppBwdif bwdif;
+    VppRtgmc rtgmc;
+    VppRtgmcBob rtgmc_bob;
+    VppRtgmcSearchPrefilter rtgmc_search_prefilter;
+    VppRtgmcEdi rtgmc_edi;
+    VppKfm kfm;
     VppYadif yadif;
     VppDecomb decomb;
+    VppOnnxDeint onnxDeint;
+    VppIvtc ivtc;
     VppRff rff;
     VppSelectEvery selectevery;
     VppDecimate decimate;
@@ -2387,22 +4171,58 @@ struct RGYParamVpp {
     VppKnn knn;
     VppNLMeans nlmeans;
     VppPmd pmd;
+    VppHqdn3d hqdn3d;
+    VppDenoiseBm3d bm3d;
+    VppDescale descale;
+    VppAnime4k anime4k;
+    VppOnnx onnx;
+    VppRifeOV rife_ov;
+    tstring onnxModelDir;
+    bool    onnxListModels;
     VppDenoiseDct dct;
     VppSmooth smooth;
     VppDenoiseFFT3D fft3d;
     VppSMDegrain smdegrain;
     VppT2 t2;
     VppBSeam bseam;
+    VppDegrain degrain;
+    VppDegrain degrainAnalyze;
+    VppDegrain degrainTR1;
+    VppDegrain degrainTR2;
+    VppRtgmcRetouch rtgmc_retouch;
+    VppRtgmcShimmerRepair rtgmc_shimmer_repair;
+    VppRtgmcShimmerRepair rtgmc_shimmer_repairRep1;
+    VppRtgmcShimmerRepair rtgmc_shimmer_repairRep2;
+    VppRtgmcPrimitive rtgmc_primitive;
     VppMsmooth msmooth;
     std::vector<VppSubburn> subburn;
     std::vector<VppLibplaceboShader> libplacebo_shader;
     VppUnsharp unsharp;
+    VppVinverse vinverse;
+    VppChromaShift chromashift;
+    VppDeblock deblock;
+    VppDeflicker deflicker;
+    VppAutoLevels autolevels;
+    VppStab stab;
+    VppColorFix colorfix;
+    VppDehalo dehalo;
+    VppFineDehalo finedehalo;
+    VppDering dering;
+    VppGuidedfilter guidedfilter;
+    VppClahe clahe;
+    VppDehaze dehaze;
     VppEdgelevel edgelevel;
     VppMsharpen msharpen;
     VppWarpsharp warpsharp;
+    VppDetailSharpen detailsharpen;
+    VppCas cas;
+    VppMaa maa;
     VppCurves curves;
+    VppSoftLight softlight;
     VppTweak tweak;
     VppTransform transform;
+    VppLensCorrection lenscorrection;
+    VppV360 v360;
     VppDeband deband;
     VppLibplaceboDeband libplacebo_deband;
     std::vector<VppOverlay> overlay;
@@ -2423,6 +4243,8 @@ static const TCHAR *RGY_METADATA_COPY = _T("copy");
 
 static const int TRACK_SELECT_BY_LANG  = -1;
 static const int TRACK_SELECT_BY_CODEC = -2;
+static const int TRACK_SELECT_BY_LANG_EXCLUDE = -3;
+static const int TRACK_SELECT_BY_TRACK_EXCLUDE = -4;
 
 struct AudioBitrate {
     std::string channel;
@@ -2443,6 +4265,8 @@ struct AudioSelect {
                               // 0 ... 全指定
                               // TRACK_SELECT_BY_LANG  ... langによる選択
                               // TRACK_SELECT_BY_CODEC ... selectCodecによる選択
+                              // TRACK_SELECT_BY_LANG_EXCLUDE ... langによる除外
+                              // TRACK_SELECT_BY_TRACK_EXCLUDE ... excludeTrackIDsによる除外
     tstring  decCodecPrm;     //音声エンコードのデコーダのパラメータ
     tstring  encCodec;        //音声エンコードのコーデック
     tstring  encCodecPrm;     //音声エンコードのコーデックのパラメータ
@@ -2460,6 +4284,7 @@ struct AudioSelect {
     tstring  disposition;          // 指定のdisposition
     std::string lang;              // 言語選択
     std::string selectCodec;       // 対象コーデック
+    std::vector<int> excludeTrackIDs; // 除外する音声トラック番号
     std::vector<tstring> metadata;
     std::string resamplerPrm;
 
@@ -2482,6 +4307,8 @@ struct SubtitleSelect {
                          //  0 ... 全指定
                          //  TRACK_SELECT_BY_LANG ... langによる選択
                          //  TRACK_SELECT_BY_CODEC ... selectCodecによる選択
+                         //  TRACK_SELECT_BY_LANG_EXCLUDE ... langによる除外
+                         //  TRACK_SELECT_BY_TRACK_EXCLUDE ... excludeTrackIDsによる除外
     tstring encCodec;
     tstring encCodecPrm;
     tstring decCodecPrm;
@@ -2490,6 +4317,7 @@ struct SubtitleSelect {
     tstring disposition;  // 指定のdisposition
     std::string lang;         // 言語選択
     std::string selectCodec;  // 対象コーデック
+    std::vector<int> excludeTrackIDs; // 除外する字幕トラック番号
     std::vector<tstring> metadata;
 
     SubtitleSelect();
@@ -2511,10 +4339,13 @@ struct DataSelect {
                          //  0 ... 全指定
                          //  TRACK_SELECT_BY_LANG ... langによる選択
                          //  TRACK_SELECT_BY_CODEC ... selectCodecによる選択
+                         //  TRACK_SELECT_BY_LANG_EXCLUDE ... langによる除外
+                         //  TRACK_SELECT_BY_TRACK_EXCLUDE ... excludeTrackIDsによる除外
     tstring encCodec;
     tstring disposition; // 指定のdisposition
     std::string lang;    // 言語選択
     std::string selectCodec; // 対象コーデック
+    std::vector<int> excludeTrackIDs; // 除外するデータトラック番号
     std::vector<tstring> metadata;
 
     DataSelect();
@@ -2616,6 +4447,7 @@ struct RGYParamCommon {
     tstring inputFilename;        //入力ファイル名
     tstring outputFilename;       //出力ファイル名
     tstring muxOutputFormat;      //出力フォーマット
+    bool y4mTimestamp;            //y4mのFRAME行に表示時刻を出力する
     VideoVUIInfo out_vui;
     RGYOptList inputOpt; //入力オプション
     std::string maxCll;
@@ -2633,8 +4465,8 @@ struct RGYParamCommon {
     std::vector<tstring> videoMetadata;
     std::vector<tstring> formatMetadata;
     float seekRatio;               //指定された秒数分先頭を飛ばす
-    float seekSec;               //指定された秒数分先頭を飛ばす
-    float seekToSec;
+    double seekSec;              //指定された秒数分先頭を飛ばす
+    double seekToSec;
     int nSubtitleSelectCount;
     SubtitleSelect **ppSubtitleSelectList;
     std::vector<SubSource> subSource;
@@ -2683,6 +4515,7 @@ struct RGYParamCommon {
     tstring tcfileIn;
     rgy_rational<int> timebase;
     RGYHEVCBsf hevcbsf;
+    std::pair<int, int> adaptResolution;
 
     RGYVideoQualityMetric metric;
 
@@ -2743,6 +4576,7 @@ struct RGYParamParallelEnc {
     std::vector<RGYParamParallelEncPipeHandle> chunkPipeHandles; // 各チャンクの先頭のフレームID (raw読み込み時に使用)
     RGYParamParallelEncCache cacheMode;
     bool delayChildSync; // 親-子間のデータやり取りを少し遅らせる
+    bool forceLargeMemoryFilters; // GPUメモリ使用量が大きいフィルタでの並列数制限を無効化する
     RGYParallelEncSendData *sendData; // 並列処理時に親-子間のデータやり取り用
     RGYParamParallelEnc();
     bool operator==(const RGYParamParallelEnc &x) const;
@@ -2786,6 +4620,7 @@ struct RGYParamControl {
     int64_t perfMonitorSelect;
     int64_t perfMonitorSelectMatplot;
     int     perfMonitorInterval;
+    tstring pythonPath;              // --python <path>: perf monitor / cl_perf report generation 用 Python 実行ファイルパス
     uint32_t parentProcessID;
     bool lowLatency;
     bool fallbackBitdepth;
@@ -2798,6 +4633,12 @@ struct RGYParamControl {
     bool enableOpenCL;
     RGYParamInitVulkan enableVulkan;
     int openclBuildThreads;
+    int openclTaskThreads;
+    tstring clPerfDumpDir;          // --cl-perf-dump <dir>: OpenCL kernel perf dump 先ディレクトリ (空=無効)
+    double  clPerfTimelineSec;      // --cl-perf-timeline [=<sec>]: timeline 収集の時間窓 (秒)。0 = 無効、負値 = 無制限
+    tstring clPerfDisasmTool;       // --cl-perf-disasm-tool <auto|ocloc|rga|none>
+    tstring clPerfOclocPath;        // --ocloc-path <path>: cl_perf aggregate に渡す ocloc 実行ファイルパス
+    tstring clPerfRgaPath;          // --rga-path <path>: cl_perf aggregate に渡す RGA 実行ファイルパス
     RGYParamAvoidIdleClock avoidIdleClock;
     bool processMonitorDevUsage;
     bool processMonitorDevUsageReset;

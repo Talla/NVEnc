@@ -284,7 +284,7 @@ __global__ void kernel_fft(
 
 template<typename Type, int bit_depth, typename TypeComplex, int BLOCK_SIZE, int DENOISE_BLOCK_SIZE_X>
 RGY_ERR denoise_fft(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2,
-    const float *ptrBlockWindow, cudaStream_t stream) {
+    const float *ptrBlockWindow, const bool processChroma, cudaStream_t stream) {
     {
         auto block_count = getBlockCount(pInputFrame->width, pInputFrame->height, BLOCK_SIZE, ov1, ov2);
         const auto planeInputY = getPlane(pInputFrame, RGY_PLANE_Y);
@@ -311,6 +311,9 @@ RGY_ERR denoise_fft(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame,
         const auto planeInputV = getPlane(pInputFrame, RGY_PLANE_V);
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
+        if (!processChroma) {
+            return RGY_ERR_NONE;
+        }
         if (planeOutputU.pitch[0] != planeOutputV.pitch[0]) {
             return RGY_ERR_UNKNOWN;
         }
@@ -335,49 +338,63 @@ RGY_ERR denoise_fft(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame,
 
 template<typename TypeComplex, int BLOCK_SIZE, int temporalCurrentIdx, int temporalCount>
 __device__ complex<TypeComplex> temporal_filter(
-    const complex<TypeComplex> *ptrSrcA,
-    const complex<TypeComplex> *ptrSrcB,
-    const complex<TypeComplex> *ptrSrcC,
-    const complex<TypeComplex> *ptrSrcD,
-    const complex<TypeComplex> *ptrSrcE,
+    const complex<TypeComplex> srcA,
+    const complex<TypeComplex> srcB,
+    const complex<TypeComplex> srcC,
+    const complex<TypeComplex> srcD,
+    const complex<TypeComplex> srcE,
     const float sigma, const float limit, const int filterMethod,
+    const float wsharpen, const float sminSq, const float smaxSq,
     const float *sigmaTable, const int bin_x, const int bin_y) {
     static_assert(1 <= temporalCount && temporalCount <= 5, "temporalCount must be 1 to 5.");
     static_assert(0 <= temporalCurrentIdx && temporalCurrentIdx < temporalCount, "temporalCurrentIdx must be 0 to temporalCount.");
     complex<TypeComplex> work[temporalCount];
-    work[0] = ptrSrcA[0];
-    if (temporalCount >= 2) { work[1] = ptrSrcB[0]; }
-    if (temporalCount >= 3) { work[2] = ptrSrcC[0]; }
-    if (temporalCount >= 4) { work[3] = ptrSrcD[0]; }
-    if (temporalCount >= 5) { work[4] = ptrSrcE[0]; }
+    work[0] = srcA;
+    if (temporalCount >= 2) { work[1] = srcB; }
+    if (temporalCount >= 3) { work[2] = srcC; }
+    if (temporalCount >= 4) { work[3] = srcD; }
+    if (temporalCount >= 5) { work[4] = srcE; }
 
     if (temporalCount >= 2) {
         dft<TypeComplex, temporalCount, true, 1>(work);
     }
 
-    #pragma unroll
-    for (int z = 0; z < temporalCount; z++) {
-        const float power = work[z].squaref();
-        // Per-bin sigma² LUT overrides scalar sigma when provided (dfttest slocation semantics).
-        // LUT values are pre-squared and /255-normalized host-side to match scalar-path scaling.
-        const float effectiveSigma = (sigmaTable != nullptr)
-            ? sigmaTable[z * BLOCK_SIZE * BLOCK_SIZE + bin_y * BLOCK_SIZE + bin_x]
-            : sigma;
+    // filterMethod < 0 -> no denoising (bt=-1: sharpen/degrid only)
+    if (filterMethod >= 0) {
+        #pragma unroll
+        for (int z = 0; z < temporalCount; z++) {
+            const float power = work[z].squaref();
+            // Per-bin sigma² LUT overrides scalar sigma when provided (dfttest slocation semantics).
+            // LUT values are pre-squared and /255-normalized host-side to match scalar-path scaling.
+            const float effectiveSigma = (sigmaTable != nullptr)
+                ? sigmaTable[z * BLOCK_SIZE * BLOCK_SIZE + bin_y * BLOCK_SIZE + bin_x]
+                : sigma;
 
-        float factor;
-        if (filterMethod == 0) {
-            factor = fmaxf(limit, (power - effectiveSigma) * __frcp_rn(power + 1e-15f));
-        } else {
-            factor = power < effectiveSigma ? limit : 1.0f;
+            float factor;
+            if (filterMethod == 0) {
+                factor = fmaxf(limit, (power - effectiveSigma) * __frcp_rn(power + 1e-15f));
+            } else {
+                factor = power < effectiveSigma ? limit : 1.0f;
+            }
+            work[z] *= factor;
         }
-        work[z] *= factor;
     }
 
     if (temporalCount >= 2) {
         dft<TypeComplex, temporalCount, false, 1>(work);
     }
 
-    return work[temporalCurrentIdx];
+    complex<TypeComplex> result = work[temporalCurrentIdx];
+    // 周波数領域 sharpen(denoise 後): 中間振幅だけを増幅する。
+    // 弱い bin(psd ~< sminSq)はノイズ増幅を避けるため維持し、強い bin(psd ~> smaxSq)も
+    // 過剰 sharpen/halo を避けるため維持する。wsharpen は sharpen 強度と
+    // bin ごとの gaussian high-pass frequency weight を含む。
+    if (wsharpen != 0.0f) {
+        const float psd = result.squaref();
+        const float sfact = 1.0f + wsharpen * sqrtf(psd * smaxSq * __frcp_rn((psd + sminSq) * (psd + smaxSq) + 1e-30f));
+        result *= sfact;
+    }
+    return result;
 }
 
 template<typename TypePixel, int bit_depth, typename TypeComplex, int BLOCK_SIZE, int DENOISE_BLOCK_SIZE_X,
@@ -400,7 +417,9 @@ __global__ void kernel_tfft_filter_ifft(
     const int block_count_x,
     const float *const __restrict__ ptrBlockWindowInverse,
     const int ov1, const int ov2,
-    const float sigma, const float limit, const int filterMethod,
+    const float *const __restrict__ ptrSigma, const float limit, const int filterMethod,
+    const float *const __restrict__ ptrWSharpen, const float sminSq, const float smaxSq,
+    const float *const __restrict__ ptrGridSample, const float degridFactor,
     const float *const __restrict__ sigmaTable
 ) {
     static_assert(1 <= temporalCount && temporalCount <= 5, "temporalCount must be 1 to 5.");
@@ -416,6 +435,21 @@ __global__ void kernel_tfft_filter_ifft(
     const char *const __restrict__ ptrSrcC = (temporalCount >= 3) ? selectptr2(ptrSrcC0, ptrSrcC1, plane_idx) : nullptr;
     const char *const __restrict__ ptrSrcD = (temporalCount >= 4) ? selectptr2(ptrSrcD0, ptrSrcD1, plane_idx) : nullptr;
     const char *const __restrict__ ptrSrcE = (temporalCount >= 5) ? selectptr2(ptrSrcE0, ptrSrcE1, plane_idx) : nullptr;
+
+    // degrid: 各フレームの block DC に degrid/gridDC を掛ける。
+    // bin ごとの grid 補正は gridsample[bin] * blockDC * degrid / gridDC で、
+    // 平坦な block では block 自身の窓 bias 付き spectrum と等しくなる。
+    // wiener filter 前にこれを差し引くことで、overlap-add の窓 bias が振幅依存の
+    // denoise で変調され、block grid artifact として現れるのを抑える。
+    complex<TypeComplex> dcA(0.0f, 0.0f), dcB(0.0f, 0.0f), dcC(0.0f, 0.0f), dcD(0.0f, 0.0f), dcE(0.0f, 0.0f);
+    if (ptrGridSample && global_bx < block_count_x) {
+        const int dc_idx = (global_by * BLOCK_SIZE) * srcPitch + (global_bx * BLOCK_SIZE) * sizeof(complex<TypeComplex>);
+        dcA = *(const complex<TypeComplex> *)(ptrSrcA + dc_idx); dcA *= degridFactor;
+        if (temporalCount >= 2) { dcB = *(const complex<TypeComplex> *)(ptrSrcB + dc_idx); dcB *= degridFactor; }
+        if (temporalCount >= 3) { dcC = *(const complex<TypeComplex> *)(ptrSrcC + dc_idx); dcC *= degridFactor; }
+        if (temporalCount >= 4) { dcD = *(const complex<TypeComplex> *)(ptrSrcD + dc_idx); dcD *= degridFactor; }
+        if (temporalCount >= 5) { dcE = *(const complex<TypeComplex> *)(ptrSrcE + dc_idx); dcE *= degridFactor; }
+    }
 #if 1
     __shared__ complex<TypeComplex> stmp[DENOISE_BLOCK_SIZE_X][BLOCK_SIZE][BLOCK_SIZE + 1];
 #if 1
@@ -425,15 +459,39 @@ __global__ void kernel_tfft_filter_ifft(
             const int src_x = global_bx * BLOCK_SIZE + thWorker;
             const int src_y = global_by * BLOCK_SIZE + y;
             const int src_idx = src_y * srcPitch + src_x * sizeof(complex<TypeComplex>);
-            // bin_x = thWorker, bin_y = y (each thread owns one column of the BLOCK_SIZE×BLOCK_SIZE DFT tile).
-            stmp[local_bx][y][thWorker] = temporal_filter<TypeComplex, BLOCK_SIZE, temporalCurrentIdx, temporalCount>(
-                (const complex<TypeComplex> *)(ptrSrcA + src_idx),
-                (const complex<TypeComplex> *)(ptrSrcB + src_idx),
-                (const complex<TypeComplex> *)(ptrSrcC + src_idx),
-                (const complex<TypeComplex> *)(ptrSrcD + src_idx),
-                (const complex<TypeComplex> *)(ptrSrcE + src_idx),
-                sigma, limit, filterMethod,
+            // 周波数 bin ごとの sigma(host 側で sigma/sigma2/sigma3/sigma4 を補間済み)
+            const float binSigma = ptrSigma[y * BLOCK_SIZE + thWorker];
+            complex<TypeComplex> srcA = *(const complex<TypeComplex> *)(ptrSrcA + src_idx);
+            complex<TypeComplex> srcB(0.0f, 0.0f), srcC(0.0f, 0.0f), srcD(0.0f, 0.0f), srcE(0.0f, 0.0f);
+            if (temporalCount >= 2) { srcB = *(const complex<TypeComplex> *)(ptrSrcB + src_idx); }
+            if (temporalCount >= 3) { srcC = *(const complex<TypeComplex> *)(ptrSrcC + src_idx); }
+            if (temporalCount >= 4) { srcD = *(const complex<TypeComplex> *)(ptrSrcD + src_idx); }
+            if (temporalCount >= 5) { srcE = *(const complex<TypeComplex> *)(ptrSrcE + src_idx); }
+            complex<TypeComplex> corrCur(0.0f, 0.0f);
+            if (ptrGridSample) {
+                const float2 gv = ((const float2 *)ptrGridSample)[y * BLOCK_SIZE + thWorker];
+                const complex<TypeComplex> grid(gv.x, gv.y);
+                srcA -= grid * dcA;
+                if (temporalCount >= 2) { srcB -= grid * dcB; }
+                if (temporalCount >= 3) { srcC -= grid * dcC; }
+                if (temporalCount >= 4) { srcD -= grid * dcD; }
+                if (temporalCount >= 5) { srcE -= grid * dcE; }
+                // 現在フレームの補正値。filter 後に戻す。
+                if (temporalCurrentIdx == 0) corrCur = grid * dcA;
+                if (temporalCount >= 2 && temporalCurrentIdx == 1) corrCur = grid * dcB;
+                if (temporalCount >= 3 && temporalCurrentIdx == 2) corrCur = grid * dcC;
+                if (temporalCount >= 4 && temporalCurrentIdx == 3) corrCur = grid * dcD;
+                if (temporalCount >= 5 && temporalCurrentIdx == 4) corrCur = grid * dcE;
+            }
+            const float wsharpen = (ptrWSharpen) ? ptrWSharpen[y * BLOCK_SIZE + thWorker] : 0.0f;
+            complex<TypeComplex> result = temporal_filter<TypeComplex, BLOCK_SIZE, temporalCurrentIdx, temporalCount>(
+                srcA, srcB, srcC, srcD, srcE,
+                binSigma, limit, filterMethod,
+                // bin_x = thWorker, bin_y = y (each thread owns one column of the BLOCK_SIZE×BLOCK_SIZE DFT tile).
+                wsharpen, sminSq, smaxSq,
                 sigmaTable, thWorker, y);
+            result += corrCur;
+            stmp[local_bx][y][thWorker] = result;
         }
     }
 #else
@@ -485,8 +543,11 @@ RGY_ERR denoise_tfft_filter_ifft(RGYFrameInfo *pOutputFrame,
     const RGYFrameInfo *pInputFrameA, const RGYFrameInfo *pInputFrameB, const RGYFrameInfo *pInputFrameC, const RGYFrameInfo *pInputFrameD, const RGYFrameInfo *pInputFrameE,
     const float *ptrBlockWindowInverse,
     const int widthY, const int heightY, const int widthUV, const int heightUV, const int ov1, const int ov2,
-    const float sigma, const float limit, const int filterMethod,
-    const float *sigmaTable, cudaStream_t stream) {
+    const float *ptrSigma, const float limit, const int filterMethod,
+    const float *ptrWSharpen, const float sminSq, const float smaxSq,
+    const float *ptrGridSample, const float degridFactor,
+    const float *sigmaTable,
+    const bool processChroma, cudaStream_t stream) {
     {
         const auto block_count = getBlockCount(widthY, heightY, BLOCK_SIZE, ov1, ov2);
         const auto planeInputYA = (pInputFrameA) ? getPlane(pInputFrameA, RGY_PLANE_Y) : RGYFrameInfo();
@@ -515,7 +576,9 @@ RGY_ERR denoise_tfft_filter_ifft(RGYFrameInfo *pOutputFrame,
             block_count.first,
             ptrBlockWindowInverse,
             ov1, ov2,
-            sigma * (1.0f / ((1 << 8) - 1)), limit, filterMethod,
+            ptrSigma, limit, filterMethod,
+            ptrWSharpen, sminSq, smaxSq, // sharpen は luma のみ
+            ptrGridSample, degridFactor,
             sigmaTable
         );
         CUDA_DEBUG_SYNC_ERR;
@@ -537,6 +600,9 @@ RGY_ERR denoise_tfft_filter_ifft(RGYFrameInfo *pOutputFrame,
         const auto planeInputVE = (pInputFrameE) ? getPlane(pInputFrameE, RGY_PLANE_V) : RGYFrameInfo();
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
+        if (!processChroma) {
+            return RGY_ERR_NONE;
+        }
         if (planeOutputU.pitch[0] != planeOutputV.pitch[0]) {
             return RGY_ERR_UNKNOWN;
         }
@@ -555,7 +621,9 @@ RGY_ERR denoise_tfft_filter_ifft(RGYFrameInfo *pOutputFrame,
             block_count.first,
             ptrBlockWindowInverse,
             ov1, ov2,
-            sigma * (1.0f / ((1 << 8) - 1)), limit, filterMethod,
+            ptrSigma, limit, filterMethod,
+            nullptr, sminSq, smaxSq, // chroma は sharpen しない(元フィルタの luma default に合わせ、chroma ringing を避ける)
+            ptrGridSample, degridFactor,
             sigmaTable
         );
         CUDA_DEBUG_SYNC_ERR;
@@ -616,7 +684,7 @@ __global__ void kernel_merge(
 }
 
 template<typename TypePixel, int BLOCK_SIZE>
-RGY_ERR denoise_merge(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2, cudaStream_t stream) {
+RGY_ERR denoise_merge(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2, const bool processChroma, cudaStream_t stream) {
     {
         const auto planeInputY = getPlane(pInputFrame, RGY_PLANE_Y);
         const auto planeInputA = getPlane(pInputFrame, RGY_PLANE_A);
@@ -640,6 +708,9 @@ RGY_ERR denoise_merge(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFram
         const auto planeInputV = getPlane(pInputFrame, RGY_PLANE_V);
         auto planeOutputU = getPlane(pOutputFrame, RGY_PLANE_U);
         auto planeOutputV = getPlane(pOutputFrame, RGY_PLANE_V);
+        if (!processChroma) {
+            return RGY_ERR_NONE;
+        }
         if (planeOutputU.pitch[0] != planeOutputV.pitch[0]) {
             return RGY_ERR_UNKNOWN;
         }
@@ -667,16 +738,19 @@ public:
 
     virtual decltype(&denoise_fft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X>) fft() override { return denoise_fft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X>; }
     virtual decltype(&denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 0, 1>) tfft_filter_ifft(int temporalCurrentIdx, int temporalCount) override {
-        if (temporalCount == 1) {
+        // bt frame layouts: bt1=[cur](idx0), bt2=[prev,cur](idx1),
+        // bt3=[prev,cur,next](idx1), bt4=[prev2,prev,cur,next](idx2),
+        // tbsize5=[prev2,prev,cur,next,next2](idx2).
+        if (temporalCount == 1 && temporalCurrentIdx == 0) {
             return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 0, 1>;
-        } else if (temporalCount == 3) {
-            if (temporalCurrentIdx == 1) {
-                return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 1, 3>;
-            }
-        } else if (temporalCount == 5) {
-            if (temporalCurrentIdx == 2) {
-                return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 2, 5>;
-            }
+        } else if (temporalCount == 2 && temporalCurrentIdx == 1) {
+            return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 1, 2>;
+        } else if (temporalCount == 3 && temporalCurrentIdx == 1) {
+            return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 1, 3>;
+        } else if (temporalCount == 4 && temporalCurrentIdx == 2) {
+            return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 2, 4>;
+        } else if (temporalCount == 5 && temporalCurrentIdx == 2) {
+            return denoise_tfft_filter_ifft<TypePixel, bit_depth, TypeComplex, BLOCK_SIZE, DENOISE_BLOCK_SIZE_X, 2, 5>;
         }
         return nullptr;
     }

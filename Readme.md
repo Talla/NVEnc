@@ -48,7 +48,7 @@ Result of --check-features, a feature list returned from the driver. May depend 
 | Turing | [RTX2070](./GPUFeatures/rtx2070.txt), [RTX2060](./GPUFeatures/rtx2060.txt), [GTX1660Ti](./GPUFeatures/gtx1660ti.txt), [GTX1650 Super](./GPUFeatures/gtx1650super.txt)  | [Tesla T4](./GPUFeatures/teslaT4_linux.txt), [Tesla T4G @ aarch64](./GPUFeatures/teslaT4G_linux_arm.txt)  |
 | Ampere | [RTX3090](./GPUFeatures/rtx3090.txt), [RTX3080](./GPUFeatures/rtx3080.txt), [RTX3050Ti](./GPUFeatures/rtx3050ti.txt)  | |
 | Ada Lovelace | [RTX4090](./GPUFeatures/rtx4090.txt), [RTX4080](./GPUFeatures/rtx4080.txt) | |
-| Blackwell | [RTX5090](./GPUFeatures/rtx5090.txt) | |
+| Blackwell | [RTX5090](./GPUFeatures/rtx5090.txt), [RTX5070 Ti](./GPUFeatures/rtx5070ti.txt) | |
 
 ## Precautions for using NVEnc
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
@@ -85,56 +85,22 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 - Supports demux/muxing using libavformat
 - Supports decode using libavcodec
 - Parallel encoding supporting multi GPU
-- Calculation of ssim/psnr/vmaf of the encode
-- High performance filtering (VPP, Video Pre-Processing)
-  - cuvid built-in hw processing
-    - resize
-    - deinterlace (normal / bob)
-  - GPU filtering by CUDA
-    - rff (apply rff flag)
-    - deinterlacer
-      - afs (Automatic field shift)
-      - nnedi
-      - yadif
-      - decomb
-    - decimate
-    - mpdecimate
-    - colorspace conversion (x64 version only)
-      - hdr2sdr
-      - sdr2hdr (NGX TrueHDR)
-      - tonemap ([libplacebo](https://code.videolan.org/videolan/libplacebo))
-      - lut3d
-    - delogo
-    - subburn
-    - custom shader ([libplacebo](https://code.videolan.org/videolan/libplacebo))
-    - resize
-      - bilinear
-      - spline16, spline36, spline64
-      - lanczos2, lanczos3, lanczos4
-      - various algorithms by [npp](https://developer.nvidia.com/npp) library are available (x64 version only)
-      - [nvvfx-superres](https://github.com/NVIDIA/MAXINE-VFX-SDK)
-      - [ngx-vsr](https://docs.nvidia.com/rtx/ngx/programming-guide/index.html)
-      - [libplacebo](https://code.videolan.org/videolan/libplacebo)
-    - transpose / rotate / flip
-    - padding
-    - select-every
-    - deband
-      - deband
-      - [libplacebo](https://code.videolan.org/videolan/libplacebo)
-    - noise reduction
-      - smooth (dct based denoise)
-      - denoise-dct (another dct based denoise)
-      - fft3d (fft based 3D denoise)
-      - knn (K-nearest neighbor)
-      - pmd (modified pmd method)
-      - gauss ([npp](https://developer.nvidia.com/npp) library, x64 version only)
-      - convolution3d
-      - nvvfx-artifact-reduction
-      - nvvfx-denoise
-    - edge / detail enhancement
-      - unsharp
-      - edgelevel (edge ​​level adjustment)
-      - warpsharp
+- Calculation of ssim/psnr/vmaf/ssimulacra2/butteraugli/cvvdp of the encode
+- VPP (Video Pre-Processing) filters
+
+  | Category | Filters |
+  |:--|:--|
+  | Deinterlace | deinterlace (CUVID), afs, bwdif, yadif, nnedi, rtgmc, kfm, decomb, onnx-deint |
+  | Inverse Telecine / Decimation | rff, ivtc, decimate, mpdecimate, select-every |
+  | Noise Reduction | knn, pmd, nlmeans, hqdn3d, smooth, denoise-dct, fft3d, msmooth, degrain, convolution3d, gauss, nvvfx-denoise |
+  | Resize | resize (various algorithms, [npp](https://developer.nvidia.com/npp), [nvvfx](https://github.com/NVIDIA/MAXINE-VFX-SDK), [ngx-vsr](https://docs.nvidia.com/rtx/ngx/programming-guide/index.html), [libplacebo](https://code.videolan.org/videolan/libplacebo)), descale |
+  | Edge / Detail Enhancement | unsharp, edgelevel, warpsharp, maa, cas, msharpen, detailsharpen |
+  | Dehalo / Deringing | dehalo, finedehalo, hqdering, vinverse |
+  | Color Adjustment | tweak, curves, softlight, chromashift, colorfix |
+  | Color Space / HDR | colorspace, libplacebo-tonemapping, ngx-truehdr |
+  | Debanding | deband, libplacebo-deband |
+  | Frame Interpolation | fruc, rife-ov |
+  | Other | delogo, subburn, pad, overlay, rotate, transform, stab, deflicker, deblock, libplacebo-shader, onnx, anime4k-shader |
 
 ### NVEnc.auo (Aviutl plugin)
 - Audio encoding
@@ -142,6 +108,12 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
 - afs (Automatic field shift) support
 
 ![NVEnc.auo](./data/NVEnc_auo_stg_window_en.png)
+
+## Preview of VPP filters
+
+VPP filters can be previewed using the bundled [HWEncVppPreview](https://github.com/rigaya/HWEncVppPreview).
+
+<img src="https://github.com/rigaya/HWEncVppPreview/data/HWEncVppPreview_20261107_02.jpg" width="600">
 
 ## Auto GPU selection in multi GPU envinronment
 
@@ -196,6 +168,7 @@ when there are multiple GPUs available which support NVENC.
 | NVEnc 7.26 or later | 9.0 - 12.1       | NVIDIA graphics driver 418.81 or later (x64) <br> NVIDIA graphics driver 456.81 or later (x86) |
 | NVEnc 7.49 or later | 9.0 - 12.2       | NVIDIA graphics driver 418.81 or later (x64) <br> NVIDIA graphics driver 456.81 or later (x86) |
 | NVEnc 8.00 or later | 10.0 - 13.0      | NVIDIA graphics driver 452.39 or later |
+| NVEnc 9.31 or later | 10.0 - 13.1      | NVIDIA graphics driver 452.39 or later |
 
 | Supported NVENC API | Required graphics driver version |
 |:-------------- |:--------------------------------- |
@@ -208,6 +181,7 @@ when there are multiple GPUs available which support NVENC.
 | 12.1 | NVIDIA graphics driver (Win 531.61 / Linux 530.41.03) or later |
 | 12.2 | NVIDIA graphics driver (Win 551.76 / Linux 550.54.144) or later |
 | 13.0 | NVIDIA graphics driver (Win 570.00 / Linux 570.00) or later |
+| 13.1 | NVIDIA graphics driver (Win 610.00 / Linux 610.00) or later |
 
 | CUDA version | Required graphics driver version |
 |:------ |:--------------------------------- |
@@ -233,6 +207,7 @@ when there are multiple GPUs available which support NVENC.
   [libhdr10plus](https://github.com/quietvoid/hdr10plus_tool),
   [libdovi](https://github.com/quietvoid/dovi_tool),
   [vmaf](https://github.com/Netflix/vmaf),
+  [vship](https://codeberg.org/Line-fr/Vship),
   [tinyxml2](http://www.grinninglizard.com/tinyxml2/),
   [dtl](https://github.com/cubicdaiya/dtl),
   [libass](https://github.com/libass/libass),

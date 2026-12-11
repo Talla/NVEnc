@@ -44,14 +44,10 @@ QSVEnc / NVEnc / VCEEnc / rkmppenc と共通化できる部分は共通ファイ
 
 - `NVEncNVOFFRUC`
 - `NVEncNVSDKNGX`
-- `NVVfxLinker`
   NVEncCoreの拡張モジュール類。
 
 - `NVEncSDK`
   NVIDIA提供のSDKを入れる場所。
-
-- `BuildParallel`
-  Windowsビルド用バッチファイル。
 
 - `build_pkg`
   Linuxパッケージ作成用。
@@ -78,30 +74,9 @@ QSVEnc / NVEnc / VCEEnc / rkmppenc と共通化できる部分は共通ファイ
   - `tinyxml2`
   - `ttmath`
 
-## ビルド構成
-
-ビルド方法は `Build.ja.md` を参照。
-
-- Windows
-
-  MSBuildで`NVEnc.sln`をビルドする。
-
-  |              |Debug用構成|Release用構成|
-  |:---------------------|:------|:--------|
-  |NVEncC(64).exe | DebugStatic | RelStatic |
-  |NVEnc.[auo,auo2]  | Debug | Release |
-
-  CUDAのバージョンごとの構成は `cudaver.props` に適宜追記していく。
-
-- Linux
-
-  AviUtlプラグイン、NVEncCoreの拡張モジュール類は非対象。
-
-  `./configure` → `make` する。
-
 ## ドキュメント
 
-- NVEncC_Options[.md/.ja.md/.cn.md]
+- NVEncC_Options[.md/.ja.md/.zh-cn.md]
 
   コマンドラインオプションについての記載。`rgy_cmd.cpp`のヘルプともに、オプションを追加したら更新すること。
 

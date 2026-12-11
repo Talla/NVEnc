@@ -61,6 +61,9 @@ public:
         return true;
     }
     virtual int64_t GetVideoFirstKeyPts() const override;
+    bool y4mHeaderHasTimebase() const {
+        return m_y4mHeaderTimebase.is_valid();
+    }
 
 protected:
     virtual RGY_ERR Init(const TCHAR *strFileName, VideoInfo *pInputInfo, const RGYInputPrm *prm) override;
@@ -74,6 +77,7 @@ protected:
     bool m_isPipe;
     RGYParamParallelEncPipeHandle m_chunkPipeHandle;
     int64_t m_firstKeyPts;
+    rgy_rational<int> m_y4mHeaderTimebase;
 };
 
 #endif //ENABLE_RAW_READER

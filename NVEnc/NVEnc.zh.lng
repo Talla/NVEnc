@@ -1,4 +1,4 @@
-; 这是一段评论
+; 这是一段注释
 ; 该文件包含NVEnc的中文语言信息
 ; 字符集 = UTF-8
 ; \n 功能由新的换行代码替代。
@@ -32,6 +32,8 @@ AUO_ERR_SAVDIR_DO_NOT_EXIST5=  对应字符将显示为"?" 。
 AUO_ERR_SAVDIR_DO_NOT_EXIST6=  请将导出目录名更改为不含环境依存字符的文件夹后，重新导出。
 AUO_ERR_FILE_ALREADY_OPENED1=导出文件已在Aviutl中打开，无法导出。
 AUO_ERR_FILE_ALREADY_OPENED2=请指定为其他文件名并重试。
+AUO_WARN_FAILED_GET_OPENED_FILE_LIST1=无法获取AviUtl已打开的文件列表。
+AUO_WARN_FAILED_GET_OPENED_FILE_LIST2=将跳过检查导出文件是否已被AviUtl打开。
 AUO_WARN_NO_AUO_CHECK_FILEOPEN1= %s 下检测视频导出文件的子进程 %s 不存在。
 AUO_WARN_NO_AUO_CHECK_FILEOPEN2=请再次确认是否已将附带的 %s 文件夹全部复制到了Aviutl文件夹中。
 AUO_ERR_FAILED_TO_OPEN_TEMP_FILE_DIR1=无法在导出目录 "%s" 中创建文件。
@@ -286,6 +288,7 @@ AUO_CONF_UI_THEME_DARK1=Dark(暗色)
 
 [AUO_BAT]
 AUO_BAT_RUN=批处理
+AUO_BAT_FINISH=批处理已结束。退出代码: %u
 
 [AUO_VIDEO]
 AUO_VIDEO_KEY_FRAME_DETECTION_START=Aviutl 关键帧检测中…
@@ -573,7 +576,6 @@ AuofcgLBVppDenoisePmdThreshold=阈值
 AuofcgLBVppDenoisePmdStrength=强度
 AuofcgLBVppDenoisePmdApplyCount=次数
 AuofcgLBVppNvvfxDenoiseStrength=强度
-AuofcgLBVppNvvfxArtifactReductionMode=强度
 AuofcggroupBoxVppDeinterlace=去隔行
 AuofcgLBVppDeinterlace=去除摸式
 AuofcgLBVppAfsThreCMotion=C运动
@@ -597,6 +599,16 @@ AuofcgCBVppDecombFull=全体帧去隔行
 AuofcgCBVppDecombBlend=混合
 AuofcgLBVppDecombThreshold=判断阈值
 AuofcgLBVppDecombDthreshold=去除阈值
+AuofcgLBVppIvtcGuide=guide
+AuofcgLBVppIvtcPost=post
+AuofcgLBVppBwdifMode=mode
+AuofcgLBVppBwdifThr=thr
+AuofcgLBVppDenoiseMSmoothStrength=强度
+AuofcgLBVppDenoiseMSmoothThreshold=阈值
+AuofcgCBVppDenoiseMSmoothHighq=高品质
+AuofcgLBVppMSharpenStrength=强度
+AuofcgLBVppMSharpenThreshold=阈值
+AuofcgCBVppMSharpenHighq=高品质
 AuofcgLBVppNnediErrorType=错误类型
 AuofcgLBVppNnediPrescreen=预筛选
 AuofcgLBVppNnediPrec=prec
@@ -680,6 +692,8 @@ AUO_CONFIG_CX_DEINTERLACE_AFS=自动场移位
 AUO_CONFIG_CX_DEINTERLACE_NNEDI=nnedi
 AUO_CONFIG_CX_DEINTERLACE_YADIF=yadif
 AUO_CONFIG_CX_DEINTERLACE_DECOMB=decomb
+AUO_CONFIG_CX_DEINTERLACE_IVTC=ivtc
+AUO_CONFIG_CX_DEINTERLACE_BWDIF=bwdif
 AUO_CONFIG_CX_AFS_ANALYZE0=0 - 不去除
 AUO_CONFIG_CX_AFS_ANALYZE1=1 - 场三重化
 AUO_CONFIG_CX_AFS_ANALYZE2=2 - 条纹检测二重化
@@ -687,6 +701,12 @@ AUO_CONFIG_CX_AFS_ANALYZE3=3 - 运动检测二重化
 AUO_CONFIG_CX_AFS_ANALYZE4=4 - 运动检测插值
 AUO_CONFIG_CX_YADIF_MODE_NORMAL=normal
 AUO_CONFIG_CX_YADIF_MODE_BOB=bob
+AUO_CONFIG_CX_BWDIF_MODE_FRAME=frame
+AUO_CONFIG_CX_BWDIF_MODE_BOB=bob
+AUO_CONFIG_CX_IVTC_GUIDE_0=0 - 最小梳状
+AUO_CONFIG_CX_IVTC_GUIDE_1=1 - 优先C
+AUO_CONFIG_CX_IVTC_POST_0=0 - 无
+AUO_CONFIG_CX_IVTC_POST_2=2 - 自适应bob
 AUO_CONFIG_CX_NNEDI_PRESCREEN_NONE=none
 AUO_CONFIG_CX_NNEDI_PRESCREEN_ORIGINAL=original
 AUO_CONFIG_CX_NNEDI_PRESCREEN_NEW=new

@@ -29,11 +29,13 @@
 #ifndef __RGY_CONFIG_H__
 #define __RGY_CONFIG_H__
 
-#define VER_FILEVERSION             0,9,14,0
-#define VER_STR_FILEVERSION          "9.14"
-#define VER_STR_FILEVERSION_TCHAR _T("9.14")
+#define VER_FILEVERSION             0,9,43,0
+#define VER_STR_FILEVERSION          "9.43"
+#define VER_STR_FILEVERSION_TCHAR _T("9.43")
 
-#ifdef _M_IX86
+#if (defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__) || defined(__ARM_ARCH))
+#define BUILD_ARCH_STR _T("aarch64")
+#elif defined(_M_IX86)
 #define BUILD_ARCH_STR _T("x86")
 #else
 #define BUILD_ARCH_STR _T("x64")
@@ -65,6 +67,8 @@ const char *get_encoder_version();
 #define ENABLE_NVENC_SDK_TUNE 1
 
 #define ENABLE_NVTX 0
+#define ENABLE_OPENVINO 0
+#define ENABLE_OPENCL 0
 
 #define GPU_VENDOR "NVIDIA"
 
@@ -73,7 +77,6 @@ const char *get_encoder_version();
 
 #if defined(_WIN32) || defined(_WIN64)
 #define NV_DRIVER_VER_MIN 452039
-#define ENABLE_OPENCL 1
 #define ENABLE_CPP_REGEX 1
 #define ENABLE_DTL 1
 #define ENABLE_PERF_COUNTER 1
@@ -93,7 +96,7 @@ const char *get_encoder_version();
 #define ENABLE_NVOFFRUC_HEADER 0
 #endif
 
-#ifdef _M_IX86
+#if defined(_M_IX86) || defined(NVENC_AUO)
 #define ENABLE_NVML 0
 #define ENABLE_NVRTC 0
 #define ENABLE_VMAF 0
@@ -101,6 +104,7 @@ const char *get_encoder_version();
 #define ENABLE_NVVFX 0
 #define ENABLE_NVOFFRUC 0
 #define ENABLE_NVSDKNGX 0
+#define ENABLE_ONNXRUNTIME 0
 #else
 #define ENABLE_NVML 1
 #define ENABLE_NVRTC 1
@@ -109,6 +113,7 @@ const char *get_encoder_version();
 #define ENABLE_NVVFX 1
 #define ENABLE_NVOFFRUC 1
 #define ENABLE_NVSDKNGX 1
+#define ENABLE_ONNXRUNTIME 1
 #endif
 
 #define ENABLE_VPP_SMOOTH_QP_FRAME 0
@@ -160,5 +165,50 @@ const char *get_encoder_version();
 #define ENABLE_NVSDKNGX            0
 #define ENABLE_INTERLACE_FROM_HWMEM 1
 #endif // #if defined(WIN32) || defined(WIN64)
+
+#ifndef ENABLE_PROBE_BUILD
+#define ENABLE_PROBE_BUILD 0
+#endif
+
+// 診断専用の1文を通常構成から取り除き、本体の処理を読みやすくする。
+#if ENABLE_PROBE_BUILD
+#define RGY_PROBE(...) __VA_ARGS__
+#else
+#define RGY_PROBE(...)
+#endif
+
+#if ENABLE_PROBE_BUILD
+// 診断では符号化の確認に不要な入力機能や外部ライブラリを省く。
+#undef ENABLE_LIBASS_SUBBURN
+#define ENABLE_LIBASS_SUBBURN 0
+#undef ENABLE_LIBPLACEBO
+#define ENABLE_LIBPLACEBO 0
+#undef ENABLE_LIBDOVI
+#define ENABLE_LIBDOVI 0
+#undef ENABLE_LIBHDR10PLUS
+#define ENABLE_LIBHDR10PLUS 0
+#undef ENABLE_VMAF
+#define ENABLE_VMAF 0
+#undef ENABLE_LIBVSHIP
+#define ENABLE_LIBVSHIP 0
+#undef ENABLE_ONNXRUNTIME
+#define ENABLE_ONNXRUNTIME 0
+#undef ENABLE_NVVFX
+#define ENABLE_NVVFX 0
+#undef ENABLE_NVOFFRUC
+#define ENABLE_NVOFFRUC 0
+#undef ENABLE_NVSDKNGX
+#define ENABLE_NVSDKNGX 0
+#undef ENABLE_AVISYNTH_READER
+#define ENABLE_AVISYNTH_READER 0
+#undef ENABLE_VAPOURSYNTH_READER
+#define ENABLE_VAPOURSYNTH_READER 0
+#undef ENABLE_AVI_READER
+#define ENABLE_AVI_READER 0
+#undef ENABLE_SM_READER
+#define ENABLE_SM_READER 0
+#undef ENABLE_NVRTC
+#define ENABLE_NVRTC 0
+#endif
 
 #endif //__RGY_CONFIG_H__

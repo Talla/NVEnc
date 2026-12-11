@@ -29,11 +29,13 @@
 #ifndef __RGY_INPUT_AVCODEC_H__
 #define __RGY_INPUT_AVCODEC_H__
 
+#include <deque>
 #include "rgy_input.h"
 #include "rgy_version.h"
 
 #if ENABLE_AVSW_READER
 #include "rgy_avutil.h"
+#include <libavutil/hwcontext.h>
 #include "rgy_queue.h"
 #include "rgy_perf_monitor.h"
 #include "rgy_bitstream.h"
@@ -56,6 +58,21 @@ static const int FRAMEPOS_POC_INVALID = -1;
 
 static const char* HDR10PLUS_METADATA_KEY = "rgy_hdr10plus_metadata";
 static const char* DOVI_RPU_METADATA_KEY = "rgy_dovi_rpu_metadata";
+
+// HWデコード面をCPUへ転送せず、AVFrameの参照とフレーム属性を保持する。
+class RGYFrameHWAVFrame : public RGYSysFrame {
+public:
+    explicit RGYFrameHWAVFrame(const RGYFrameInfo& info) : RGYSysFrame(info), m_hwframe(av_frame_alloc(), RGYAVDeleter<AVFrame>(av_frame_free)) {}
+    bool isempty() const override { return (!m_hwframe || !m_hwframe->buf[0]) && RGYSysFrame::isempty(); }
+    AVFrame *avframe() const { return m_hwframe.get(); }
+    int setAVFrame(const AVFrame *source) {
+        if (!m_hwframe) return AVERROR(ENOMEM);
+        av_frame_unref(m_hwframe.get());
+        return av_frame_ref(m_hwframe.get(), source);
+    }
+private:
+    std::unique_ptr<AVFrame, RGYAVDeleter<AVFrame>> m_hwframe;
+};
 
 enum RGYPtsStatus : uint32_t {
     RGY_PTS_UNKNOWN           = 0x00,
@@ -710,6 +727,8 @@ typedef struct VideoFrameData {
 
 struct AVDemuxFormat {
     AVFormatContext          *formatCtx;             //動画ファイルのformatContext
+    int                       programId;             //PMT変更追従の対象program id (-1: 追従しない)
+    int                       pmtVersion;            //最後に処理したPMTのversion
     double                    analyzeSec;            //動画ファイルを先頭から分析する時間
     bool                      isPipe;                //入力がパイプ
     bool                      lowLatency;            //低遅延モード
@@ -746,9 +765,16 @@ struct AVDemuxVideo {
     const AVCodec            *codecDecode;           //動画のデコーダ (使用しない場合はnullptr)
     AVCodecContext           *codecCtxDecode;        //動画のデコーダ (使用しない場合はnullptr)
     AVFrame                  *frame;                 //動画デコード用のフレーム
+    AVFrame                  *frameSW;               //hwaccel出力をソフトウェアフレームへ転送する作業領域
+    AVPixelFormat             hwPixelFormat;         //hwaccelで使用するピクセル形式
     int                       index;                 //動画のストリームID
+    int                       pmtTrackPos;            //追従対象program内で同じcodec_typeの何番目か (-1: 追従対象外)
+    bool                      pmtNoSuccessorWarned;  //後継ストリーム消失のWARNを出し済みか (同一状態での重複WARN抑制用)
+    bool                      waitKeyAfterSwitch;    //PMT変更で切り替えた直後、次のキーフレームまでパケットを捨てる
+    int                       pmtSwitchDropCount;    //切替後キーフレーム待ちで捨てたパケット数
     int64_t                   streamFirstKeyPts;     //動画ファイルの最初のpts
     int64_t                   beforeSeekStreamFirstKeyPts; //シーク前の動画ファイルの最初のpts (checkTimeSeekToでしか使わないはず)
+    int64_t                   seekTargetPts;         //--seekの目標pts、これ以降の最初のキーフレームから読み込みを開始する (AV_NOPTS_VALUE: 無効)
     AVPacket                 *firstPkt;              //動画の最初のpacket
     uint32_t                  streamPtsInvalid;      //動画ファイルのptsが無効 (H.264/ES, 等)
     int                       RFFEstimate;           //動画がRFFの可能性がある
@@ -852,8 +878,8 @@ public:
     RGYAVSync      AVSyncMode;              //音声・映像同期モード
     int            procSpeedLimit;          //プリデコードする場合の処理速度制限 (0で制限なし)
     float          seekRatio;               //指定された割合に頭出しする
-    float          seekSec;                 //指定された秒数分先頭を飛ばす
-    float          seekToSec;               //終了時刻(秒)
+    double         seekSec;                 //指定された秒数分先頭を飛ばす
+    double         seekToSec;               //終了時刻(秒)
     tstring        logFramePosList;         //FramePosListの内容を入力終了時に出力する (デバッグ用)
     tstring        logCopyFrameData;        //frame情報copy関数のログ出力先 (デバッグ用)
     tstring        logPackets;              //読み込んだパケットの情報を出力する
@@ -862,6 +888,7 @@ public:
     PerfQueueInfo *queueInfo;               //キューの情報を格納する構造体
     DeviceCodecCsp *HWDecCodecCsp;          //HWデコーダのサポートするコーデックと色空間
     bool           videoDetectPulldown;     //pulldownの検出を試みるかどうか
+    bool           suppressPulldownMutation; //true: still DETECT pulldown (bPulldown set) but do NOT rewrite avgDuration *= 1.25. Used by --vpp-ivtc expand=on/auto which needs the real stream fps.
     bool           parseHDRmetadata;        //HDR関連のmeta情報を取得する
     bool           hdr10plusMetadataCopy;   //HDR10plus関連のmeta情報を取得する
     bool           doviRpuMetadataCopy;     //dovi rpuのmeta情報を取得する
@@ -873,8 +900,8 @@ public:
     RGYListRef<RGYFrameDataQP> *qpTableListRef; //qp tableを格納するときのベース構造体
     RGYOptList     inputOpt;                //入力オプション
     RGYHEVCBsf     hevcbsf;
+    std::pair<int, int> adaptResolution;    // pipelineの入力プールと同じ物理確保上限。{ 0, 0 }なら初期入力解像度を上限にする。
     tstring        avswDecoder;             //avswデコーダの指定
-
     RGYInputAvcodecPrm(RGYInputPrm base);
     virtual ~RGYInputAvcodecPrm() {};
 };
@@ -886,6 +913,21 @@ public:
     virtual ~RGYInputAvcodec();
 
     virtual void Close() override;
+
+    //avswではデコード結果を受け取る前にINPUT-CUDA間のhost/deviceサーフェスを確保するため、
+    //途中で現れうる最大解像度を初期確保サイズとして返す必要がある。
+    //一方、GetInputFrameInfo()は現在フレームの実解像度を返し続ける。両者を混ぜると、
+    //小さい区間を最大解像度として処理して読み越すため、専用overrideで分離している。
+    //native avhwではデコードサーフェスをCUVIDが管理しPipelineTaskNVDecodeが確保をskipするため、この値は使われない。
+    //avhw指定でも対応外codec等でsoftware decodeへfallbackした場合はPipelineTaskInputを通るので、avswと同じ確保が必要になる。
+    virtual VideoInfo GetInputFrameInfoForAlloc() override {
+        auto info = m_inputVideoInfo;
+        if (m_maxSrcWidth > 0 && m_maxSrcHeight > 0) {
+            info.srcWidth = m_maxSrcWidth;
+            info.srcHeight = m_maxSrcHeight;
+        }
+        return info;
+    }
 
     //動画ストリームの1フレーム分のデータをbitstreamに追加する (リーダー側のデータは消す)
     virtual RGY_ERR GetNextBitstream(RGYBitstream *pBitstream) override;
@@ -970,8 +1012,19 @@ public:
     //並列エンコードの親側で不要なデコーダを終了させる
     void CloseVideoDecoder();
 
+    //initSWVideoDecoder()が出力する色空間の希望を設定する (RGY_CSP_NAなら入力に合わせる)
+    //HWデコード(avhw)として開いた場合、m_inputVideoInfo.cspはデコーダの出力形式になっているため、
+    //あとからswデコード/hwaccelに切り替えるときに、avswと同じ色空間を選ばせるために使う
+    void setPreferredOutputCsp(RGY_CSP csp) { m_inputVideoInfo.csp = csp; }
+
     //swデコーダの初期化
-    RGY_ERR initSWVideoDecoder(const tstring& avswDecoder);
+    RGY_ERR initSWVideoDecoder(const tstring& avswDecoder, AVBufferRef *hwdevice = nullptr, AVHWDeviceType hwdeviceType = AV_HWDEVICE_TYPE_NONE, int extraHWFrames = 0);
+    bool canPassHWFrame(RGY_CSP expectedCsp) const {
+        return m_hwaccelActive && m_Demux.video.hwPixelFormat != AV_PIX_FMT_NONE
+            && m_inputCsp != RGY_CSP_NA && m_inputVideoInfo.csp == expectedCsp
+            && RGY_CSP_BIT_DEPTH[m_inputCsp] == RGY_CSP_BIT_DEPTH[expectedCsp]
+            && RGY_CSP_CHROMA_FORMAT[m_inputCsp] == RGY_CSP_CHROMA_FORMAT[expectedCsp];
+    }
 
     void setInputInfo();
 
@@ -998,11 +1051,25 @@ protected:
 
     RGY_ERR initFormatCtx(const TCHAR *strFileName, const RGYInputAvcodecPrm *input_prm, const int iretry);
     RGY_ERR initVideoBsfs();
+    // --preview-serverの窓で、開始時刻(target)以前で最後のキーフレームを探して、そこから読める状態にする。
+    // origin: ファイルの最初のキーフレームの時刻。詳細と戻り値はcpp側を参照。
+    RGY_ERR seekPreviewWindow(int64_t origin, int64_t target);
+    // m_previewSeekPacketsに保持したパケットを先に返し、なくなったらファイルから読む。
+    int readPreviewPacket(AVPacket *packet);
+    // seekPreviewWindowがキーフレームの探索中に読み、見つけたキーフレーム以降として保持したパケット。
+    std::deque<std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> m_previewSeekPackets;
+    int findStreamInProgram(const AVProgram *prog, AVMediaType type, int nth) const;
+    const AVProgram *getFollowProgram() const;
+    RGY_ERR initPmtFollow(const bool disableFollow);
+    void checkPmtChange();
     RGY_ERR initVideoParser();
     RGY_ERR parseVideoExtraData(const AVPacket *pkt);
 
     //streamで指定されたtrackの言語属性がlangの言語と等しいか
     bool isSelectedLangTrack(const std::string &lang, const AVStream *stream);
+
+    //streamで指定されたtrackが除外言語のいずれにも一致しないか
+    bool isNotExcludedLangTrack(const std::string &langs, const AVStream *stream);
 
     //streamで指定されたtrackのコーデックがselectCodecのコーデックと等しいか
     bool isSelectedCodecTrack(const std::string &selectCodec, const AVStream *stream);
@@ -1029,6 +1096,7 @@ protected:
 
     //対象のパケットの必要な対象のストリーム情報へのポインタ
     AVDemuxStream *getPacketStreamData(const AVPacket *pkt);
+    AVDemuxStream *getStreamDataByLogicalIndex(const AVPacket *pkt);
 
     //qStreamPktL1をチェックし、framePosListから必要な音声パケットかどうかを判定し、
     //必要ならqStreamPktL2に移し、不要ならパケットを開放する
@@ -1078,6 +1146,18 @@ protected:
     tstring          m_logFramePosList;           //FramePosListの内容を入力終了時に出力する (デバッグ用)
     std::unique_ptr<FILE, fp_deleter> m_fpPacketList; // 読み取ったパケット情報を出力するファイル
     vector<uint8_t>  m_hevcMp42AnnexbBuffer;       //HEVCのmp4->AnnexB簡易変換用バッファ
+    // 入力プールの物理確保上限。m_inputVideoInfo.srcWidth/Heightのように現在の論理解像度に追従させない。
+    // 途中でこれを超えた場合は、サーフェスへのコピー前に明示エラーとする。
+    int              m_maxSrcWidth;
+    int              m_maxSrcHeight;
+    bool             m_suppressPulldownDetect;     // true: skip avgDuration *= 1.25 after bPulldown is detected. bPulldown itself is still set so log/diagnostic paths see it. Mirrors RGYInputAvcodecPrm::suppressPulldownMutation.
+    bool             m_pulldownDetected;           // true when getFirstFramePosAndFrameRate detected soft pulldown.
+    bool             m_hwaccelActive;
+    bool             m_hwFramePassDisabled;
+
+public:
+    void setSuppressPulldownDetect(bool v) { m_suppressPulldownDetect = v; }
+    bool getPulldownDetected() const { return m_pulldownDetected; }
 };
 
 #endif //ENABLE_AVSW_READER

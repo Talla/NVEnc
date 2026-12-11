@@ -3,11 +3,14 @@ name: Build Linux Packages
 on:
   push:
     branches:
-      - master
       - linux
       - ffmpeg5
-    tags:
-      - '*'
+  workflow_call:
+    inputs:
+      release_sha:
+        description: Release対象のcommit SHA
+        required: true
+        type: string
 
 jobs:
   build:
@@ -36,14 +39,13 @@ jobs:
       VAPOURSYNTH_HEADER_INC: /opt/nvenc_headers/vapoursynth-R72/include
       VSHIP_HEADER_INC: /opt/nvenc_headers/vship/src
 
-    name: Upload Release Asset
+    name: Build Linux Package
     runs-on: ubuntu-latest
     steps:
       - name: Prepare
         id: prep
         run: |
           REPOSITORY=$(echo ${{ github.repository }} | sed -e "s#.*/##")
-          VERSION=$(echo ${{ github.ref }} | sed -e "s#refs/tags/##g")
           NPROC=$(grep 'processor' /proc/cpuinfo | wc -l)
           OUTPUT_DIR=`pwd`/output
           LOCAL_USER_ID=$(id -u)
@@ -56,21 +58,20 @@ jobs:
           echo "local_group_id=${LOCAL_GROUP_ID}" >> $GITHUB_OUTPUT
 
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.release_sha || github.sha }}
           submodules: true
           fetch-depth: 0
 
-      - name: Verify tag matches VER_STR_FILEVERSION
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify checkout SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.release_sha || github.sha }}
         run: |
-          cd ${{ github.workspace }}
-          TAG=$(echo ${{ github.ref }} | sed -e "s#refs/tags/##g")
-          VER=$(sed -n 's/^#define VER_STR_FILEVERSION[ \t]*"\([^"]*\)".*$/\1/p' NVEncCore/rgy_version.h | tr -d '\r\n')
-          if [ "$TAG" = "$VER" ] || [ "${TAG#v}" = "$VER" ]; then
-            echo "Version OK: tag=${TAG}, header=${VER}"
-          else
-            echo "ERROR: Tag version (${TAG}) does not match VER_STR_FILEVERSION (${VER})" >&2
+          set -euo pipefail
+          ACTUAL_SHA=$(git rev-parse HEAD)
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: checkout SHA ($ACTUAL_SHA) does not match release SHA ($EXPECTED_SHA)." >&2
             exit 1
           fi
 
@@ -83,7 +84,7 @@ jobs:
 
       - name: Set up QEMU
         if: matrix.arch != 'x86_64'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Build Exec
         id: build_exec
@@ -98,7 +99,9 @@ jobs:
             VMAFPKG="${{ env.VMAF_PREFIX }}/lib/pkgconfig"
             FFPKG="${{ env.FFMPEG_PREFIX }}/lib/pkgconfig:${{ env.FFMPEG_PREFIX }}/lib/x86_64-linux-gnu/pkgconfig"
             export PKG_CONFIG_PATH="${VMAFPKG}:${FFPKG}${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
-            meson setup ./build . --buildtype=release -Db_lto=true -Denable_libplacebo=enabled -Dlibplacebo_static=true -Denable_vmaf=enabled -Dlibvmaf_static=true -Dcpp_args="['\''-I${{ env.AVISYNTH_HEADER_INC }}'\'','\''-I${{ env.VAPOURSYNTH_HEADER_INC }}'\'','\''-I${{ env.VSHIP_HEADER_INC }}'\'']"
+            meson setup ./build . --buildtype=release -Db_lto=true -Dlibass_static=true -Denable_libplacebo=enabled -Dlibplacebo_static=true -Denable_vmaf=enabled -Dlibvmaf_static=true -Dcpp_args="['\''-I${{ env.AVISYNTH_HEADER_INC }}'\'','\''-I${{ env.VAPOURSYNTH_HEADER_INC }}'\'','\''-I${{ env.VSHIP_HEADER_INC }}'\'']"
+            grep -F "#define LIBVMAF_STATIC_CUDA_LINK 1" ./build/rgy_config.h
+            grep -F "#define ENABLE_LIBVSHIP 1" ./build/rgy_config.h
           '
           docker exec build_pkg bash -lc "meson compile -C ./build -j${{ steps.prep.outputs.nproc }}"
           docker exec build_pkg bash -lc '
@@ -122,6 +125,8 @@ jobs:
             fi
             ./build/nvencc --version
             ./check_options.py -exe ./build/nvencc
+            ./build/nvencc --check-cmd-parse
+            ./build/nvencc --check-cmd-parse help
           '
           docker exec build_pkg cp ./build/nvencc ./nvencc
           docker exec build_pkg ./build_${{ env.PKG_TYPE }}.sh
@@ -135,17 +140,9 @@ jobs:
         run: |
           7z h -scrc* ${{ steps.build_exec.outputs.pkgfile }}
 
-      - name: Upload Release Asset
-        id: upload-release-asset 
-        uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: ${{ steps.build_exec.outputs.pkgfile }}
-
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nvencc_${{ matrix.dockerimg }}_${{ matrix.pkgtype }}
           path: ${{ steps.build_exec.outputs.pkgfile }}
+          retention-days: 30

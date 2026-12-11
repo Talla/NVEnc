@@ -32,6 +32,7 @@
 #include "rgy_input.h"
 #include "rgy_filesystem.h"
 #include "cpu_info.h"
+#include "rgy_avutil.h"
 
 static bool output_is_pipe(const RGYParamCommon *common) {
     return 0 == _tcscmp(common->outputFilename.c_str(), _T("-"))
@@ -234,7 +235,90 @@ std::vector<int> read_keyfile(tstring keyfile) {
     return vector<int>(s.begin(), s.end());
 }
 
+// RGYPreviewInputScopeが設定し、RGYInput::configurePreviewWindow()が読む値。
+// 入力の初期化は別スレッドで行われることがあるため、atomicにしておく。
+static std::atomic<bool> g_previewInputEnabled(false);
+static std::atomic<std::atomic<bool>*> g_previewInputAbort(nullptr);
+static std::atomic<int64_t> g_previewOutputStartUs(INT64_MIN);
+
+RGYPreviewInputScope::RGYPreviewInputScope(bool enabled, std::atomic<bool> *abort, int64_t outputStartUs) :
+    m_previousEnabled(g_previewInputEnabled), m_previousAbort(g_previewInputAbort), m_previousOutputStartUs(g_previewOutputStartUs) {
+    g_previewInputEnabled = enabled;
+    g_previewInputAbort = enabled ? abort : nullptr;
+    g_previewOutputStartUs = enabled ? outputStartUs : INT64_MIN;
+}
+RGYPreviewInputScope::~RGYPreviewInputScope() {
+    g_previewInputEnabled = m_previousEnabled;
+    g_previewInputAbort = m_previousAbort;
+    g_previewOutputStartUs = m_previousOutputStartUs;
+}
+
+void RGYInput::configurePreviewWindow(int64_t frames) {
+    // 要求の設定を取り込み、前回の結果を消す。
+    // 窓の開始時刻とキーフレームは、この後の入力の初期化(seek)の中で決まる。
+    m_preview.enabled = g_previewInputEnabled;
+    m_preview.abort = g_previewInputAbort;
+    m_preview.outputStartUs = g_previewOutputStartUs;
+    m_preview.limit = frames;
+    m_preview.start = INT64_MIN;
+    m_preview.timebase = {};
+    m_preview.keyPts = INT64_MIN;
+    m_preview.keepBeforeStart = false;
+    m_preview.accepted.store(0);
+    m_preview.report = m_preview.enabled;
+    m_preview.beforeStart = m_preview.droppedBeforeStart = m_preview.afterLimit = 0;
+}
+
+RGYPreviewOutputCutoff RGYInput::previewOutputCutoff() const {
+    RGYPreviewOutputCutoff cutoff;
+    if (!m_preview.enabled) {
+        // 窓を使わない(従来の--seekへ戻した)場合は、何も捨てない。
+        // outputStartUsは入力の絶対時刻なので、従来の--seekの出力時刻とは比べられない。
+        return cutoff;
+    }
+    cutoff.dropBeforeStart = m_preview.keepBeforeStart;
+    cutoff.start = m_preview.start;
+    cutoff.timebase = m_preview.timebase;
+    cutoff.outputStartUs = m_preview.outputStartUs;
+    return cutoff;
+}
+
+RGY_ERR RGYInput::checkPreviewWindow(int64_t pts, rgy_rational<int> timebase, bool& keep) {
+    keep = true;
+    if (!m_preview.enabled) return RGY_ERR_NONE;
+    keep = false;
+    if (previewWindowFinished()) {
+        // 上限に達した後にデコーダから出てきたフレームは、窓の外なので捨てる。
+        m_preview.afterLimit++;
+        return RGY_ERR_NONE;
+    }
+    if (pts == INT64_MIN || !timebase.is_valid() || !m_preview.timebase.is_valid()) return RGY_ERR_INVALID_PARAM;
+#if ENABLE_AVSW_READER
+    const bool beforeStart = av_compare_ts(pts, av_make_q(timebase), m_preview.start, av_make_q(m_preview.timebase)) < 0;
+#else
+    const bool beforeStart = rational_rescale(pts, timebase, m_preview.timebase) < m_preview.start;
+#endif
+    if (beforeStart) {
+        // キーフレームから窓の開始時刻までの間に復号したフレーム。窓の枚数には数えない。
+        // keepBeforeStartなら、フィルタへ渡して時間方向のフィルタの状態を作り、出力の直前で捨てる。
+        //   キーフレームが開始時刻に近いときの扱い。decimateなどの周期を持つフィルタは、
+        //   入力の最初のフレームから周期を数えるので、キーフレームから入力して周期の位置をそろえる。
+        // そうでなければ、ここで捨ててフィルタへ渡さない。
+        //   キーフレームが遠いときに、全部をフィルタへ通すと時間がかかりすぎるため。
+        //   この場合の暖機は、Viewerが窓を前へ広げて行う。
+        // どちらにするかは、RGYInputAvcodec::seekPreviewWindow()が決める。
+        m_preview.beforeStart++;
+        keep = m_preview.keepBeforeStart;
+        if (!keep) m_preview.droppedBeforeStart++;
+        return RGY_ERR_NONE;
+    }
+    m_preview.accepted.fetch_add(1);
+    keep = true;
+    return RGY_ERR_NONE;
+}
+
 RGYInput::RGYInput() :
+    m_preview(),
     m_encSatusInfo(),
     m_inputVideoInfo(),
     m_inputCsp(RGY_CSP_NA),
@@ -242,7 +326,7 @@ RGYInput::RGYInput() :
     m_printMes(),
     m_inputInfo(),
     m_readerName(_T("unknown")),
-    m_seek(std::make_pair(0.0f, 0.0f)),
+    m_seek(std::make_pair(0.0, 0.0)),
     m_trimParam(),
     m_poolPkt(nullptr),
     m_poolFrame(nullptr),
@@ -352,6 +436,15 @@ void RGYInput::CreateInputInfo(const TCHAR *inputTypeName, const TCHAR *inputCSp
     }
 
     m_inputInfo = ss.str();
+}
+
+void RGYInput::addSeekToInputInfo(int startFrame) {
+    if (startFrame <= 0 || m_inputVideoInfo.fpsN <= 0 || m_inputVideoInfo.fpsD <= 0) {
+        return;
+    }
+    const double sec = (double)startFrame * (double)m_inputVideoInfo.fpsD / (double)m_inputVideoInfo.fpsN;
+    m_seek.first = sec;
+    m_inputInfo += strsprintf(_T("\n         seek: %s"), print_time(sec).c_str());
 }
 
 #include "rgy_avutil.h"
@@ -479,6 +572,7 @@ RGY_ERR initReaders(
     const bool vpp_afs,
     const bool vpp_rff,
     const bool vpp_require_hdr_metadata,
+    const bool vpp_ivtc_expand_active,
     RGYPoolAVPacket *poolPkt,
     RGYPoolAVFrame *poolFrame,
     RGYListRef<RGYFrameDataQP> *qpTableListRef,
@@ -515,6 +609,14 @@ RGY_ERR initReaders(
 #endif
         }
     }
+
+#if ENCODER_VCEENC
+    // VCEではhwデコーダ使用時はrffの処理に対応していないため、
+    // 入力形式の自動判定後にavhwを無効化する。
+    if (input->type == RGY_INPUT_FMT_AVANY && vpp_rff) {
+        input->type = RGY_INPUT_FMT_AVSW;
+    }
+#endif
 
     //Check if selected format is enabled
     if (input->type == RGY_INPUT_FMT_AVS && !ENABLE_AVISYNTH_READER) {
@@ -560,6 +662,13 @@ RGY_ERR initReaders(
     inputPrm.poolFrame = poolFrame;
     inputPrm.tcfileIn = common->tcfileIn;
     inputPrm.timebase = common->timebase;
+    inputPrm.seekSec = common->seekSec;
+    if (common->seekSec > 0.0f && common->tcfileIn.length() > 0
+        && (input->type == RGY_INPUT_FMT_AVI || input->type == RGY_INPUT_FMT_AVS
+            || input->type == RGY_INPUT_FMT_VPY || input->type == RGY_INPUT_FMT_VPY_MT)) {
+        log->write(RGY_LOG_ERROR, RGY_LOGT_IN, _T("--seek not supported with --tcfile-in.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
     log->write(RGY_LOG_DEBUG, RGY_LOGT_IN, _T("Set csp thread param: %s.\n"), inputPrm.threadParamCsp.desc().c_str());
     RGYInputPrm *pInputPrm = &inputPrm;
 
@@ -670,6 +779,7 @@ RGY_ERR initReaders(
         inputInfoAVCuvid.queueInfo = (perfMonitor) ? perfMonitor->GetQueueInfoPtr() : nullptr;
         inputInfoAVCuvid.HWDecCodecCsp = &HWDecCodecCsp;
         inputInfoAVCuvid.videoDetectPulldown = !vpp_rff && !vpp_afs && common->AVSyncMode == RGY_AVSYNC_AUTO;
+        inputInfoAVCuvid.suppressPulldownMutation = vpp_ivtc_expand_active;
         inputInfoAVCuvid.parseHDRmetadata = common->maxCll == maxCLLSource || common->masterDisplay == masterDisplaySource || vpp_require_hdr_metadata;
         inputInfoAVCuvid.hdr10plusMetadataCopy = common->hdr10plusMetadataCopy || vpp_require_hdr_metadata;
         inputInfoAVCuvid.doviRpuMetadataCopy = common->doviRpuMetadataCopy || vpp_require_hdr_metadata;
@@ -681,6 +791,9 @@ RGY_ERR initReaders(
         inputInfoAVCuvid.timestampPassThrough = common->timestampPassThrough;
         inputInfoAVCuvid.keepLeadingFrames = common->keepLeadingFrames;
         inputInfoAVCuvid.hevcbsf = common->hevcbsf;
+        // reader側の解像度変更ガードと、pipeline側の入力サーフェス確保上限は必ず同じ値にする。
+        // この伝達を忘れると、サーフェスは拡大済みでもreaderが従来の初期解像度を上限として拒否する。
+        inputInfoAVCuvid.adaptResolution = common->adaptResolution;
         inputInfoAVCuvid.avswDecoder = inprm->avswDecoder;
         pInputPrm = &inputInfoAVCuvid;
         log->write(RGY_LOG_DEBUG, RGY_LOGT_IN, _T("avhw/sw reader selected.\n"));

@@ -94,7 +94,7 @@ using std::shared_ptr;
 template<typename T>
 static bool rgy_is_pow2(T i) {
     static_assert(std::is_integral<T>::value, "rgy_is_pow2 is defined only for integer.");
-    return (i & (i - 1)) != 0;
+    return i != 0 && (i & (i - 1)) == 0;
 }
 template<typename T>
 static T rgy_ceil_int(T i, T div) {
@@ -575,6 +575,8 @@ public:
     }
 };
 
+int64_t rational_rescale(int64_t v, rgy_rational<int> from, rgy_rational<int> to);
+
 static int64_t rgy_change_scale(int64_t t, const rgy_rational<int>& scale_in, const rgy_rational<int>& scale_out) {
     rgy_rational<int64_t> a = rgy_rational<int64_t>(scale_in.n(), scale_in.d());
     rgy_rational<int64_t> b = rgy_rational<int64_t>(scale_out.n(), scale_out.d());
@@ -980,8 +982,10 @@ static inline int replace(WCHAR *str, size_t nSize, const WCHAR *old_str, const 
 }
 
 static void *find_data(const void *data_to_search, size_t data_to_search_len, const void *data_to_find, size_t data_to_find_len) {
+    if (data_to_find_len == 0 || data_to_find_len > data_to_search_len)
+        return NULL;
     const BYTE *search_fin = (const BYTE *)data_to_search + (data_to_search_len - data_to_find_len);
-    for (const BYTE *ptr = (const BYTE *)data_to_search; ptr < search_fin; ptr++)
+    for (const BYTE *ptr = (const BYTE *)data_to_search; ptr <= search_fin; ptr++)
         if (0 == memcmp(ptr, data_to_find, data_to_find_len))
             return (void *)ptr;
     return NULL;

@@ -276,7 +276,7 @@ SubImageData NVEncFilterSubburn::textRectToImage(const ASS_Image *image, cudaStr
 
 RGY_ERR NVEncFilterSubburn::procFrameText(RGYFrameInfo *pOutputFrame, int64_t frameTimeMs, cudaStream_t stream) {
     int nDetectChange = 0;
-    const auto frameImages = ass_render_frame(m_assRenderer.get(), m_assTrack.get(), frameTimeMs, &nDetectChange);
+    const auto frameImages = m_ass.p_ass_render_frame()(m_assRenderer.get(), m_assTrack.get(), frameTimeMs, &nDetectChange);
 
     if (!frameImages) {
         m_subImages.clear();
@@ -489,6 +489,8 @@ SubImageData NVEncFilterSubburn::bitmapRectToImage(const AVSubtitleRect *rect, c
         y_pos = ALIGN((int)(outputFrame->height * y_factor + 0.5f), 2);
         y_pos = std::min(y_pos, outputFrame->height - rect->h);
     }
+    x_pos = std::max(0, x_pos);
+    y_pos = std::max(0, y_pos);
     return SubImageData(std::move(frame), std::move(frameTemp), std::move(bufCPU), x_pos, y_pos);
 }
 

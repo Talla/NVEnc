@@ -54,6 +54,11 @@
 using std::unique_ptr;
 using std::shared_ptr;
 
+// 常駐プレビューではライターの破棄後も標準出力を保持する。
+void rgy_output_set_preview_server_mode(bool enabled);
+// 常駐プレビューで共有する動作モードを参照する。
+bool rgy_output_is_preview_server_mode();
+
 enum OutputType {
     OUT_TYPE_NONE = 0,
     OUT_TYPE_BITSTREAM,
@@ -86,35 +91,46 @@ private:
     int64_t last_input_frame_id;
     int64_t offset;
     int64_t last_clean_id;
+    // 負timestampは正当値なので、初期化状態はtimestamp値ではなくboolで管理する。
+    bool has_last_add_pts;
+    bool has_last_check_pts;
     bool timestampPassThrough;
     bool noDurationFix; // durationの修正を行わない場合にtrue
 public:
-    RGYTimestamp(bool timestampPassThrough_, bool noDurationFix_) : m_frame(), mtx(), last_add_pts(-1), last_check_pts(-1), offset(0), last_clean_id(-1), timestampPassThrough(timestampPassThrough_), noDurationFix(noDurationFix_) {};
+    RGYTimestamp(bool timestampPassThrough_, bool noDurationFix_) : m_frame(), mtx(), last_add_pts(AV_NOPTS_VALUE), last_check_pts(AV_NOPTS_VALUE), last_input_frame_id(-1), offset(0), last_clean_id(-1), has_last_add_pts(false), has_last_check_pts(false), timestampPassThrough(timestampPassThrough_), noDurationFix(noDurationFix_) {};
     ~RGYTimestamp() {};
     void clear() {
         std::lock_guard<std::mutex> lock(mtx);
         m_frame.clear();
-        last_check_pts = -1;
+        last_add_pts = AV_NOPTS_VALUE;
+        last_check_pts = AV_NOPTS_VALUE;
+        has_last_add_pts = false;
+        has_last_check_pts = false;
         offset = 0;
     }
     void add(int64_t pts, int64_t inputFrameId, int64_t encodeFrameId, int64_t duration, std::vector<std::shared_ptr<RGYFrameData>> metadatalist) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (last_add_pts >= 0) { // 前のフレームのdurationの更新
+        if (has_last_add_pts) { // 前のフレームのdurationの更新
             auto& last_add_pos = m_frame.find(last_add_pts)->second;
             if (!noDurationFix) last_add_pos.duration = pts - last_add_pos.timestamp;
             if (duration == 0) duration = last_add_pos.duration;
         }
         m_frame[pts] = RGYTimestampMapVal(pts, inputFrameId, encodeFrameId, duration, metadatalist);
         last_add_pts = pts;
+        has_last_add_pts = true;
     }
     RGYTimestampMapVal check(int64_t pts) {
-        if (last_check_pts < 0 && pts > 0 && !timestampPassThrough) {
+        if (!has_last_check_pts && pts > 0 && !timestampPassThrough) {
             offset = -pts;
         }
         std::lock_guard<std::mutex> lock(mtx);
         pts += offset;
         auto pos = m_frame.find(pts);
-        if (pos == m_frame.end()) {
+        // bobの追加出力が直前と同じtimestampを持つ場合も、未設定timestampと同様にフレーム間へ補間する。
+        if (pos == m_frame.end() || (has_last_check_pts && pos->second.timestamp == last_check_pts)) {
+            if (!has_last_check_pts) {
+                return RGYTimestampMapVal();
+            }
             auto& last_check_pos = m_frame.find(last_check_pts)->second;
             pts = last_check_pos.timestamp + last_check_pos.duration / 2;
             auto next_pts = last_check_pos.timestamp + last_check_pos.duration;
@@ -124,12 +140,15 @@ public:
         }
         last_input_frame_id = pos->second.inputFrameId;
         last_check_pts = pos->second.timestamp;
+        has_last_check_pts = true;
         return pos->second;
     }
-    void clean(const int64_t current_id) {
+    void clean(const RGYTimestampMapVal& current) {
+        const auto current_id = (current.encodeFrameId >= 0) ? current.encodeFrameId : current.inputFrameId;
         if (current_id >= last_clean_id + 64) {
             for (auto it = m_frame.begin(); it != m_frame.end();) {
-                if (it->second.inputFrameId < current_id - 64) {
+                const auto frame_id = (it->second.encodeFrameId >= 0) ? it->second.encodeFrameId : it->second.inputFrameId;
+                if (frame_id < current_id - 64) {
                     it = m_frame.erase(it);
                 } else {
                     it++;
@@ -151,7 +170,7 @@ public:
             return RGYTimestampMapVal();
         }
         auto ret = pos->second;
-        clean(ret.inputFrameId);
+        clean(ret);
         return ret;
     }
     RGYTimestampMapVal get(int64_t pts) {
@@ -161,7 +180,7 @@ public:
             return RGYTimestampMapVal();
         }
         auto ret = pos->second;
-        clean(ret.inputFrameId);
+        clean(ret);
         return ret;
     }
 };
@@ -289,17 +308,32 @@ struct RGYOutputRawPEExtHeader {
 static_assert(std::is_trivially_copyable<RGYOutputRawPEExtHeader>::value);
 
 static const size_t RGY_PE_EXT_HEADER_DATA_NORMAL_BUF_SIZE = 32 * 1024;
- 
+
+// RGYOutput に渡す、エンコーダの挙動に由来する補正パラメータ。
+// 映像ストリーム自身を記述する VideoInfo とは性質が異なるので分けて扱う。
+struct RGYOutputEncoderPrm {
+    // VA-API HEVC は SPS を符号化ブロックの境界まで拡張して出力するため、
+    // 出力解像度へ戻す conformance window を BSF で後付けする。
+    bool hevcConformanceWindow = false;
+    // mesa radeonsi の VA-API H.264 encoder は、色記述+SAR が入った SPS の
+    // packed header 解析で無限ループするため、SPS の色記述・SAR を
+    // エンコーダに設定していない (RGYEncoderVA::init)。
+    // h264_metadata BSF で出力側へ後付けする。
+    bool deferSpsVuiToBsf = false;
+};
+
 class RGYOutput {
 public:
     RGYOutput();
     virtual ~RGYOutput();
 
-    RGY_ERR Init(const TCHAR *strFileName, const VideoInfo *videoOutputInfo, const void *prm, shared_ptr<RGYLog> log, shared_ptr<EncodeStatus> encSatusInfo) {
+    RGY_ERR Init(const TCHAR *strFileName, const VideoInfo *videoOutputInfo, const void *prm, shared_ptr<RGYLog> log, shared_ptr<EncodeStatus> encSatusInfo,
+        const RGYOutputEncoderPrm &encPrm = RGYOutputEncoderPrm()) {
         Close();
         m_printMes = log;
         m_encSatusInfo = encSatusInfo;
         m_outFilename = strFileName;
+        m_encPrm = encPrm;
         if (videoOutputInfo) {
             m_VideoOutputInfo = *videoOutputInfo;
         }
@@ -385,6 +419,8 @@ protected:
     tstring     m_strWriterName;
     tstring     m_strOutputInfo;
     VideoInfo   m_VideoOutputInfo;
+    // エンコーダの挙動に由来する補正 (conformance window / SPS VUI の BSF 後付け)
+    RGYOutputEncoderPrm m_encPrm;
     std::shared_ptr<RGYLog> m_printMes;  //ログ出力
     std::unique_ptr<char, malloc_deleter>            m_outputBuffer;
     std::unique_ptr<uint8_t, aligned_malloc_deleter> m_readBuffer;
@@ -464,6 +500,7 @@ RGY_ERR initWriters(
     const VideoInfo *input,
     const RGYParamControl *ctrl,
     const VideoInfo outputVideoInfo,
+    const RGYOutputEncoderPrm &encPrm,
     const sTrimParam &trimParam,
     const rgy_rational<int> outputTimebase,
 #if ENABLE_AVSW_READER
@@ -488,6 +525,9 @@ RGY_ERR initWriters(
 
 struct YUVWriterParam {
     bool bY4m;
+    bool y4mTimestamp;
+    rgy_rational<int> outputTimebase;
+    RGYPreviewOutputCutoff previewCutoff; // --preview-serverで、pipeへ書く前に捨てるフレームの条件
 };
 
 class RGYOutFrame : public RGYOutput {
@@ -501,7 +541,13 @@ public:
 protected:
     virtual RGY_ERR Init(const TCHAR *strFileName, const VideoInfo *pOutputInfo, const void *prm) override;
 
+    // 出力本体とUV読出用の領域を同じ確保に置き、解像度が変わっても容量を再利用する。
+    std::unique_ptr<uint8_t, aligned_malloc_deleter> m_frameBuffer;
+    size_t m_frameBufferCapacity = 0;
     bool m_bY4m;
+    bool m_y4mTimestamp;
+    rgy_rational<int> m_outputTimebase;
+    RGYPreviewOutputCutoff m_previewCutoff; // --preview-serverで、pipeへ書く前に捨てるフレームの条件
 };
 
 #endif //__RGY_OUTPUT_H__

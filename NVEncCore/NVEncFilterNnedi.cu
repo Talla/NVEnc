@@ -1,10 +1,10 @@
 ﻿// -----------------------------------------------------------------------------------------
-// NVEnc by rigaya
+// QSVEnc/NVEnc/VCEEnc by rigaya
 // -----------------------------------------------------------------------------------------
 //
 // The MIT License
 //
-// Copyright (c) 2014-2016 rigaya
+// Copyright (c) 2026 rigaya
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -26,1322 +26,572 @@
 //
 // ------------------------------------------------------------------------------------------
 
-#include <map>
-#include <array>
-#include <iostream>
-#include <fstream>
-#include <algorithm>
-#include <numeric>
-#define _USE_MATH_DEFINES
-#include <cmath>
-#include "convert_csp.h"
 #include "NVEncFilterNnedi.h"
-#include "rgy_prm.h"
-#pragma warning (push)
-#pragma warning (disable: 4819)
-#include "cuda_runtime.h"
-#if __CUDACC_VER_MAJOR__ >= 10
-#include "cuda_fp16.h"
-#include "cuda_fp16.hpp"
-#endif
-#include "device_launch_parameters.h"
-#pragma warning (pop)
-#include "rgy_cuda_util_kernel.h"
+#include "convert_csp.h"
 #include "rgy_filesystem.h"
 #include "rgy_resource.h"
+#include "rgy_cuda_util_kernel.h"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
 
-static const int NNEDI_BLOCK_X       = 32;
-static const int NNEDI_BLOCK_Y       = 8;
+RGY_ERR launchNVEncNnediPredictorU8Fast(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
+RGY_ERR launchNVEncNnediPredictorU8Slow(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
+RGY_ERR launchNVEncNnediPredictorU16Fast(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
+RGY_ERR launchNVEncNnediPredictorU16Slow(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *predictorWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax,
+    int nsize, int nns, cudaStream_t stream);
 
-static const int weight0size = 49 * 4 + 5 * 4 + 9 * 4;
-static const int weight0sizenew = 4 * 65 + 4 * 5;
+namespace {
 
-__device__ __inline__
-static float exp_(float val) {
-    return __expf(clamp(val, -80.0f, 80.0f));
-}
+static constexpr std::array<RGYNnediNSizeDesc, 7> NNEDI_NSIZE_DESC = {
+    RGYNnediNSizeDesc{  8, 6 },
+    RGYNnediNSizeDesc{ 16, 6 },
+    RGYNnediNSizeDesc{ 32, 6 },
+    RGYNnediNSizeDesc{ 48, 6 },
+    RGYNnediNSizeDesc{  8, 4 },
+    RGYNnediNSizeDesc{ 16, 4 },
+    RGYNnediNSizeDesc{ 32, 4 },
+};
 
-#define ENABLE_CUDA_FP16_DEVICE (__CUDACC_VER_MAJOR__ >= 10 && __CUDA_ARCH__ >= 530)
-#define ENABLE_CUDA_FP16_HOST   (__CUDACC_VER_MAJOR__ >= 10)
-
-//dot_product1で重み(nns)方向のループアンロールを行う
-//これにより、一度sharedメモリからレジスタにのせたpixel情報を使いまわすことができる
-#define ENABLE_DP1_WEIGHT_LOOP_UNROLL 1
-
-//ENABLE_DP1_WEIGHT_LOOP_UNROLLに対応して通常の重みの並び [nns*2][nnxy]を変更する
-//並びは[nns/WEIGHT_LOOP][nnxy][WEIGHT_LOOP][2]
-#define ENABLE_DP1_WEIGHT_ARRAY_OPT (1 && ENABLE_DP1_WEIGHT_LOOP_UNROLL)
-
-//shuffle命令を使ったweight係数の分配により高速化する
-#define ENABLE_DP1_SHUFFLE_OPT 1
-
-#define SSRC(x,y) ((y)*(ssrc_dim)+(x))
-#define SPIX(x,y) ((y)*(spix_dim)+(x))
-#define SWHT_IDX(i,thIdWeight) ((thIdWeight)*sweight_dim+(i))
-
-__device__ __inline__
-float elliott(float val) {
-    return val * __frcp_rn(1.0f + fabs(val));
-}
-#if ENABLE_CUDA_FP16_HOST
-__device__ __inline__
-__half2 __half2_abs(__half2 val) {
-    __half2 h;
-    RGY_HALF2_TO_UI(h) = RGY_HALF2_TO_UI(val) & 0x7fff7fffu;
-    return h;
-}
-
-__device__ __inline__
-__half2 elliott(__half2 val) {
-#if ENABLE_CUDA_FP16_DEVICE
-    return val * h2rcp(__float2half2_rn(1.0f) + __half2_abs(val));
-#else
-    return val; //dummy
-#endif
-}
+static constexpr std::array<int, 5> NNEDI_NNS_VALUE = { 16, 32, 64, 128, 256 };
+#if defined(_WIN32) || defined(_WIN64)
+static const TCHAR *NNEDI_DEFAULT_WEIGHT_FILE = _T("nnedi3_weights.bin");
 #endif
 
-template<int pix_x_per_thread, int thread_y_loop, bool load_for_interp, typename TypePixel, int bit_depth>
-__device__ __inline__
-void load_texSrc(float *const ptr_src, const int ssrc_dim, TypePixel *const ptr_pix, const int spix_dim, cudaTextureObject_t texSrc, const int nnx, const int nny, const int nnx_2_m1, const int nny_2, const int thIdX, const int thIdY) {
-    for (int y = 0; y + thIdY < NNEDI_BLOCK_Y * thread_y_loop + nny; y += NNEDI_BLOCK_Y) {
-        for (int x = 0; x + thIdX < ssrc_dim; x += NNEDI_BLOCK_X) {
-            const float px = blockIdx.x * NNEDI_BLOCK_X /*blockDim.x*/ * pix_x_per_thread + thIdX + x - nnx_2_m1 + 0.5f;
-            const float py = blockIdx.y * NNEDI_BLOCK_Y /*blockDim.y*/ * thread_y_loop + thIdY + y - nny_2 + 0.5f;
-            const float value = (float)tex2D<float>(texSrc, px, py);
-            ptr_src[SSRC(x + thIdX, y + thIdY)] = value * 256.0f; //floatのときはここで256倍して8bit相当に戻す
-            if (load_for_interp && 0 <= thIdX + x - nnx_2_m1 && thIdX + x - nnx_2_m1 < spix_dim) {
-                ptr_pix[SPIX(x + thIdX - nnx_2_m1, y + thIdY)] = (TypePixel)(value * (float)(1<<bit_depth) + 0.5f);
-            }
-        }
-    }
-}
-#if ENABLE_CUDA_FP16_HOST
-template<int pix_x_per_thread, int thread_y_loop, bool load_for_interp, typename TypePixel, int bit_depth>
-__device__ __inline__
-void load_texSrc(__half2 *const ptr_src, const int ssrc_dim, TypePixel *const ptr_pix, const int spix_dim, cudaTextureObject_t texSrc, const int nnx, const int nny, const int nnx_2_m1, const int nny_2, const int thIdX, const int thIdY) {
-#if ENABLE_CUDA_FP16_DEVICE
-    static_assert(pix_x_per_thread == 1 || pix_x_per_thread == 4, "pix_x_per_thread == 1 or 4");
-    if (pix_x_per_thread == 1) {
-        //sharedメモリ上に、以下のように重複配置する
-        // | 0, 1 | 1, 2 | 2, 3 | 3, 4 | 4, 5 | ...
-        for (int y = 0; y + thIdY < NNEDI_BLOCK_Y * thread_y_loop + nny; y += NNEDI_BLOCK_Y) {
-            for (int x = 0; x + thIdX < ssrc_dim; x += NNEDI_BLOCK_X) {
-                const float px = blockIdx.x * NNEDI_BLOCK_X /*blockDim.x*/ + thIdX + x - nnx_2_m1 + 0.5f;
-                const float py = blockIdx.y * NNEDI_BLOCK_Y /*blockDim.y*/ * thread_y_loop + thIdY + y - nny_2 + 0.5f;
-                const float v0 = tex2D<float>(texSrc, px, py);
-                const float v1 = tex2D<float>(texSrc, px+1.0f, py);
-                ptr_src[SSRC(x + thIdX, y + thIdY)] = __floats2half2_rn(v0, v1); //half2のときはここでは256倍せず、0～1の範囲を使用する
-                if (load_for_interp && 0 <= thIdX + x - nnx_2_m1 && thIdX + x - nnx_2_m1 < spix_dim) {
-                    ptr_pix[SPIX(x + thIdX - nnx_2_m1, y + thIdY)] = (TypePixel)(v0 * (float)(1<<bit_depth) + 0.5f);
-                }
-            }
-        }
-    } else { //pix_x_per_thread == 4
-        //sharedメモリ上に、以下のように配置する
-        // | 0, 1 | 2, 3 | 4, 5 | ...
-        for (int y = 0; y + thIdY < NNEDI_BLOCK_Y * thread_y_loop + nny; y += NNEDI_BLOCK_Y) {
-            for (int x = 0; x + thIdX < ssrc_dim; x += NNEDI_BLOCK_X) {
-                const int load_x = (thIdX + x) * 2 - nnx_2_m1;
-                const float px = blockIdx.x * NNEDI_BLOCK_X /*blockDim.x*/ * pix_x_per_thread + load_x + 0.5f;
-                const float py = blockIdx.y * NNEDI_BLOCK_Y /*blockDim.y*/ * thread_y_loop + thIdY + y - nny_2 + 0.5f;
-                const float v0 = tex2D<float>(texSrc, px, py);
-                const float v1 = tex2D<float>(texSrc, px+1.0f, py);
-                ptr_src[SSRC(x + thIdX, y + thIdY)] = __floats2half2_rn(v0, v1); //half2のときはここでは256倍せず、0～1の範囲を使用する
-                if (load_for_interp && 0 <= load_x && load_x < spix_dim) {
-                    struct __align__(sizeof(TypePixel) * 2) TypePixel2 {
-                        TypePixel x, y;
-                    } p;
-                    p.x = (TypePixel)(v0 * (float)(1<<bit_depth) + 0.5f);
-                    p.y = (TypePixel)(v1 * (float)(1<<bit_depth) + 0.5f);
-                    *(TypePixel2 *)&ptr_pix[SPIX(load_x, y + thIdY)] = p;
-                }
-            }
-        }
-    }
-#endif //#if ENABLE_CUDA_FP16_DEVICE
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
+struct RGYNnediPlaneValueRange {
+    int planeRangeMode;
+    int valMin;
+    int valMax;
+};
 
-template<typename TypePixel, int bit_depth>
-__device__ __inline__
-TypePixel prescreen_flag() {
-    return (1<<bit_depth)-1;
+static const TCHAR *nnedi_nsize_name(const int nsize) {
+    static const TCHAR *names[] = {
+        _T("8x6"), _T("16x6"), _T("32x6"), _T("48x6"), _T("8x4"), _T("16x4"), _T("32x4")
+    };
+    return (0 <= nsize && nsize < (int)_countof(names)) ? names[nsize] : _T("unknown");
 }
 
-template<typename T> __device__ __inline__ T setval(float val);
-template<> __device__ __inline__ float setval(float val) { return val; };
-template<typename TypeCalc> __device__ __inline__ constexpr int kernel_comute_network1_calc_scale_step();
-template<> __device__ __inline__ constexpr int kernel_comute_network1_calc_scale_step<float>() { return 1; };
-template<int thread_y_loop, int nns>
-__device__ __inline__ bool compute_kernel0_get_flag_original(const float ret[thread_y_loop][nns], int ithy) {
-    return (fmaxf(ret[ithy][2], ret[ithy][3]) <= fmaxf(ret[ithy][0], ret[ithy][1]));
-}
-template<int thread_y_loop, int nns>
-__device__ __inline__ void compute_kernel0_get_flags_new(bool flags[4], const float ret[thread_y_loop][nns], int ithy) {
-    flags[0] = ret[ithy][0] > 0.0f;
-    flags[1] = ret[ithy][1] > 0.0f;
-    flags[2] = ret[ithy][2] > 0.0f;
-    flags[3] = ret[ithy][3] > 0.0f;
-}
-#if ENABLE_CUDA_FP16_HOST
-template<> __device__ __inline__ constexpr int kernel_comute_network1_calc_scale_step<__half2>() { return 2; };
-template<> __device__ __inline__ __half setval(float val) { return __half(val); };
-template<> __device__ __inline__ __half2 setval(float val) { return __float2half2_rn(val); }
-__device__ __inline__ __half half_max(const __half& a, const __half& b) {
-#if ENABLE_CUDA_FP16_DEVICE
-    return a < b ? b : a;
-#else
-    return a; //dummy
-#endif
-}
-template<int thread_y_loop, int nns>
-__device__ __inline__ bool compute_kernel0_get_flag_original(const __half2 ret[thread_y_loop][nns], int ithy) {
-#if ENABLE_CUDA_FP16_DEVICE
-    //__hlaf2には重み方向に2つの値が入っている
-    //やっていることはfloat版と同じ
-    return (half_max(ret[ithy][1].x, ret[ithy][1].y) <= half_max(ret[ithy][0].x, ret[ithy][0].y));
-#else
-    return true; //dummy
-#endif
-}
-template<int thread_y_loop, int nns>
-__device__ __inline__ void compute_kernel0_get_flags_new(bool flags[4], const __half2 ret[thread_y_loop][nns], int ithy) {
-#if ENABLE_CUDA_FP16_DEVICE
-    flags[0] = ret[ithy][0].x > __half(0.0f);
-    flags[1] = ret[ithy][0].y > __half(0.0f);
-    flags[2] = ret[ithy][1].x > __half(0.0f);
-    flags[3] = ret[ithy][1].y > __half(0.0f);
-#endif //#if ENABLE_CUDA_FP16_DEVICE
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
-
-template<bool scale_dummy, bool src_is_frame, int thread_y_loop, int weight_loop, bool prescreen_new>
-__device__ __inline__
-void dot_product0(
-    float sum[thread_y_loop][weight_loop],
-    const float *const ptr_src, const int ssrc_dim,
-    const float *const ptr_weight, const int sweight_dim,
-    const float *__restrict__ weight_offset,
-    const int nnx, const int nny, const int thIdX, const int thIdY,
-    const int pix_x_per_thread,
-    const float mstd[thread_y_loop][4]
-) {
-    #pragma unroll
-    for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-        #pragma unroll
-        for (int i = 0; i < weight_loop; i++) {
-            sum[ithy][i] = 0.0f;
-        }
-    }
-    const auto *ptr_w = ptr_weight;
-    for (int y = 0; y < nny; y++) {
-        const int src_index = (src_is_frame)
-            //srcがフレームのキャッシュを指しているとき
-            //通常、pix_x_per_thread=1なので、thIdXによって各スレッドが担当するpixelをロードする
-            //pre_screen=newの時には各スレッドが4pixel担当するので、pix_x_per_threadが4になり、とびとびの値をロードする
-            ? SSRC(thIdX * pix_x_per_thread, thIdY * thread_y_loop + y)
-            //kernel_comute_network0で、srcがptr_tmpの計算結果の場合
-            //担当pixelはstmp_dim(ssrc_dim)ごとに並んでいるので、x=0、y=担当行でロードする
-            : SSRC(0, thIdY * thread_y_loop * NNEDI_BLOCK_X + thIdX);
-        const auto *ptr_s = &ptr_src[src_index];
-
-        for (int x = 0; x < nnx; x++, ptr_s++, ptr_w++) {
-            float s0[thread_y_loop];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                s0[ithy] = ptr_s[(src_is_frame) ? (SSRC(0, ithy)) : (SSRC(0, ithy * NNEDI_BLOCK_X))];
-            }
-            #pragma unroll
-            for (int i = 0; i < weight_loop; i++) {
-                auto w0 = ptr_w[SWHT_IDX(0, i)];
-                #pragma unroll
-                for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                    sum[ithy][i] += s0[ithy] * w0;
-                }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int i = 0; i < weight_loop; i++, weight_offset++) {
-        const auto wo = weight_offset[0];
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            const auto scale = setval<float>((scale_dummy) ? 1.0f : mstd[ithy][2]);
-            sum[ithy][i] = sum[ithy][i] * scale + wo;
-        }
-    }
-}
-
-#if ENABLE_CUDA_FP16_HOST
-template<bool scale_dummy, bool src_is_frame, int thread_y_loop, int weight_loop, bool prescreen_new>
-__device__ __inline__
-void dot_product0(
-    __half2 sum[thread_y_loop][weight_loop],
-    const __half2 *const ptr_src, const int ssrc_dim,
-    const __half2 *const ptr_weight, const int sweight_dim,
-    const __half2 *__restrict__ weight_offset,
-    const int nnx, const int nny, const int thIdX, const int thIdY,
-    const int pix_x_per_thread,
-    const float mstd[thread_y_loop][4]
-) {
-#if ENABLE_CUDA_FP16_DEVICE
-    #pragma unroll
-    for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-        #pragma unroll
-        for (int i = 0; i < weight_loop; i++) {
-            sum[ithy][i] = setval<__half2>(0.0f);
-        }
-    }
-    const int pix_x_per_thread_for_half2 = (prescreen_new) ? 2 : 1;
-    const int wstep = kernel_comute_network1_calc_scale_step<__half2>();
-    const auto *ptr_w = ptr_weight;
-    for (int y = 0; y < nny; y++) {
-        const int src_index = (src_is_frame)
-            //srcがフレームのキャッシュを指しているとき
-            //通常、pix_x_per_thread=1なので、thIdXによって各スレッドが担当するpixelをロードする
-            //pre_screen=originalでは、重複配置をしているので、各スレッドは、__hlaf2ごとにロードすればよい
-            //   th=0   th=1   th=2   th=3   th=4
-            // | 0, 1 | 1, 2 | 2, 3 | 3, 4 | 4, 5 | ...
-            //pre_screen=newの時には各スレッドが4pixel担当するので、とびとびの値をロードする。
-            //このとき、half2に2pixel分収まり、pre_screen=originalのときのように重複配置はしていないので、
-            //pix_x_per_thread_for_half2=2をthIdXに積算する
-            //   th=0          th=1          th=2
-            // | 0, 1 | 2, 3 | 3, 4 | 5, 6 | 7, 8 |
-            ? SSRC(thIdX * pix_x_per_thread_for_half2, thIdY * thread_y_loop + y)
-            //kernel_comute_network0で、srcがptr_tmpの計算結果の場合
-            //担当pixelはstmp_dim(ssrc_dim)ごとに並んでいるので、x=0、y=担当行でロードする
-            : SSRC(0, thIdY * thread_y_loop * NNEDI_BLOCK_X + thIdX);
-        const auto *ptr_s = &ptr_src[src_index];
-
-        //src_is_frame = trueのとき
-        //pre_screen=originalでは、重複配置をしているので、各スレッドは、2つおきに読む必要がある
-        //  最初           次           その次
-        //   ↓            ↓            ↓
-        // | 0, 1 | 1, 2 | 2, 3 | 3, 4 | 4, 5 | ...
-        //
-        //pre_screen=newの時には重複配置ではないので、各スレッドはすぐ隣を読めばよい
-        //  最初    次    その次
-        //   ↓     ↓     ↓
-        // | 0, 1 | 2, 3 | 3, 4 | 5, 6 | 7, 8 |
-        const int sstep = ((src_is_frame && !prescreen_new) ? wstep : 1);
-
-        for (int x = 0; x < nnx; x += wstep, ptr_s += sstep) {
-            __half2 s0[thread_y_loop];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                s0[ithy] = ptr_s[(src_is_frame) ? (SSRC(0, ithy)) : (SSRC(0, ithy * NNEDI_BLOCK_X))];
-            }
-
-            //kernel_comute_network0ではhalf2の場合 nns= 4 / 2
-            //なので、weight_loopが2より大きいとおかしなことになる
-            static_assert(weight_loop <= 2, "weight_loop <= 2");
-
-            //wに連続するweight_loop*2の値を読み込み、shuffleによりbroadcastする
-            //重みは、nns方向にまず並んでいる
-            //基本的には下記のような感じでロード
-            //   <------   nns  ------>
-            //   <-- half2-->
-            //     w0    w1    w2   w3
-            //  |0----|---->|1----|---->|   <<< x0にかかる重み
-            //  |2----|---->|3----|---->|   <<< x1にかかる重み
-            //     w4    w5    w6   w7
-            __half2 w;
-            if (thIdX < weight_loop*2) w = ptr_w[thIdX];
-            ptr_w += weight_loop*2;
-            #pragma unroll
-            for (int i = 0; i < weight_loop; i++) {
-                auto w0 = __shfl(w, i+0);           //x0にかかる重み
-                auto w1 = __shfl(w, i+weight_loop); //x1にかかる重み
-                #pragma unroll
-                for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                    //nns方向の計算をhalf2内で同時に行っていくイメージ
-                    sum[ithy][i] += __low2half2(s0[ithy]) * w0;  //x0 * (w0, w1)
-                    sum[ithy][i] += __high2half2(s0[ithy]) * w1; //x1 * (w4, w5)
-                }
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int i = 0; i < weight_loop; i++, weight_offset++) {
-        const auto wo = weight_offset[0];
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            //srcがフレームのキャッシュを指しているときは、
-            //half2の場合、ロード時に256倍していないので、ここで256倍する
-            //kernel_comute_network0で、srcがptr_tmpの計算結果の場合は必要ない
-            //なお、ここで256倍しないと、後段のelliottが本来の値を返さない
-            const auto scale = setval<__half2>((src_is_frame) ? 256.0f : 1.0f);
-            sum[ithy][i] = sum[ithy][i] * scale + wo;
-        }
-    }
-#endif //#if ENABLE_CUDA_FP16_DEVICE
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
-
-template<typename TypePixel, int bit_depth, typename TypeCalc, int thread_y_loop>
-__device__ __inline__
-static TypePixel interp_ret(const TypeCalc *const ptr_src, const int ssrc_dim,
-    const bool flag, const int thIdX, const int thIdY, int ithy, const int nnx_2_m1, const int nny_2) {
-    TypePixel val = prescreen_flag<TypePixel, bit_depth>();
-    if (flag) {
-        float tmp =
-            (19.0f / 32.0f) * ((float)ptr_src[SSRC(thIdX + nnx_2_m1, thIdY * thread_y_loop + ithy + 1)] + (float)ptr_src[SSRC(thIdX + nnx_2_m1, thIdY * thread_y_loop + ithy + 2)])
-            - (3.0f / 32.0f) * ((float)ptr_src[SSRC(thIdX + nnx_2_m1, thIdY * thread_y_loop + ithy + 0)] + (float)ptr_src[SSRC(thIdX + nnx_2_m1, thIdY * thread_y_loop + ithy + 3)]);
-        val = (TypePixel)clamp(tmp + 0.5f, 0.0f, (1<<bit_depth)-1.0f);
-    }
-    return val;
-}
-
-template<typename TypePixel4, int bit_depth, typename TypeCalc, bool prescreen_new, int thread_y_loop, int weight_loop>
-__global__ void kernel_compute_network0(
-    uint8_t *__restrict__ pDst, //top field / bottom field は考慮済みとする
-    const int dstPitch, //1行おきなので通常の2倍の値が入っている
-    const int dstWidth,
-    const int dstHeight,
-    cudaTextureObject_t texSrc, //有効フィールドのみのテクスチャ(縦解像度は半分)
-    const TypeCalc *__restrict__ weight,
-    const NnediTargetField targetField
-    ) {
-    const int wstep = kernel_comute_network1_calc_scale_step<TypeCalc>(); //half2なら2, floatなら1
-    const int pix_x_per_thread = prescreen_new ? 4/*4ピクセル分一度に処理する*/ : 1;
-    const int nnx = (prescreen_new) ? 16 : 12;
-    const int nny = 4;
-    const int nnxy = nnx * nny;
-    const int nns = 4 / wstep; //half2の場合、nns方向を2つ格納できる
-    const int thIdX      = threadIdx.x; //(サイズ: NNEDI_BLOCK_X)
-    const int thIdY      = threadIdx.y; //(サイズ: NNEDI_BLOCK_Y)
-    const int gIdX       =(blockIdx.x * NNEDI_BLOCK_X /*blockDim.x*/ + thIdX) * pix_x_per_thread;
-    const int gIdY       =(blockIdx.y * NNEDI_BLOCK_Y /*blockDim.y*/ + thIdY) * thread_y_loop; //フィールド単位
-    const int stmp_dim = ((prescreen_new) ? 4 : 8) / wstep; //half2の場合、値を2つ格納できる
-    const int ssrc_dim = (prescreen_new && wstep == 2 /*__half2使用*/)
-        ? (NNEDI_BLOCK_X * pix_x_per_thread + nnx) / 2 //prescreen=new かつ __half2使用の時は、重複した配置を行わない
-        : NNEDI_BLOCK_X * pix_x_per_thread + nnx; //floatの時のサイズ　また、__half2でもprescreen=originalの時は重複配置するので、floatと同じサイズ
-
-    //sharedメモリのサイズと使途
-    __shared__ char shared[
-        ssrc_dim * (NNEDI_BLOCK_Y * thread_y_loop + nny) * sizeof(TypeCalc) + //src 計算用
-        NNEDI_BLOCK_X * NNEDI_BLOCK_Y * thread_y_loop * stmp_dim * sizeof(TypeCalc) + //tmp (計算結果の一時保管用)
-        (NNEDI_BLOCK_X * pix_x_per_thread) * (NNEDI_BLOCK_Y * thread_y_loop + nny) * sizeof(decltype(TypePixel4::x)) //interp_retで補間に使うため
-    ];
-    TypeCalc *const ptr_src = (TypeCalc *)shared;
-
-    TypeCalc *const ptr_temp = (TypeCalc *)((char *)ptr_src
-        + (ssrc_dim * (NNEDI_BLOCK_Y * thread_y_loop + nny) * sizeof(ptr_src[0])));
-#define STMP_IDX(i,x,y) ( ((y)*(NNEDI_BLOCK_X)+(x)) * stmp_dim + (i))
-
-    //interp_ret()で補間を行う時に使用するデータ
-    //16bit精度(int)の場合、fp16では精度が落ちる可能性があるため、ptr_srcとは別に保持することにした
-    //interp_ret()では縦方向にしか補間しないので、ptr_srcのようにnnx分余分に読む必要はない
-    //ここではsharedメモリ節約のため、floatではなく整数で保持する
-    decltype(TypePixel4::x) *const ptr_pix = (decltype(TypePixel4::x) *)((char *)ptr_temp
-        + NNEDI_BLOCK_X * NNEDI_BLOCK_Y * thread_y_loop * stmp_dim * sizeof(TypeCalc));
-    const int spix_dim = NNEDI_BLOCK_X * pix_x_per_thread;
-
-    //input(texture) -> shared, spix
-    //textureからpixel情報をsharedメモリにロードする
-    //範囲外の折り返し等はtextureでやってくれるのでここでは無視
-    const int nnx_2_m1 = (prescreen_new) ? 6 : 5;
-    const int nny_2 = nny / 2 - (targetField == NNEDI_GEN_FIELD_BOTTOM ? 1 : 0);
-    load_texSrc<pix_x_per_thread, thread_y_loop, true, decltype(TypePixel4::x), bit_depth>(ptr_src, ssrc_dim, ptr_pix, spix_dim, texSrc, nnx, nny, nnx_2_m1, nny_2, thIdX, thIdY);
-    __syncthreads();
-
-    float dummy[thread_y_loop][4];
-    const int sweight_dim = (wstep == 1) ? nnxy : nnxy * weight_loop;
-    if (!prescreen_new) {
-        #pragma unroll
-        for (int iw = 0; iw < nns; iw += weight_loop) {
-            TypeCalc sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-            dot_product0<true, true, thread_y_loop, weight_loop, prescreen_new>(sum, ptr_src, ssrc_dim, weight+iw*sweight_dim, /*sweight_dim=*/nnxy, weight+48*nns+iw, nnx, nny, thIdX, thIdY, pix_x_per_thread, dummy);
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                #pragma unroll
-                for (int ithw = 0; ithw < weight_loop; ithw++) {
-                    ptr_temp[STMP_IDX(iw+ithw, thIdX, thIdY * thread_y_loop + ithy)] = elliott(sum[ithy][ithw]);
-                }
-            }
-        }
-        __syncthreads();
-
-        #pragma unroll
-        for (int iw = 0; iw < nns; iw += weight_loop) {
-            TypeCalc sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-            dot_product0<true, false, thread_y_loop, weight_loop, prescreen_new>(sum, ptr_temp, stmp_dim, weight+49*nns+iw*nns, /*sweight_dim=nnxy=*/4, weight+49*nns + 4*nns+iw, /*nnx=*/4, /*nny=*/1, thIdX, thIdY, pix_x_per_thread, dummy);
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                #pragma unroll
-                for (int ithw = 0; ithw < weight_loop; ithw++) {
-                    //half2なら、値を2つ格納できることに注意して、4/wstepとする
-                    ptr_temp[STMP_IDX(4/wstep+iw+ithw, thIdX, thIdY * thread_y_loop + ithy)] = elliott(sum[ithy][ithw]);
-                }
-            }
-        }
-        __syncthreads();
-
-        TypeCalc ret[thread_y_loop][nns]; //レジスタにのることを期待する
-        #pragma unroll
-        for (int iw = 0; iw < nns; iw += weight_loop) {
-            TypeCalc sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-            dot_product0<true, false, thread_y_loop, weight_loop, prescreen_new>(sum, ptr_temp, stmp_dim, weight + nns*49 + nns*5+stmp_dim*iw, /*sweight_dim=nnxy=*/8, weight + nns*49 + nns*5 + nns*8+iw, /*nnx=*/8, /*nny=*/1, thIdX, thIdY, pix_x_per_thread, dummy);
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                #pragma unroll
-                for (int ithw = 0; ithw < weight_loop; ithw++) {
-                    ret[ithy][ithw+iw] = sum[ithy][ithw];
-                }
-            }
-        }
-
-        if (gIdX < dstWidth) {
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                if ((gIdY + ithy) * 2 < dstHeight) { //縦方向は1行おきの処理となるので "*2"
-                    const bool flag = compute_kernel0_get_flag_original<thread_y_loop, nns>(ret, ithy);
-                    decltype(TypePixel4::x) *const ptr_dst = (decltype(TypePixel4::x) *)((uint8_t *)pDst + (gIdY + ithy) * dstPitch + gIdX * sizeof(TypePixel4::x));
-                    //ptr_dst[0] = interp_ret<decltype(TypePixel4::x), bit_depth, TypeCalc, thread_y_loop>(ptr_src, ssrc_dim, flag, thIdX, thIdY, ithy, nnx_2_m1, nny_2);
-                    ptr_dst[0] = interp_ret<decltype(TypePixel4::x), bit_depth, decltype(TypePixel4::x), thread_y_loop>(ptr_pix, spix_dim, flag, thIdX, thIdY, ithy, 0, nny_2);
-                }
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int iw = 0; iw < nns; iw += weight_loop) {
-            TypeCalc sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-            dot_product0<true, true, thread_y_loop, weight_loop, prescreen_new>(sum, ptr_src, ssrc_dim, weight+iw*sweight_dim, /*sweight_dim=*/nnxy, weight+64*nns+iw, nnx, nny, thIdX, thIdY, pix_x_per_thread, dummy);
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                #pragma unroll
-                for (int ithw = 0; ithw < weight_loop; ithw++) {
-                    ptr_temp[STMP_IDX(iw+ithw, thIdX, thIdY * thread_y_loop + ithy)] = elliott(sum[ithy][ithw]);
-                }
-            }
-        }
-        __syncthreads();
-
-        TypeCalc ret[thread_y_loop][nns]; //レジスタにのることを期待する
-        #pragma unroll
-        for (int iw = 0; iw < nns; iw += weight_loop) {
-            TypeCalc sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-            dot_product0<true, false, thread_y_loop, weight_loop, prescreen_new>(sum, ptr_temp, stmp_dim, weight+65*nns+iw*nns, /*sweight_dim=nnxy=*/4, weight+65*nns + 4*nns + iw, /*nnx=*/4, /*nny=*/1, thIdX, thIdY, pix_x_per_thread, dummy);
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                #pragma unroll
-                for (int ithw = 0; ithw < weight_loop; ithw++) {
-                    ret[ithy][ithw+iw] = sum[ithy][ithw];
-                }
-            }
-        }
-
-        if (gIdX < dstWidth) {
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                if ((gIdY + ithy) * 2 < dstHeight) { //縦方向は1行おきの処理となるので "*2"
-                    TypePixel4 *const ptr_dst = (TypePixel4 *)((uint8_t *)pDst + (gIdY + ithy) * dstPitch + gIdX * sizeof(decltype(TypePixel4::x)));
-                    //1スレッドで4pixel分出力する
-                    bool flags[4];
-                    compute_kernel0_get_flags_new<thread_y_loop>(flags, ret, ithy);
-                    TypePixel4 out;
-                    //out.x = interp_ret<decltype(TypePixel4::x), bit_depth, TypeCalc, thread_y_loop>(ptr_src+0, ssrc_dim, flags[0], thIdX * pix_x_per_thread, thIdY, ithy, nnx_2_m1, nny_2);
-                    //out.y = interp_ret<decltype(TypePixel4::x), bit_depth, TypeCalc, thread_y_loop>(ptr_src+1, ssrc_dim, flags[1], thIdX * pix_x_per_thread, thIdY, ithy, nnx_2_m1, nny_2);
-                    //out.z = interp_ret<decltype(TypePixel4::x), bit_depth, TypeCalc, thread_y_loop>(ptr_src+2, ssrc_dim, flags[2], thIdX * pix_x_per_thread, thIdY, ithy, nnx_2_m1, nny_2);
-                    //out.w = interp_ret<decltype(TypePixel4::x), bit_depth, TypeCalc, thread_y_loop>(ptr_src+3, ssrc_dim, flags[3], thIdX * pix_x_per_thread, thIdY, ithy, nnx_2_m1, nny_2);
-                    out.x = interp_ret<decltype(TypePixel4::x), bit_depth, decltype(TypePixel4::x), thread_y_loop>(ptr_pix+0, spix_dim, flags[0], thIdX * pix_x_per_thread, thIdY, ithy, 0, nny_2);
-                    out.y = interp_ret<decltype(TypePixel4::x), bit_depth, decltype(TypePixel4::x), thread_y_loop>(ptr_pix+1, spix_dim, flags[1], thIdX * pix_x_per_thread, thIdY, ithy, 0, nny_2);
-                    out.z = interp_ret<decltype(TypePixel4::x), bit_depth, decltype(TypePixel4::x), thread_y_loop>(ptr_pix+2, spix_dim, flags[2], thIdX * pix_x_per_thread, thIdY, ithy, 0, nny_2);
-                    out.w = interp_ret<decltype(TypePixel4::x), bit_depth, decltype(TypePixel4::x), thread_y_loop>(ptr_pix+3, spix_dim, flags[3], thIdX * pix_x_per_thread, thIdY, ithy, 0, nny_2);
-                    ptr_dst[0] = out;
-                }
-            }
-        }
-    }
-}
-
-template<typename TypeCalc> __device__
-    void kernel_comute_network1_calc_scale_get_sum_sumsq(float& sum, float& sumsq, TypeCalc tsum, TypeCalc tsumsq);
-template<> __device__ __inline__
-    void kernel_comute_network1_calc_scale_get_sum_sumsq<float>(float& sum, float& sumsq, float tsum, float tsumsq) {
-    sum = tsum, sumsq = tsumsq;
-}
-#if ENABLE_CUDA_FP16_HOST
-template<> __device__ __inline__
-    void kernel_comute_network1_calc_scale_get_sum_sumsq<__half2>(float& sum, float& sumsq, __half2 tsum, __half2 tsumsq) {
-    //half2では、textureからのロード時に256倍していない
-    //ここで、256倍して、本来の値に戻す(ここで256倍しないと、後段のelliottが本来の値を返さない)
-    //なお、textureからのロード時に256倍してしまうとtsumsqの計算がオーバーフローしてしまう
-    sum = ((float)tsum.x + (float)tsum.y) * 256.0f;
-    sumsq = ((float)tsumsq.x + (float)tsumsq.y) * 256.0f * 256.0f;
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
-
-template<typename TypeCalc>
-__device__ __inline__
-void kernel_comute_network1_calc_scale(
-    float mstd[][4],
-    TypeCalc *__restrict__ const ptr_temp,
-    const TypeCalc *__restrict__ const ptr_src, const int ssrc_dim,
-    const int nnx, const int nny, const int nnxy,
-    const int thIdX, const int thIdY,
-    const int thread_y_loop) {
-    const int step = kernel_comute_network1_calc_scale_step<TypeCalc>();
-#define TMP_IDX(x,y,i) ((((i)*(nny + NNEDI_BLOCK_Y * thread_y_loop)+(y))*NNEDI_BLOCK_X)+(x))
-    for (int y = 0; y + thIdY < nny + NNEDI_BLOCK_Y * thread_y_loop; y += NNEDI_BLOCK_Y) {
-        TypeCalc sum = setval<TypeCalc>(0.0f), sumsq = setval<TypeCalc>(0.0f);
-        //まず各ピクセルごとに、x方向の総和をとる
-        #pragma unroll (4)
-        for (int x = 0; x < nnx; x += step) {
-            const auto value = ptr_src[SSRC(x + thIdX, y + thIdY)];
-            sum += value;
-            sumsq += value * value;
-        }
-        //一度sharedメモリに格納
-        ptr_temp[TMP_IDX(thIdX, thIdY+y, 0)] = sum;
-        ptr_temp[TMP_IDX(thIdX, thIdY+y, 1)] = sumsq;
-    }
-    __syncthreads();
-
-    const float inv_nnxy = __frcp_rn(nnxy);
-
-    //次にy方向の総和をとる
-    #pragma unroll
-    for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-        TypeCalc tsum = setval<TypeCalc>(0.0f), tsumsq = setval<TypeCalc>(0.0f);
-        #pragma unroll
-        for (int y = 0; y < nny; y++) {
-            tsum   += ptr_temp[TMP_IDX(thIdX, thIdY*thread_y_loop+ithy+y, 0)];
-            tsumsq += ptr_temp[TMP_IDX(thIdX, thIdY*thread_y_loop+ithy+y, 1)];
-        }
-
-        //half2使用時に並列で計算したものを集約するとともに、256倍の補正を適用する
-        float sum, sumsq;
-        kernel_comute_network1_calc_scale_get_sum_sumsq<TypeCalc>(sum, sumsq, tsum, tsumsq);
-
-        mstd[ithy][3] = 0.0f;
-        mstd[ithy][0] = sum * inv_nnxy;
-        float tmp = sumsq * inv_nnxy - mstd[ithy][0] * mstd[ithy][0];
-        if (tmp <= RGY_FLT_EPS) {
-            mstd[ithy][1] = 0.0f;
-            mstd[ithy][2] = 0.0f;
+static RGYNnediPlaneValueRange nnediPlaneValueRange(const int clamp, const RGY_CSP csp, const RGY_PLANE plane, const int bitDepth) {
+    const bool isAlpha = plane == RGY_PLANE_A;
+    const bool isYuv = csp != RGY_CSP_Y8 && RGY_CSP_PLANES[csp] >= 3;
+    int planeRangeMode = clamp;
+    if (isAlpha) {
+        planeRangeMode = 1;
+    } else if (clamp != 1 && clamp != 4) {
+        if (isYuv) {
+            planeRangeMode = (plane == RGY_PLANE_Y) ? 2 : 3;
         } else {
-            mstd[ithy][1] = __fsqrt_rn(tmp);
-            mstd[ithy][2] = __frcp_rn(mstd[ithy][1]);
+            planeRangeMode = (clamp == 0) ? 2 : clamp;
         }
     }
-#undef TMP_IDX
-}
-#if ENABLE_CUDA_FP16_HOST && (!ENABLE_CUDA_FP16_DEVICE)
-template<>
-__device__ __inline__
-void kernel_comute_network1_calc_scale(
-    float mstd[][4],
-    __half2 *__restrict__ const ptr_temp,
-    const __half2 *__restrict__ const ptr_src, const int ssrc_dim,
-    const int nnx, const int nny, const int nnxy,
-    const int thIdX, const int thIdY,
-    const int thread_y_loop) {
-    //ダミー
-    assert(false);
-}
-#endif //#if ENABLE_CUDA_FP16_HOST && (!ENABLE_CUDA_FP16_DEVICE)
 
-template<typename TypeCalc, int thread_y_loop, int weight_loop>
-__device__ __inline__
-void dot_product_frame1_fp32(
-    float sum0[thread_y_loop][weight_loop], //レジスタにのることを期待する
-    float sum1[thread_y_loop][weight_loop], //レジスタにのることを期待する
-    TypeCalc *__restrict__ const ptr_src, const int ssrc_dim,
-    const TypeCalc *__restrict__ const ptr_weight, const int sweight_dim,
-    const TypeCalc *__restrict__ weight_offset,
-    const int nnx, const int nny, const int nns, const int thIdX, const int thIdY,
-    const float mstd[thread_y_loop][4]
-) {
-    #pragma unroll
-    for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-        #pragma unroll
-        for (int i = 0; i < weight_loop; i++) {
-            sum0[ithy][i] = sum1[ithy][i] = 0.0f;
+    const int fullMax = (1 << bitDepth) - 1;
+    const int scale = 1 << std::max(0, bitDepth - 8);
+    RGYNnediPlaneValueRange valueRange;
+    valueRange.planeRangeMode = planeRangeMode;
+    switch (planeRangeMode) {
+    case 2:
+        valueRange.valMin = 16 * scale;
+        valueRange.valMax = 235 * scale;
+        break;
+    case 3:
+        valueRange.valMin = 16 * scale;
+        valueRange.valMax = 240 * scale;
+        break;
+    case 4:
+        valueRange.valMin = 16 * scale;
+        valueRange.valMax = fullMax;
+        break;
+    case 1:
+    default:
+        valueRange.valMin = 0;
+        valueRange.valMax = fullMax;
+        break;
+    }
+    return valueRange;
+}
+
+static bool nnediPlaneEnabled(const RGYNnediParam& prm, const int plane) {
+    return 0 <= plane && plane < (int)prm.processPlane.size() && prm.processPlane[plane];
+}
+
+static bool nnediSupportedPlanarCsp(const RGY_CSP csp) {
+    switch (csp) {
+    case RGY_CSP_Y8:
+    case RGY_CSP_Y16:
+    case RGY_CSP_YV12:
+    case RGY_CSP_YV12_16:
+    case RGY_CSP_YUV422:
+    case RGY_CSP_YUV422_16:
+    case RGY_CSP_YUV444:
+    case RGY_CSP_YUV444_16:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static int nnediBytesPerSample(const RGY_CSP csp) {
+    return (RGY_CSP_BIT_DEPTH[csp] > 8) ? 2 : 1;
+}
+
+static int nnediFindEnabledPlane(const RGYNnediParam& prm, const RGY_CSP csp, const bool reverse = false) {
+    const int planes = RGY_CSP_PLANES[csp];
+    for (int i = 0; i < planes; i++) {
+        const int plane = reverse ? (planes - 1 - i) : i;
+        if (nnediPlaneEnabled(prm, plane)) {
+            return plane;
         }
     }
-    const TypeCalc *ptr_w = ptr_weight;
-    for (int y = 0; y < nny; y++) {
-        const TypeCalc *ptr_s = &ptr_src[SSRC(thIdX, thIdY * thread_y_loop + y)];
-#if ENABLE_DP1_WEIGHT_ARRAY_OPT
-        //#pragma unroll (4)
-        for (int x = 0; x < nnx; x++, ptr_s++) {
-            //このsharedメモリからロードしたpixelデータをレジスタ上で使いまわすのが重要
-            TypeCalc s0[thread_y_loop];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                s0[ithy] = ptr_s[SSRC(0, ithy)];
-            }
-#if ENABLE_DP1_SHUFFLE_OPT
-            //[nns/weight_loop][nnxy][weight_loop][2]
-            //最後の2つには、nns方向の[i]と[i+nns]のものを配置している
-            //   <---------------   nns  -------------------->
-            //   <---  weight_loop  --->  (weight_loop = 2の場合)
-            //    [0]  [nns]  [1] [1+nns]
-            //  |0----|1--->|2----|3--->|
-            //まず、各スレッドでweight_loop*2分だけ重みをwにロードし、
-            //これをshuffleで全スレッドにbroadcastして使用するようにする
-            TypeCalc w;
-            if (thIdX < weight_loop*2) w = ptr_w[thIdX];
-            ptr_w += weight_loop*2;
-            #pragma unroll
-            for (int i = 0; i < weight_loop; i++) {
-                const auto w0 = __shfl(w, i*2+0); //[i]の重み
-                const auto w1 = __shfl(w, i*2+1); //[i+nns]の重み
-                #pragma unroll
-                for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                    sum0[ithy][i] += s0[ithy] * w0;
-                    sum1[ithy][i] += s0[ithy] * w1;
-                }
-            }
-#else
-            #pragma unroll
-            for (int i = 0; i < weight_loop; i++, ptr_w += 2) {
-                const auto w0 = ptr_w[0];
-                const auto w1 = ptr_w[1];
-                #pragma unroll
-                for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                    sum0[i][ithy] += s0[ithy] * w0;
-                    sum1[i][ithy] += s0[ithy] * w1;
-                }
-            }
+    return -1;
+}
+
+static int nnediMaxPlaneXSub(const RGY_CSP csp) {
+    const auto chroma = RGY_CSP_CHROMA_FORMAT[csp];
+    return (chroma == RGY_CHROMAFMT_YUV420 || chroma == RGY_CHROMAFMT_YUV422) ? 1 : 0;
+}
+
+static int nnediMaxPlaneYSub(const RGY_CSP csp) {
+    return (RGY_CSP_CHROMA_FORMAT[csp] == RGY_CHROMAFMT_YUV420) ? 1 : 0;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static tstring nnediDefaultWeightFilePath(HMODULE hModule) {
+    const tstring filename = NNEDI_DEFAULT_WEIGHT_FILE;
+    if (rgy_file_exists(filename.c_str())) {
+        return filename;
+    }
+
+    const auto modulePath = getModulePath(hModule);
+    if (modulePath.length() > 0) {
+        const auto moduleDir = PathRemoveFileSpecFixed(modulePath).second;
+        const auto path = PathCombineS(moduleDir, filename);
+        if (rgy_file_exists(path.c_str())) {
+            return path;
+        }
+    }
+
+    const auto exeDir = getExeDir();
+    if (exeDir.length() > 0) {
+        const auto path = PathCombineS(exeDir, filename);
+        if (rgy_file_exists(path.c_str())) {
+            return path;
+        }
+    }
+
+    return filename;
+}
 #endif
-        }
+
+static __device__ __forceinline__ int nnedi_mirror_index_device(const int pos, const int length) {
+    if (length <= 0) {
+        return 0;
     }
-#else
-    #pragma unroll (4)
-    for (int x = 0; x < nnx; x++, ptr_w++, ptr_s++) {
-        //このsharedメモリからロードしたpixelデータをレジスタ上で使いまわすのが重要
-        TypePixel s0[thread_y_loop];
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            s0[ithy] = ptr_s[SSRC(0, ithy*NNEDI_BLOCK_Y)];
-        }
-        #pragma unroll
-        for (int i = 0; i < weight_loop; i++) {
-            TypeCalc w0 = ptr_w[SWHT_IDX(0, i)];
-            TypeCalc w1 = ptr_w[SWHT_IDX(0, i+nns)];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                sum0[i][ithy] += s0[ithy] * w0;
-                sum1[i][ithy] += s0[ithy] * w1;
-            }
-        }
+    if (pos < 0) {
+        return -pos - 1;
     }
-#endif
-#if ENABLE_DP1_WEIGHT_ARRAY_OPT
-    #pragma unroll
-    for (int i = 0; i < weight_loop; i++, weight_offset += 2) {
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            //weight offsetもw([i], [i+nns])の並びになっている
-            sum0[ithy][i] = sum0[ithy][i] * mstd[ithy][2] + weight_offset[0]; //w[i]用のweight_offset
-            sum1[ithy][i] = sum1[ithy][i] * mstd[ithy][2] + weight_offset[1]; //w[i+nns]用のweight_offset
-        }
+    if (pos >= length) {
+        return length - (pos - length) - 1;
     }
-#else
-    #pragma unroll
-    for (int i = 0; i < weight_loop; i++, weight_offset++) {
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            sum0[ithy][i] = sum0[ithy][i] * mstd[ithy][2] + weight_offset[0];
-            sum1[ithy][i] = sum1[ithy][i] * mstd[ithy][2] + weight_offset[nns];
-        }
-    }
-#endif
+    return pos;
 }
 
-#if ENABLE_CUDA_FP16_HOST
-template<int thread_y_loop, int weight_loop>
-__device__ __inline__
-void dot_product_frame1_fp16(
-    __half2 sum[thread_y_loop][weight_loop],
-    __half2 *__restrict__ const ptr_src, const int ssrc_dim,
-    const __half2 *__restrict__ const ptr_weight, const int sweight_dim,
-    const __half2 *__restrict__ weight_offset,
-    const int nnx, const int nny, const int nns, const int thIdX, const int thIdY,
-    const __half2 weight_scale[thread_y_loop]
+template<typename T> static __device__ __forceinline__ int4 nnedi_to_int4_device(const T v);
+template<> __device__ __forceinline__ int4 nnedi_to_int4_device<uchar4>(const uchar4 v) { return make_int4(v.x, v.y, v.z, v.w); }
+template<> __device__ __forceinline__ int4 nnedi_to_int4_device<ushort4>(const ushort4 v) { return make_int4(v.x, v.y, v.z, v.w); }
+
+static __device__ __forceinline__ int nnedi_clamp_int(const int v, const int lo, const int hi) {
+    return min(max(v, lo), hi);
+}
+
+static __device__ __forceinline__ float4 nnedi_f4_fma_scalar(const int v, const float4 w, const float4 sum) {
+    const float vf = (float)v;
+    return make_float4(fmaf(vf, w.x, sum.x), fmaf(vf, w.y, sum.y), fmaf(vf, w.z, sum.z), fmaf(vf, w.w, sum.w));
+}
+
+static __device__ __forceinline__ float4 nnedi_f4_activate(const float4 v) {
+    return make_float4(
+        v.x / (fabsf(v.x) + 1.0f),
+        v.y / (fabsf(v.y) + 1.0f),
+        v.z / (fabsf(v.z) + 1.0f),
+        v.w / (fabsf(v.w) + 1.0f));
+}
+
+static __device__ __forceinline__ float nnedi_dot4(const float4 a, const float4 b) {
+    return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+}
+
+template<typename Type, typename Type4>
+__global__ void kernel_nnedi_pad_ref_and_copy_half_scalar_cuda(
+    uint8_t *__restrict__ pDst, const int dstPitch, const int dstOffset,
+    uint8_t *__restrict__ pRef, const int refPitch, const int refOffset,
+    const uint8_t *__restrict__ pSrc, const int srcPitch, const int srcOffset,
+    const int width, const int height,
+    const int hpad, const int vpad
 ) {
-#if ENABLE_CUDA_FP16_DEVICE
-    #pragma unroll
-    for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-        #pragma unroll
-        for (int i = 0; i < weight_loop; i++) {
-            sum[ithy][i] = setval<__half2>(0.0f);
-        }
+    const int gx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int xBase = (gx << 2) - hpad;
+    const int y = gy - vpad;
+    const int paddedWidth = ((width + hpad * 2 + 3) >> 2) << 2;
+
+    if (xBase >= paddedWidth - hpad || y >= height + vpad) {
+        return;
     }
-    const __half2 *ptr_w = ptr_weight;
-    for (int y = 0; y < nny; y++) {
-        const __half2 *ptr_s = &ptr_src[SSRC(thIdX, thIdY * thread_y_loop + y)];
 
-        //ptr_srcでは、重複配置をしているので、各スレッドは、2つおきに読む必要がある
-        //  最初           次           その次
-        //   ↓            ↓            ↓
-        // | 0, 1 | 1, 2 | 2, 3 | 3, 4 | 4, 5 | ...
-        for (int x = 0; x < nnx; x += 2, ptr_s += 2) {
-            //このsharedメモリからロードしたpixelデータをレジスタ上で使いまわすのが重要
-            __half2 s0[thread_y_loop];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                s0[ithy] = ptr_s[SSRC(0, ithy)];
-            }
-            //[nns/weight_loop][nnxy][weight_loop][2]
-            //最後の2つには、nns方向の[i]と[i+nns]のものを配置しているので、これがセットでhalf2に乗る
-            //   <---------------   nns  -------------------->
-            //   <---  weight_loop  --->  (weight_loop = 2の場合)
-            //   <-- half2-->
-            //    [0]  [nns]  [1] [1+nns]
-            //  |0----|---->|1----|---->|   <<< x0にかかる重み
-            //  |2----|---->|3----|---->|   <<< x1にかかる重み
-            //まず、各スレッドでweight_loop*2分だけ重みをwにロードし、
-            //これをshuffleで全スレッドにbroadcastして使用するようにする
-            __half2 w;
-            if (thIdX < weight_loop*2) w = ptr_w[thIdX];
-            ptr_w += weight_loop*2;
-            #pragma unroll
-            for (int i = 0; i < weight_loop; i++) {
-                __half2 w0 = __shfl(w,            +i); //x0にかかる重み
-                __half2 w1 = __shfl(w, weight_loop+i); //x1にかかる重み
-                #pragma unroll
-                for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                    sum[ithy][i] += __low2half2(s0[ithy]) * w0;   //x0 * w([i], [i+nns])
-                    sum[ithy][i] += __high2half2(s0[ithy]) * w1;  //x1 * w([i], [i+nns])
-                }
-            }
+    const bool pady = (y < 0 || y >= height);
+    const int srcy = nnedi_mirror_index_device(y, height);
+    if (xBase >= 0 && xBase + 3 < width) {
+        const Type *src = (const Type *)(pSrc + srcOffset + srcy * srcPitch + xBase * (int)sizeof(Type));
+        const Type4 packed = *(const Type4 *)src;
+        Type *ref = (Type *)(pRef + refOffset + (y + vpad) * refPitch + (xBase + hpad) * (int)sizeof(Type));
+        *(Type4 *)ref = packed;
+        if (!pady) {
+            Type *dst = (Type *)(pDst + dstOffset + y * dstPitch + xBase * (int)sizeof(Type));
+            *(Type4 *)dst = packed;
         }
+        return;
     }
-    #pragma unroll
-    for (int i = 0; i < weight_loop; i++, weight_offset++) {
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            //weight offsetもw([i], [i+nns])の並びになっている
-            sum[ithy][i] = sum[ithy][i] * weight_scale[ithy] + weight_offset[0];
+
+    for (int lane = 0; lane < 4; lane++) {
+        const int x = xBase + lane;
+        if (x >= paddedWidth - hpad) {
+            continue;
         }
-    }
-#endif //#if ENABLE_CUDA_FP16_DEVICE
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
+        const bool padx = (x < 0 || x >= width);
+        const int srcx = nnedi_mirror_index_device(x, width);
+        const Type v = *(const Type *)(pSrc + srcOffset + srcy * srcPitch + srcx * (int)sizeof(Type));
 
-template<int thread_y_loop, int weight_loop>
-__device__ __inline__
-void kernel_comute_network1_dot_product(
-    float wsum[thread_y_loop],
-    float vsum[thread_y_loop],
-    float *const ptr_src, const int ssrc_dim,
-    const float *const weight,
-    float mstd[thread_y_loop][4],
-    const int nnx, const int nny, const int nnxy, const int nns,
-    const int thIdX, const int thIdY) {
-    const int sweight_dim = (ENABLE_DP1_WEIGHT_ARRAY_OPT) ? 2 * nnxy : nnxy;
-    for (int iw = 0; iw < nns; iw += weight_loop) {
-        float sum0[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-        dot_product0<false, true, thread_y_loop, weight_loop, false>(sum0, ptr_src, ssrc_dim, weight+ (iw)*nnxy, sweight_dim, weight + (nns*2)*nnxy + iw, nnx, nny, thIdX, thIdY, 1, mstd);
+        *(Type *)(pRef + refOffset + (y + vpad) * refPitch + (x + hpad) * (int)sizeof(Type)) = v;
 
-        float sum1[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-        dot_product0<false, true, thread_y_loop, weight_loop, false>(sum1, ptr_src, ssrc_dim, weight+ (nns+iw)*nnxy, sweight_dim, weight + (nns*2)*nnxy+nns + iw, nnx, nny, thIdX, thIdY, 1, mstd);
-
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            #pragma unroll
-            for (int ithw = 0; ithw < weight_loop; ithw++) {
-                float ret0 = exp_(sum0[ithy][ithw]);
-                float ret1 = sum1[ithy][ithw];
-                wsum[ithy] += ret0;
-                vsum[ithy] += ret0 * (ret1 * __frcp_rn(1.0f + fabs(ret1)));
-            }
+        if (!padx && !pady) {
+            *(Type *)(pDst + dstOffset + y * dstPitch + x * (int)sizeof(Type)) = v;
         }
     }
 }
 
-#if ENABLE_CUDA_FP16_HOST
-template<int thread_y_loop, int weight_loop>
-__device__ __inline__
-void kernel_comute_network1_dot_product(
-    float wsum[thread_y_loop],
-    float vsum[thread_y_loop],
-    __half2 *const ptr_src, const int ssrc_dim,
-    const __half2 *const weight,
-    float mstd[thread_y_loop][4],
-    const int nnx, const int nny, const int nnxy, const int nns,
-    const int thIdX, const int thIdY) {
-    //未実装
-    assert(false);
-}
-#endif //#if ENABLE_CUDA_FP16_HOST
+static constexpr int NNEDI_TILE_GROUPS_X = 32;
+static constexpr int NNEDI_TILE_ROWS = 16;
+static constexpr int NNEDI_TILE_MASK_COUNT = NNEDI_TILE_GROUPS_X * NNEDI_TILE_ROWS;
+static constexpr int NNEDI_PRE_OUTPUT_LANES = 4;
+static constexpr int NNEDI_PRE_SAMPLE_ROWS = 4;
+static constexpr int NNEDI_PRE_ROW_TAPS = 16;
+static constexpr int NNEDI_PRE_SAMPLE_COUNT = NNEDI_PRE_SAMPLE_ROWS * NNEDI_PRE_ROW_TAPS;
+static constexpr int NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET = 0;
+static constexpr int NNEDI_PRE_HIDDEN_SCALE4_INDEX = NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + NNEDI_PRE_SAMPLE_COUNT;
+static constexpr int NNEDI_PRE_HIDDEN_BIAS4_INDEX = NNEDI_PRE_HIDDEN_SCALE4_INDEX + 1;
+static constexpr int NNEDI_PRE_OUTPUT_MIX4_OFFSET = NNEDI_PRE_HIDDEN_BIAS4_INDEX + 1;
+static constexpr int NNEDI_PRE_OUTPUT_BIAS4_INDEX = NNEDI_PRE_OUTPUT_MIX4_OFFSET + NNEDI_PRE_OUTPUT_LANES;
+static constexpr int NNEDI_PRE_WEIGHT_FLOAT4_COUNT = NNEDI_PRE_OUTPUT_BIAS4_INDEX + 1;
 
-template<int thread_y_loop, int weight_loop>
-__device__ __inline__
-void kernel_comute_network1_dot_product_opt(
-    float wsum[thread_y_loop],
-    float vsum[thread_y_loop],
-    float *const ptr_src, const int ssrc_dim,
-    const float *const weight,
-    float mstd[thread_y_loop][4],
-    const int nnx, const int nny, const int nnxy, const int nns,
-    const int thIdX, const int thIdY) {
-    //ENABLE_DP1_WEIGHT_ARRAY_OPTが有効の場合、
-    //[iw]と[iw+nns]の重みが隣り合って並んでいるので、sweight_dimは2倍
-    const int sweight_dim = (ENABLE_DP1_WEIGHT_ARRAY_OPT) ? 2 * nnxy : nnxy;
-    for (int iw = 0; iw < nns; iw += weight_loop) {
-        float sum0[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-        float sum1[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-        // 重み(nns)方向に、weight_loop分のdotproduct
-        // sum0[i] <- iw     - iw+weight_loop
-        // sum1[i] <- iw+nns - iw+weight_loop+nns
-        dot_product_frame1_fp32<float, thread_y_loop, weight_loop>(
-            sum0, sum1, ptr_src, ssrc_dim, weight+iw*sweight_dim, sweight_dim, weight + (nns*2)*nnxy + iw*2, nnx, nny, nns, thIdX, thIdY, mstd);
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            #pragma unroll
-            for (int ithw = 0; ithw < weight_loop; ithw++) {
-                float ret0 = exp_(sum0[ithy][ithw]); // iw     - iw+weight_loop     の計算結果
-                float ret1 = sum1[ithy][ithw];       // iw+nns - iw+weight_loop+nns の計算結果
-                wsum[ithy] += ret0;
-                vsum[ithy] += ret0 * (ret1 * __frcp_rn(1.0f + fabs(ret1)));
-            }
-        }
-    }
+static __device__ __forceinline__ int nnedi_prescreen_valid_lane_mask_device(const int xpixel, const int width) {
+    const int remain = width - xpixel;
+    return (remain >= 4) ? 15 : ((remain <= 0) ? 0 : ((1 << remain) - 1));
 }
 
-#if ENABLE_CUDA_FP16_HOST
-template<int thread_y_loop, int weight_loop>
-__device__ __inline__
-void kernel_comute_network1_dot_product_opt(
-    float wsum[thread_y_loop],
-    float vsum[thread_y_loop],
-    __half2 *const ptr_src, const int ssrc_dim,
-    const __half2 *const weight,
-    float mstd[thread_y_loop][4],
-    const int nnx, const int nny, const int nnxy, const int nns,
-    const int thIdX, const int thIdY) {
-#if ENABLE_CUDA_FP16_DEVICE
-    //[iw]と[iw+nns]の重みが隣り合って_half2に入るので、half2としてはnnxyのまま
-    const int sweight_dim = nnxy;
-    for (int iw = 0; iw < nns; iw += weight_loop) {
-        __half2 sum[thread_y_loop][weight_loop]; //レジスタにのることを期待する
-        // 重み(nns)方向に、weight_loop分のdotproduct
-        //ひとつの__half2に[iw, iw+nns]の両方の内積の結果が入っている
-        // sum0[i](iw, iw+nns)
-        __half2 weight_scale[thread_y_loop];
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            weight_scale[ithy] = __float2half2_rn(mstd[ithy][2]);
-        }
-        dot_product_frame1_fp16<thread_y_loop, weight_loop>(
-            sum, ptr_src, ssrc_dim, weight+iw*sweight_dim, sweight_dim, weight + nns*nnxy + iw, nnx, nny, nns, thIdX, thIdY, weight_scale);
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-            #pragma unroll
-            for (int ithw = 0; ithw < weight_loop; ithw++) {
-                //half2使用時には、オーバーフローを避けるため、textureからのロード時に256倍していないので、ここでfloatにしてから補正する
-                float ret0 = exp_(__low2float(sum[ithy][ithw]) * 256.0f);
-                float ret1 = __high2float(sum[ithy][ithw]) * 256.0f;
-                wsum[ithy] += ret0;
-                vsum[ithy] += ret0 * (ret1 * __frcp_rn(1.0f + fabs(ret1)));
-            }
-        }
-    }
-#endif //#if ENABLE_CUDA_FP16_DEVICE
+static __device__ __forceinline__ int nnedi_prescreen_candidate_mask_device(const float4 result, const int validLaneMask) {
+    const int bits =
+        (result.x <= 0.0f ? 1 : 0)
+        | (result.y <= 0.0f ? 2 : 0)
+        | (result.z <= 0.0f ? 4 : 0)
+        | (result.w <= 0.0f ? 8 : 0);
+    return bits & validLaneMask;
 }
-#endif //#if ENABLE_CUDA_FP16_HOST
 
+static __device__ __forceinline__ int nnedi_prescreen_lane_count_device(const int mask) {
+    return __popc((unsigned int)(mask & 15));
+}
 
-template<typename TypePixel, int bit_depth, typename TypeCalc, int nnx, int nny, int thread_y_loop, int weight_loop>
-__global__ void kernel_comute_network1(
-    uint8_t *__restrict__ pDst, //top field / bottom field は考慮済みとする
-    const int dstPitch, //1行おきなので通常の2倍の値が入っている
-    const int dstWidth,
-    const int dstHeight,
-    cudaTextureObject_t texSrc, //有効フィールドのみのテクスチャ(縦解像度は半分)
-    const TypeCalc *__restrict__ weight10,
-    const TypeCalc *__restrict__ weight11,
-    const int nns,  // len = nns*2
-    const int quals,
-    const NnediTargetField targetField,
-    const VppNnediPreScreen prescreen
+static __device__ __forceinline__ int4 nnedi_keys_cubic_fallback4_device(
+    const int4 upperOuterPixels,
+    const int4 upperInnerPixels,
+    const int4 lowerInnerPixels,
+    const int4 lowerOuterPixels,
+    const int valMin,
+    const int valMax
 ) {
-    const int thIdX      = threadIdx.x; //(サイズ: NNEDI_BLOCK_X)
-    const int thIdY      = threadIdx.y; //(サイズ: NNEDI_BLOCK_Y)
-    const int gIdX       = blockIdx.x * NNEDI_BLOCK_X /*blockDim.x*/ + thIdX;
-    const int gIdY       =(blockIdx.y * NNEDI_BLOCK_Y /*blockDim.y*/ + thIdY) * thread_y_loop; //フィールド単位
-    const int nnxy       = nnx * nny;
+    return make_int4(
+        nnedi_clamp_int((upperOuterPixels.x * -3 + (upperInnerPixels.x + lowerInnerPixels.x) * 19 + lowerOuterPixels.x * -3 + 16) >> 5, valMin, valMax),
+        nnedi_clamp_int((upperOuterPixels.y * -3 + (upperInnerPixels.y + lowerInnerPixels.y) * 19 + lowerOuterPixels.y * -3 + 16) >> 5, valMin, valMax),
+        nnedi_clamp_int((upperOuterPixels.z * -3 + (upperInnerPixels.z + lowerInnerPixels.z) * 19 + lowerOuterPixels.z * -3 + 16) >> 5, valMin, valMax),
+        nnedi_clamp_int((upperOuterPixels.w * -3 + (upperInnerPixels.w + lowerInnerPixels.w) * 19 + lowerOuterPixels.w * -3 + 16) >> 5, valMin, valMax));
+}
 
-    //sharedメモリのサイズと使途
-    //1.src: (NNEDI_BLOCK_X + nnx) * (NNEDI_BLOCK_Y * thread_y_loop + nny) * sizeof(ptr_src[0])
-    //2.tmp: (nny + NNEDI_BLOCK_Y * thread_y_loop) * NNEDI_BLOCK_X * 2 * sizeof(ptr_temp[0])
-    alignas(128) extern __shared__ char shared[];
-    TypeCalc *const ptr_src = (TypeCalc *)shared;
-    const int ssrc_dim = NNEDI_BLOCK_X + nnx;
+template<typename Type, typename Type4>
+static __device__ __forceinline__ void nnedi_prescreen_write_cubic4_device(
+    uint8_t *__restrict__ pDst,
+    const int dstPitch,
+    const int dstOffset,
+    const uint8_t *__restrict__ pRef,
+    const int refPitch,
+    const int refOffset,
+    const int xbase,
+    const int ybase,
+    const int xpixel,
+    const int valMin,
+    const int valMax,
+    const int laneMask
+) {
+    const Type4 *ref4 = (const Type4 *)(pRef + refOffset);
+    const int refPitch4 = refPitch / (4 * (int)sizeof(Type));
+    const int4 upperOuterPixels = nnedi_to_int4_device(ref4[(xbase + 2) + (ybase + 0) * refPitch4]);
+    const int4 upperInnerPixels = nnedi_to_int4_device(ref4[(xbase + 2) + (ybase + 1) * refPitch4]);
+    const int4 lowerInnerPixels = nnedi_to_int4_device(ref4[(xbase + 2) + (ybase + 2) * refPitch4]);
+    const int4 lowerOuterPixels = nnedi_to_int4_device(ref4[(xbase + 2) + (ybase + 3) * refPitch4]);
+    const int4 cubicInterpolatedPixels = nnedi_keys_cubic_fallback4_device(
+        upperOuterPixels, upperInnerPixels, lowerInnerPixels, lowerOuterPixels, valMin, valMax);
+    Type *dstPixels = (Type *)(pDst + dstOffset + ybase * dstPitch + xpixel * (int)sizeof(Type));
+    if (laneMask & 1) dstPixels[0] = (Type)cubicInterpolatedPixels.x;
+    if (laneMask & 2) dstPixels[1] = (Type)cubicInterpolatedPixels.y;
+    if (laneMask & 4) dstPixels[2] = (Type)cubicInterpolatedPixels.z;
+    if (laneMask & 8) dstPixels[3] = (Type)cubicInterpolatedPixels.w;
+}
 
-    //input(texture) -> shared
-    //textureからpixel情報をsharedメモリにロードする
-    //範囲外の折り返し等はtextureでやってくれるのでここでは無視
-    const int nnx_2_m1 = nnx / 2 - 1;
-    const int nny_2 = nny / 2 - (targetField == NNEDI_GEN_FIELD_BOTTOM ? 1 : 0);
-    load_texSrc<1, thread_y_loop, false, float/*実際には使わないのでなんでもいい*/, bit_depth>(
-        ptr_src, ssrc_dim, nullptr, 0, texSrc, nnx, nny, nnx_2_m1, nny_2, thIdX, thIdY);
+template<typename Type, typename Type4>
+static __device__ __forceinline__ float4 nnedi_prescreen_classify4_device(
+    const uint8_t *__restrict__ pRef,
+    const int refPitch,
+    const int refOffset,
+    const int xbase,
+    const int ybase,
+    const float4 *__restrict__ prescreenWeights
+) {
+    const Type4 *ref4 = (const Type4 *)(pRef + refOffset);
+    const int refPitch4 = refPitch / (4 * (int)sizeof(Type));
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int y = 0; y < NNEDI_PRE_SAMPLE_ROWS; y++) {
+        const int refRow = (y + ybase) * refPitch4;
+        const int4 v0 = nnedi_to_int4_device(ref4[xbase + 0 + refRow]);
+        const int4 v1 = nnedi_to_int4_device(ref4[xbase + 1 + refRow]);
+        const int4 v2 = nnedi_to_int4_device(ref4[xbase + 2 + refRow]);
+        const int4 v3 = nnedi_to_int4_device(ref4[xbase + 3 + refRow]);
+        const int4 v4 = nnedi_to_int4_device(ref4[xbase + 4 + refRow]);
+        const float4 *rowWeights = prescreenWeights + NNEDI_PRE_HIDDEN_WEIGHT4_OFFSET + y * NNEDI_PRE_ROW_TAPS;
+        sum = nnedi_f4_fma_scalar(v0.z, rowWeights[ 0], sum);
+        sum = nnedi_f4_fma_scalar(v0.w, rowWeights[ 1], sum);
+        sum = nnedi_f4_fma_scalar(v1.x, rowWeights[ 2], sum);
+        sum = nnedi_f4_fma_scalar(v1.y, rowWeights[ 3], sum);
+        sum = nnedi_f4_fma_scalar(v1.z, rowWeights[ 4], sum);
+        sum = nnedi_f4_fma_scalar(v1.w, rowWeights[ 5], sum);
+        sum = nnedi_f4_fma_scalar(v2.x, rowWeights[ 6], sum);
+        sum = nnedi_f4_fma_scalar(v2.y, rowWeights[ 7], sum);
+        sum = nnedi_f4_fma_scalar(v2.z, rowWeights[ 8], sum);
+        sum = nnedi_f4_fma_scalar(v2.w, rowWeights[ 9], sum);
+        sum = nnedi_f4_fma_scalar(v3.x, rowWeights[10], sum);
+        sum = nnedi_f4_fma_scalar(v3.y, rowWeights[11], sum);
+        sum = nnedi_f4_fma_scalar(v3.z, rowWeights[12], sum);
+        sum = nnedi_f4_fma_scalar(v3.w, rowWeights[13], sum);
+        sum = nnedi_f4_fma_scalar(v4.x, rowWeights[14], sum);
+        sum = nnedi_f4_fma_scalar(v4.y, rowWeights[15], sum);
+    }
+    const float4 scale = prescreenWeights[NNEDI_PRE_HIDDEN_SCALE4_INDEX];
+    const float4 bias = prescreenWeights[NNEDI_PRE_HIDDEN_BIAS4_INDEX];
+    const float4 hiddenInput = make_float4(
+        fmaf(sum.x, scale.x, bias.x),
+        fmaf(sum.y, scale.y, bias.y),
+        fmaf(sum.z, scale.z, bias.z),
+        fmaf(sum.w, scale.w, bias.w));
+    const float4 hiddenActivation = nnedi_f4_activate(hiddenInput);
+    const float4 *outputMix = prescreenWeights + NNEDI_PRE_OUTPUT_MIX4_OFFSET;
+    const float4 outputBias = prescreenWeights[NNEDI_PRE_OUTPUT_BIAS4_INDEX];
+    return make_float4(
+        nnedi_dot4(hiddenActivation, outputMix[0]) + outputBias.x,
+        nnedi_dot4(hiddenActivation, outputMix[1]) + outputBias.y,
+        nnedi_dot4(hiddenActivation, outputMix[2]) + outputBias.z,
+        nnedi_dot4(hiddenActivation, outputMix[3]) + outputBias.w);
+}
+
+template<typename Type, typename Type4>
+__global__ void kernel_nnedi_prescreen_cubic_cuda(
+    uint8_t *__restrict__ pDst, const int dstPitch, const int dstOffset,
+    const uint8_t *__restrict__ pRef, const int refPitch, const int refOffset,
+    const float *__restrict__ weights,
+    uint8_t *__restrict__ candidateMask, int *__restrict__ numblocks,
+    const int width4, const int width, const int height, const int valMin, const int valMax
+) {
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = tx + ty * NNEDI_TILE_GROUPS_X;
+    const int xbase = tx + blockIdx.x * NNEDI_TILE_GROUPS_X;
+    const int ybase = ty + blockIdx.y * NNEDI_TILE_ROWS;
+
+    __shared__ float4 prescreenWeights[NNEDI_PRE_WEIGHT_FLOAT4_COUNT];
+    __shared__ int candidateCount[NNEDI_TILE_MASK_COUNT];
+
+    const float4 *weights4 = (const float4 *)weights;
+    for (int i = tid; i < NNEDI_PRE_WEIGHT_FLOAT4_COUNT; i += NNEDI_TILE_MASK_COUNT) {
+        prescreenWeights[i] = weights4[i];
+    }
     __syncthreads();
 
-    TypeCalc *const ptr_temp = (TypeCalc *)((char *)shared
-        + (NNEDI_BLOCK_X + nnx) * (NNEDI_BLOCK_Y * thread_y_loop + nny) * sizeof(ptr_src[0]));
+    float4 result = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const bool valid = xbase < width4 && ybase < height;
+    const int xpixel = xbase << 2;
+    const int validLaneMask = valid ? nnedi_prescreen_valid_lane_mask_device(xpixel, width) : 0;
+    if (valid) {
+        result = nnedi_prescreen_classify4_device<Type, Type4>(
+            pRef, refPitch, refOffset, xbase, ybase,
+            prescreenWeights);
+    }
 
-    float mstd[thread_y_loop][4];
-    kernel_comute_network1_calc_scale(mstd, ptr_temp, ptr_src, ssrc_dim, nnx, nny, nnxy, thIdX, thIdY, thread_y_loop);
+    const int mask = nnedi_prescreen_candidate_mask_device(result, validLaneMask);
+    const int num = nnedi_prescreen_lane_count_device(mask);
+    const int bid = blockIdx.x + blockIdx.y * gridDim.x;
+    candidateMask[bid * NNEDI_TILE_MASK_COUNT + tid] = (uint8_t)mask;
 
-    uint8_t *const ptr_dst_base = (uint8_t *)pDst + gIdY * dstPitch + gIdX * sizeof(TypePixel);
-    uint32_t flag_sum = 0xffffffff; //処理するかどうかのフラグ
-    if (((uint32_t)prescreen & (uint32_t)VPP_NNEDI_PRE_SCREEN_MODE) != 0) { //prescreenをやっていれば確認する
-        flag_sum = 0x00;
-        uint8_t *ptr_dst = ptr_dst_base;
-        //自分のスレッドの担当するpixelについて調査する
-        //処理対象となっていたらビットを立てる
-        //thread_y_loopについて、下のビットから使っていく
-        #pragma unroll
-        for (int ithy = 0; ithy < thread_y_loop; ithy++, ptr_dst += dstPitch) {
-            uint32_t flag = 0x00;
-            if ((gIdY + ithy) * 2 < dstHeight) { //縦方向は1行おきの処理となるので "*2"
-                flag = (((TypePixel *)ptr_dst)[0] == prescreen_flag<TypePixel, bit_depth>()) ? 0x01 << ithy : 0x00;
-            }
-            flag_sum |= flag;
-            //ビットを使い切らないようにチェック
-            static_assert(thread_y_loop <= sizeof(flag_sum) * 8, "thread_y_loop <= sizeof(flag_sum) * 8");
+    candidateCount[tid] = num;
+    __syncthreads();
+    for (int stride = NNEDI_TILE_MASK_COUNT >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            candidateCount[tid] += candidateCount[tid + stride];
         }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        numblocks[bid] = candidateCount[0];
     }
 
-/*
-                                      |<-------- nns*2 --------->|
-                                    WEIGHT_LOOP
-                                      |<-->| ---> 繰り返し処理
-                                 ---  |--------------------------|
-                                      |                          |
-                                      |                          |
-                                      |                          |
-                             nnxy     |                          |
-                                      |                          |
-                                      |                          |
-                                      |                          |
-                                 ---  |--------------------------|
-
-                |<----   nnxy  --->|
-            --- |------------------|  |----|
-NNEDI_BLOCK_X   |                  |  |    | <-- 各スレッドはこの出力の1pixel分(縦方向)をそれぞれ担当
-*NNEDI_BLOCK_Y  |                  |  |    |      横: WEIGHT_LOOP
-            --- |                  |  |----|      縦: NNEDI_BLOCK_X * NNEDI_BLOCK_Y
-                |                  |
-                |                  |
-        pixels  |                  |
-           |    |                  |
-           |    |                  |
-        　↓    |                  |
-
-*/
-    //weightの先頭のポインタ
-    if (__any(flag_sum)) { //どのpixelも処理する必要がなければ、スキップする
-        for (int iquality = 0; iquality < quals; iquality++) {
-            const TypeCalc *const weight = (iquality) ? weight11 : weight10;
-            float wsum[thread_y_loop], vsum[thread_y_loop];
-            #pragma unroll
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                wsum[ithy] = vsum[ithy] = 0.0f;
-            }
-            if (ENABLE_DP1_WEIGHT_LOOP_UNROLL) {
-                kernel_comute_network1_dot_product_opt<thread_y_loop, weight_loop>(
-                    wsum, vsum, ptr_src, ssrc_dim, weight, mstd, nnx, nny, nnxy, nns, thIdX, thIdY);
-            } else {
-                kernel_comute_network1_dot_product<thread_y_loop, weight_loop>(
-                    wsum, vsum, ptr_src, ssrc_dim, weight, mstd, nnx, nny, nnxy, nns, thIdX, thIdY);
-            }
-
-            const float min_weight_sum = 1e-10f;
-            for (int ithy = 0; ithy < thread_y_loop; ithy++) {
-                if (wsum[ithy] > min_weight_sum) {
-                    mstd[ithy][3] += ((5.0f * vsum[ithy]) * __frcp_rn(wsum[ithy])) * mstd[ithy][1];
-                }
-                mstd[ithy][3] += mstd[ithy][0];
-            }
-        }
-
-        if (gIdX < dstWidth) {
-            const float scale = (1<<bit_depth) / 256.0f * ((quals > 1) ? 0.5f : 1.0f);
-            uint8_t *ptr_dst = (uint8_t *)ptr_dst_base;
-            for (int ithy = 0; ithy < thread_y_loop; ithy++, ptr_dst += dstPitch) {
-                if ((((uint32_t)prescreen & (uint32_t)VPP_NNEDI_PRE_SCREEN_BLOCK) || (flag_sum & (1<<ithy))) //処理対象かチェック、ブロックモードなら常に処理する
-                    && (gIdY + ithy) * 2 < dstHeight) { //縦方向は1行おきの処理となるので "*2"
-                    ((TypePixel *)ptr_dst)[0] = (TypePixel)clamp(mstd[ithy][3] * scale + 0.5f, 0.0f, (1<<bit_depth)-1.0f);
-                }
-            }
-        }
+    if (num < 4 && valid) {
+        nnedi_prescreen_write_cubic4_device<Type, Type4>(
+            pDst, dstPitch, dstOffset,
+            pRef, refPitch, refOffset,
+            xbase, ybase, xpixel,
+            valMin, valMax,
+            validLaneMask);
     }
 }
 
-template<typename TypePixel>
-cudaError_t setTexFieldNnedi(cudaTextureObject_t& texSrc, const RGYFrameInfo *pFrame, const NnediTargetField targetField) {
-    texSrc = 0;
-
-    cudaResourceDesc resDescSrc;
-    memset(&resDescSrc, 0, sizeof(resDescSrc));
-    resDescSrc.resType = cudaResourceTypePitch2D;
-    resDescSrc.res.pitch2D.desc = cudaCreateChannelDesc<TypePixel>();
-    resDescSrc.res.pitch2D.pitchInBytes = pFrame->pitch[0] * 2; //1行おきなので通常の2倍
-    resDescSrc.res.pitch2D.width = pFrame->width;
-    resDescSrc.res.pitch2D.height = pFrame->height / 2; //フィールドなので半分
-    resDescSrc.res.pitch2D.devPtr = (uint8_t *)pFrame->ptr[0]
-        + (pFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 1 : 0)); //有効なほうのフィールドを選択
-
-    cudaTextureDesc texDescSrc;
-    memset(&texDescSrc, 0, sizeof(texDescSrc));
-    texDescSrc.addressMode[0]   = cudaAddressModeWrap;
-    texDescSrc.addressMode[1]   = cudaAddressModeWrap;
-    texDescSrc.filterMode       = cudaFilterModePoint;
-    texDescSrc.readMode         = cudaReadModeNormalizedFloat;
-    texDescSrc.normalizedCoords = 0;
-
-    return cudaCreateTextureObject(&texSrc, &resDescSrc, &texDescSrc, nullptr);
+static RGY_ERR cudaCheckNnedi(const cudaError_t err) {
+    return (err == cudaSuccess) ? RGY_ERR_NONE : err_to_rgy(err);
 }
 
-template<typename TypePixel4, int bit_depth, typename TypeCalc>
-RGY_ERR nnedi_compute_network_0(RGYFrameInfo *pOutputPlane,
-    cudaTextureObject_t texSrc,
-    const TypeCalc *weight0,
-    const VppNnediPreScreen pre_screen,
-    const NnediTargetField targetField,
-    cudaStream_t stream
-) {
-    dim3 blockSize(NNEDI_BLOCK_X, NNEDI_BLOCK_Y);
-
-    auto sts = RGY_ERR_NONE;
-    if ((pre_screen & VPP_NNEDI_PRE_SCREEN_MODE) == VPP_NNEDI_PRE_SCREEN_ORIGINAL) {
-        const int thread_y_loop_org = 2;
-        dim3 gridSize(
-            divCeil(pOutputPlane->width, blockSize.x),
-            divCeil(pOutputPlane->height / 2, blockSize.y * thread_y_loop_org));
-        kernel_compute_network0<TypePixel4, bit_depth, TypeCalc, false, thread_y_loop_org, 2><<<gridSize, blockSize, 0, stream>>>(
-            (uint8_t *)pOutputPlane->ptr[0] + pOutputPlane->pitch[0] * (targetField == NNEDI_GEN_FIELD_TOP ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputPlane->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputPlane->width,
-            pOutputPlane->height,
-            texSrc, //有効フィールドのみのテクスチャ(縦解像度は半分)
-            weight0, targetField);
-        sts = err_to_rgy(cudaGetLastError());
-    } else if ((pre_screen & VPP_NNEDI_PRE_SCREEN_MODE) >= VPP_NNEDI_PRE_SCREEN_NEW) {
-        const int thread_y_loop_new = 2;
-        dim3 gridSize(
-            divCeil(pOutputPlane->width, blockSize.x * 4 /*4ピクセル分一度に処理する*/),
-            divCeil(pOutputPlane->height / 2, blockSize.y * thread_y_loop_new));
-        kernel_compute_network0<TypePixel4, bit_depth, TypeCalc, true, thread_y_loop_new, 2><<<gridSize, blockSize, 0, stream>>>(
-            (uint8_t *)pOutputPlane->ptr[0] + pOutputPlane->pitch[0] * (targetField == NNEDI_GEN_FIELD_TOP ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputPlane->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputPlane->width,
-            pOutputPlane->height,
-            texSrc, //有効フィールドのみのテクスチャ(縦解像度は半分)
-            weight0, targetField);
-        sts = err_to_rgy(cudaGetLastError());
-    } else {
-        sts = setPlaneFieldAsync(pOutputPlane, -1, targetField == NNEDI_GEN_FIELD_TOP /* 生成するほうのフィールドを選択 */, stream);
-    }
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    return RGY_ERR_NONE;
+template<typename Type, typename Type4>
+static RGY_ERR launchPadRefAndCopy(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane, const RGYFrameInfo& srcPlane,
+    int dstOffset, int srcOffset, int srcPitch, int fieldHeight, int refOffset, cudaStream_t stream) {
+    dim3 block(32, 8);
+    dim3 grid(((srcPlane.width + RGY_NNEDI_HPAD * 2 + 3) >> 2) + block.x - 1, fieldHeight + RGY_NNEDI_VPAD * 2 + block.y - 1);
+    grid.x /= block.x;
+    grid.y /= block.y;
+    kernel_nnedi_pad_ref_and_copy_half_scalar_cuda<Type, Type4><<<grid, block, 0, stream>>>(
+        (uint8_t *)dstPlane.ptr[0], dstPlane.pitch[0] * 2, dstOffset,
+        (uint8_t *)refPlane.ptr[0], refPlane.pitch[0], refOffset,
+        (const uint8_t *)srcPlane.ptr[0], srcPitch, srcOffset,
+        srcPlane.width, fieldHeight,
+        RGY_NNEDI_HPAD, RGY_NNEDI_VPAD);
+    return cudaCheckNnedi(cudaGetLastError());
 }
 
-template<typename TypePixel, int bit_depth, typename TypeCalc, int WEIGHT_LOOP_1>
-RGY_ERR nnedi_compute_network_1(
-    RGYFrameInfo *pOutputFrame,
-    cudaTextureObject_t texSrc,
-    const TypeCalc *weight10,
-    const TypeCalc *weight11,
-    const NnediTargetField targetField,
-    const VppNnediNSize nsize,
-    const int nns,
-    const VppNnediQuality quality,
-    const VppNnediPreScreen pre_screen,
-    cudaStream_t stream
-) {
-    //スレッド内で複数の出力を同時に計算する
-    static const int THREAD_Y_LOOP = 4;
-    //重み(nns)方向のループアンロール数
-    //やりすぎると使用レジスタ数が増え、かえって遅くなる
-    static_assert(WEIGHT_LOOP_1 <= WARP_SIZE, "WEIGHT_LOOP < WARP_SIZE");
-
-    dim3 blockSize(NNEDI_BLOCK_X, NNEDI_BLOCK_Y);
-    dim3 gridSize(
-        divCeil(pOutputFrame->width, blockSize.x),
-        divCeil(pOutputFrame->height / 2, blockSize.y * THREAD_Y_LOOP));
-
-    const int nnx = NVEncFilterNnedi::sizeNX[nsize];
-    const int nny = NVEncFilterNnedi::sizeNY[nsize];
-    const int shared_mem_size =
-        (NNEDI_BLOCK_X + nnx) * (NNEDI_BLOCK_Y * THREAD_Y_LOOP + nny) * sizeof(TypeCalc) + //src
-        (NNEDI_BLOCK_Y * THREAD_Y_LOOP + nny) * NNEDI_BLOCK_X * 2 * sizeof(TypeCalc); //temp
-
-    switch (nsize) {
-    case VPP_NNEDI_NSIZE_8x6:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 8, 6, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_16x6:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 16, 6, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_32x6:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 32, 6, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_48x6:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 48, 6, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_8x4:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 8, 4, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_16x4:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 16, 4, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    case VPP_NNEDI_NSIZE_32x4:
-        kernel_comute_network1<TypePixel, bit_depth, TypeCalc, 32, 4, THREAD_Y_LOOP, WEIGHT_LOOP_1><<<gridSize, blockSize, shared_mem_size, stream>>>(
-            (uint8_t *)pOutputFrame->ptr[0] + pOutputFrame->pitch[0] * ((targetField == NNEDI_GEN_FIELD_TOP) ? 0 : 1), //生成するほうのフィールドを選択
-            pOutputFrame->pitch[0] * 2, //1行おきなので通常の2倍
-            pOutputFrame->width,
-            pOutputFrame->height,
-            texSrc,
-            weight10, weight11,
-            nns, (int)quality, targetField, pre_screen);
-        break;
-    default:
-        return RGY_ERR_UNSUPPORTED;
-    }
-    auto cudaerr = cudaGetLastError();
-    if (cudaerr != cudaSuccess) {
-        return err_to_rgy(cudaerr);
-    }
-    return RGY_ERR_NONE;
+template<typename Type, typename Type4>
+static RGY_ERR launchPrescreen(RGYFrameInfo& dstPlane, RGYFrameInfo& refPlane,
+    const CUMemBuf *prescreenerWeightBuf, CUMemBuf *workNNBuf, CUMemBuf *numBlocksBuf,
+    int dstOffset, int refEvalOffset, int width4, int height, int valMin, int valMax, cudaStream_t stream) {
+    dim3 block(NNEDI_TILE_GROUPS_X, NNEDI_TILE_ROWS);
+    dim3 grid((width4 + NNEDI_TILE_GROUPS_X - 1) / NNEDI_TILE_GROUPS_X,
+        (height + NNEDI_TILE_ROWS - 1) / NNEDI_TILE_ROWS);
+    kernel_nnedi_prescreen_cubic_cuda<Type, Type4><<<grid, block, 0, stream>>>(
+        (uint8_t *)dstPlane.ptr[0], dstPlane.pitch[0] * 2, dstOffset,
+        (const uint8_t *)refPlane.ptr[0], refPlane.pitch[0], refEvalOffset,
+        (const float *)prescreenerWeightBuf->ptr,
+        (uint8_t *)workNNBuf->ptr, (int *)numBlocksBuf->ptr,
+        width4, dstPlane.width, height, valMin, valMax);
+    return cudaCheckNnedi(cudaGetLastError());
 }
 
-template<typename TypePixel, typename TypePixel4, int bit_depth, typename TypeCalc, int WEIGHT_LOOP_1>
-RGY_ERR proc_plane(
-    RGYFrameInfo *pOutputPlane,
-    const RGYFrameInfo *pInputPlane,
-    const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam,
-    const NnediTargetField targetField,
-    const TypeCalc *weight0,
-    const TypeCalc *weight10,
-    const TypeCalc *weight11,
-    cudaStream_t stream
-) {
-    // 有効なほうのフィールドをコピー
-    auto sts = copyPlaneFieldAsync(pOutputPlane, pInputPlane, targetField != NNEDI_GEN_FIELD_TOP, targetField != NNEDI_GEN_FIELD_TOP, stream);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
+} // namespace
 
-    cudaTextureObject_t texSrc = 0;
-    sts = err_to_rgy(setTexFieldNnedi<TypePixel>(texSrc, pInputPlane, targetField));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    sts = nnedi_compute_network_0<TypePixel4, bit_depth, TypeCalc>(pOutputPlane,
-        texSrc,
-        weight0,
-        (pNnediParam->nnedi.pre_screen & VPP_NNEDI_PRE_SCREEN_MODE),
-        targetField,
-        stream);
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    if (!(pNnediParam->nnedi.pre_screen & VPP_NNEDI_PRE_SCREEN_ONLY)) {
-        sts = nnedi_compute_network_1<TypePixel, bit_depth, TypeCalc, WEIGHT_LOOP_1>(
-            pOutputPlane,
-            texSrc,
-            weight10,
-            weight11,
-            targetField,
-            pNnediParam->nnedi.nsize,
-            pNnediParam->nnedi.nns,
-            pNnediParam->nnedi.quality,
-            (pNnediParam->nnedi.pre_screen & (VPP_NNEDI_PRE_SCREEN_MODE | VPP_NNEDI_PRE_SCREEN_BLOCK)),
-            stream);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-    }
-    sts = err_to_rgy(cudaDestroyTextureObject(texSrc));
-    if (sts != RGY_ERR_NONE) {
-        return sts;
-    }
-    return err_to_rgy(cudaGetLastError());
+RGYNnediParam::RGYNnediParam() :
+    enable(false),
+    processPlane{ true, true, true, false },
+    field(VPP_NNEDI_FIELD_BOB),
+    nsize(VPP_NNEDI_NSIZE_16x6),
+    nns(32),
+    quality(VPP_NNEDI_QUALITY_FAST),
+    prescreen(2),
+    errortype(VPP_NNEDI_ETYPE_ABS),
+    doubleHeight(false),
+    weightfile(_T("")) {
+    clamp = 1;
 }
 
-template<typename TypePixel, typename TypePixel4, int bit_depth, typename TypeCalc, int WEIGHT_LOOP_1>
-RGY_ERR proc_frame(RGYFrameInfo *pOutputFrame,
-    const RGYFrameInfo *pInputFrame,
-    const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam,
-    const NnediTargetField targetField,
-    const void *weight0,
-    const void *weight10,
-    const void *weight11,
-    cudaStream_t stream
-) {
-    static_assert(sizeof(TypePixel4) == sizeof(TypePixel) * 4, "sizeof(TypePixel4) == sizeof(TypePixel) * 4");
-    for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
-        const auto plane = (RGY_PLANE)iplane;
-        const auto planeInput = getPlane(pInputFrame, plane);
-        auto planeOutput = getPlane(pOutputFrame, plane);
-        auto sts = proc_plane<TypePixel, TypePixel4, bit_depth, TypeCalc, WEIGHT_LOOP_1>(&planeOutput, &planeInput, pNnediParam, targetField, (const TypeCalc *)weight0, (const TypeCalc *)weight10, (const TypeCalc *)weight11, stream);
-        if (sts != RGY_ERR_NONE) {
-            return sts;
-        }
-    }
-    return RGY_ERR_NONE;
+bool RGYNnediParam::operator==(const RGYNnediParam& x) const {
+    return enable == x.enable
+        && processPlane == x.processPlane
+        && field == x.field
+        && nsize == x.nsize
+        && nns == x.nns
+        && quality == x.quality
+        && prescreen == x.prescreen
+        && errortype == x.errortype
+        && clamp == x.clamp
+        && doubleHeight == x.doubleHeight
+        && weightfile == x.weightfile;
 }
 
-const int NVEncFilterNnedi::weight_loop_1 = 4;
-const int NVEncFilterNnedi::sizeNX[] = { 8, 16, 32, 48, 8, 16, 32 };
-const int NVEncFilterNnedi::sizeNY[] = { 6, 6, 6, 6, 4, 4, 4 };
-const int NVEncFilterNnedi::sizeNN[] = { 16, 32, 64, 128, 256 };
+bool RGYNnediParam::operator!=(const RGYNnediParam& x) const {
+    return !(*this == x);
+}
 
-NVEncFilterNnedi::NVEncFilterNnedi() : m_weight0(), m_weight1() {
+tstring RGYNnediParam::print() const {
+    const auto nsizeIndex = (int)nsize;
+    return strsprintf(
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s\n")
+        _T("                         prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
+        get_cx_desc(list_vpp_nnedi_field, field),
+        nnedi_nsize_name(nsizeIndex),
+        nns,
+        get_cx_desc(list_vpp_nnedi_quality, quality),
+        prescreen,
+        get_cx_desc(list_vpp_nnedi_error_type, errortype),
+        clamp,
+        doubleHeight ? _T("on") : _T("off"),
+        ((weightfile.length()) ? weightfile.c_str() : _T("default")));
+}
+
+const RGYNnediNSizeDesc& rgy_nnedi_nsize_desc(const int nsize) {
+    return NNEDI_NSIZE_DESC[nsize];
+}
+
+int rgy_nnedi_nns_value(const int nns) {
+    return (0 <= nns && nns < (int)NNEDI_NNS_VALUE.size()) ? NNEDI_NNS_VALUE[nns] : 0;
+}
+
+int rgy_nnedi_nns_index(const int nns) {
+    const auto it = std::find(NNEDI_NNS_VALUE.begin(), NNEDI_NNS_VALUE.end(), nns);
+    return (it == NNEDI_NNS_VALUE.end()) ? -1 : (int)std::distance(NNEDI_NNS_VALUE.begin(), it);
+}
+
+NVEncFilterParamNnedi::NVEncFilterParamNnedi() :
+    nnedi(),
+    compute_capability(std::make_pair(0, 0)),
+    hModule(NULL),
+    timebase(),
+    skipUnprocessedChromaCopy(false) {
+}
+
+NVEncFilterNnedi::NVEncFilterNnedi() :
+    NVEncFilter(),
+    m_weights(),
+    m_refBuf(),
+    m_prescreenerWeightBuf(),
+    m_predictorWeightBuf(),
+    m_workNNBuf(),
+    m_numBlocksBuf(),
+    m_tileGroupsX(NNEDI_TILE_GROUPS_X),
+    m_tileRows(NNEDI_TILE_ROWS),
+    m_predLocalX(16),
+    m_predLocalY(32),
+    m_defaultTff(true) {
     m_name = _T("nnedi");
 }
 
@@ -1349,538 +599,571 @@ NVEncFilterNnedi::~NVEncFilterNnedi() {
     close();
 }
 
-RGY_ERR NVEncFilterNnedi::checkParam(const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam) {
-    if (pNnediParam->frameOut.height <= 0 || pNnediParam->frameOut.width <= 0) {
-        AddMessage(RGY_LOG_ERROR, _T("Invalid frame size.\n"));
+RGY_ERR NVEncFilterNnedi::validateParam(const RGYNnediParam& prm) {
+    const auto field = (int)prm.field;
+    if (field < -2 || 3 < field) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid field=%d.\n"), field);
         return RGY_ERR_INVALID_PARAM;
     }
-    const int hight_mul = (RGY_CSP_CHROMA_FORMAT[pNnediParam->frameOut.csp] == RGY_CHROMAFMT_YUV420) ? 4 : 2;
-    if ((pNnediParam->frameOut.height % hight_mul) != 0) {
-        AddMessage(RGY_LOG_ERROR, _T("Height must be multiple of %d.\n"), hight_mul);
+    if (prm.doubleHeight && (field < -1 || 1 < field)) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI double_height=true supports only field=auto,top,bottom.\n"));
         return RGY_ERR_INVALID_PARAM;
     }
-    if (pNnediParam->nnedi.field <= VPP_NNEDI_FIELD_UNKNOWN || VPP_NNEDI_FIELD_MAX <= pNnediParam->nnedi.field) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid value for param \"field\": %d\n"), pNnediParam->nnedi.field);
+    const auto nsizeIndex = (int)prm.nsize;
+    if (nsizeIndex < 0 || (int)NNEDI_NSIZE_DESC.size() <= nsizeIndex) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid nsize=%d.\n"), nsizeIndex);
         return RGY_ERR_INVALID_PARAM;
     }
-    if (pNnediParam->nnedi.nns < 16 || 256 < pNnediParam->nnedi.nns) {
-        pNnediParam->nnedi.nns = clamp(pNnediParam->nnedi.nns, 16, 256);
-        AddMessage(RGY_LOG_WARN, _T("nns should be in range of %d - %d.\n"), 16, 256);
-    }
-    if (pNnediParam->nnedi.nsize <= VPP_NNEDI_NSIZE_UNKNOWN || VPP_NNEDI_NSIZE_MAX <= pNnediParam->nnedi.nsize) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid value for param \"nsize\": %d\n"), pNnediParam->nnedi.nsize);
+    if (rgy_nnedi_nns_index(prm.nns) < 0) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid nns=%d, expected 16, 32, 64, 128, or 256.\n"), prm.nns);
         return RGY_ERR_INVALID_PARAM;
     }
-    if (pNnediParam->nnedi.quality <= VPP_NNEDI_QUALITY_UNKNOWN || VPP_NNEDI_QUALITY_MAX <= pNnediParam->nnedi.quality) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid value for param \"quality\": %d\n"), pNnediParam->nnedi.quality);
+    if (prm.quality != VPP_NNEDI_QUALITY_FAST && prm.quality != VPP_NNEDI_QUALITY_SLOW) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid quality=%d.\n"), (int)prm.quality);
         return RGY_ERR_INVALID_PARAM;
     }
-    if (VPP_NNEDI_PRE_SCREEN_MAX <= pNnediParam->nnedi.pre_screen) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid value for param \"pre_screen\": %d\n"), pNnediParam->nnedi.pre_screen);
+    if (prm.clamp < 0 || 4 < prm.clamp) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid clamp=%d, expected 0-4.\n"), prm.clamp);
         return RGY_ERR_INVALID_PARAM;
     }
-    if (pNnediParam->nnedi.precision < VPP_FP_PRECISION_UNKNOWN || VPP_FP_PRECISION_MAX <= pNnediParam->nnedi.precision) {
-        AddMessage(RGY_LOG_ERROR, _T("invalid value for param \"prec\": %d\n"), pNnediParam->nnedi.precision);
+    if (prm.prescreen < 2 || 4 < prm.prescreen) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI unsupported prescreen=%d, supported prescreen values are 2, 3, and 4; prescreen=0/1 use an unsupported prescreener path.\n"), prm.prescreen);
         return RGY_ERR_INVALID_PARAM;
     }
-#if !ENABLE_CUDA_FP16_HOST
-    if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP16) {
-        AddMessage(RGY_LOG_WARN, _T("prec=fp16 not compiled in this build, switching to fp32.\n"));
-        pNnediParam->nnedi.precision = VPP_FP_PRECISION_FP32;
+    if (prm.errortype < VPP_NNEDI_ETYPE_ABS || VPP_NNEDI_ETYPE_MAX <= prm.errortype) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI invalid errortype=%d.\n"), (int)prm.errortype);
+        return RGY_ERR_INVALID_PARAM;
     }
-#endif
+    if (std::none_of(prm.processPlane.begin(), prm.processPlane.end(), [](const bool enabled) { return enabled; })) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI requires at least one target plane to be enabled.\n"));
+        return RGY_ERR_INVALID_PARAM;
+    }
     return RGY_ERR_NONE;
 }
 
-shared_ptr<const float> NVEncFilterNnedi::readWeights(const tstring& weightFile, HMODULE hModule) {
-    shared_ptr<const float> weights;
-    const uint32_t expectedFileSize = 13574928u;
+std::shared_ptr<const std::vector<uint8_t>> NVEncFilterNnedi::readWeights(const tstring& weightFile, HMODULE hModule) {
+    const auto expectedFileSize = RGYNnediParam::WEIGHTS_FILE_SIZE;
     uint64_t weightFileSize = 0;
+
+#if !(defined(_WIN32) || defined(_WIN64))
     if (weightFile.length() == 0) {
-        //埋め込みデータを使用する
-#if defined(_WIN32) || defined(_WIN64)
-        if (hModule == NULL) {
-            hModule = GetModuleHandle(NULL);
-        }
-#endif
-        void *pDataPtr = NULL;
+        void *pDataPtr = nullptr;
         weightFileSize = getEmbeddedResource(&pDataPtr, _T("NNEDI_WEIGHTBIN"), _T("EXE_DATA"), hModule);
-        if (pDataPtr == nullptr || weightFileSize == 0) {
-            AddMessage(RGY_LOG_ERROR, _T("Failed to load resource \"NNEDI_WEIGHTBIN\".\n"));
-        } else if (expectedFileSize != weightFileSize) {
-            AddMessage(RGY_LOG_ERROR, _T("Weights data has unexpected size %lld [expected: %u].\n"),
+        if (pDataPtr == nullptr) {
+            AddMessage(RGY_LOG_ERROR, _T("Failed to get NNEDI weights data.\n"));
+            return nullptr;
+        }
+        if (expectedFileSize != weightFileSize) {
+            AddMessage(RGY_LOG_ERROR, _T("NNEDI weights data has unexpected size %lld [expected: %u].\n"),
                 (long long int)weightFileSize, expectedFileSize);
-        } else {
-            weights = shared_ptr<const float>((const float *)pDataPtr, [](const float *x) { UNREFERENCED_PARAMETER(x); return; /*何もしない*/ });
+            return nullptr;
         }
-    } else {
-        if (!rgy_file_exists(weightFile)) {
-            AddMessage(RGY_LOG_ERROR, _T("weight file \"%s\" does not exist.\n"), weightFile.c_str());
-        } else if (!rgy_get_filesize(weightFile.c_str(), &weightFileSize)) {
-            AddMessage(RGY_LOG_ERROR, _T("Failed to get filesize of weight file \"%s\".\n"), weightFile.c_str());
-        } else if (weightFileSize != expectedFileSize) {
-            AddMessage(RGY_LOG_ERROR, _T("Weights file \"%s\" has unexpected file size %lld [expected: %u].\n"),
-                weightFile.c_str(), (long long int)weightFileSize, expectedFileSize);
-        } else {
-            std::ifstream fin(weightFile, std::ios::in | std::ios::binary);
-            if (!fin.good()) {
-                AddMessage(RGY_LOG_ERROR, _T("Failed to open weights file \"%s\".\n"), weightFile.c_str());
-            } else {
-                float *buffer = new float[weightFileSize / sizeof(float)];
-                if (!buffer) {
-                    AddMessage(RGY_LOG_ERROR, _T("Failed to allocate buffer memory for \"%s\".\n"), weightFile.c_str());
-                } else {
-                    weights = shared_ptr<float>(buffer, std::default_delete<float[]>());
-                    if (fin.read((char *)weights.get(), weightFileSize).gcount() != (int64_t)weightFileSize) {
-                        AddMessage(RGY_LOG_ERROR, _T("Failed to read weights file \"%s\".\n"), weightFile.c_str());
-                        weights.reset();
-                    }
-                }
-                fin.close();
-            }
-        }
+        return std::make_shared<const std::vector<uint8_t>>(
+            (const uint8_t *)pDataPtr, (const uint8_t *)pDataPtr + weightFileSize);
+    }
+    const auto weightFilePath = weightFile;
+#else
+    const auto weightFilePath = (weightFile.length() > 0) ? weightFile : nnediDefaultWeightFilePath(hModule);
+#endif
+
+    if (!rgy_file_exists(weightFilePath.c_str())) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI weight file \"%s\" does not exist.\n"), weightFilePath.c_str());
+        return nullptr;
+    }
+    if (!rgy_get_filesize(weightFilePath.c_str(), &weightFileSize)) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to get filesize of NNEDI weight file \"%s\".\n"), weightFilePath.c_str());
+        return nullptr;
+    }
+    if (weightFileSize != expectedFileSize) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI weights file \"%s\" has unexpected file size %lld [expected: %u].\n"),
+            weightFilePath.c_str(), (long long int)weightFileSize, expectedFileSize);
+        return nullptr;
+    }
+
+    auto weights = std::make_shared<std::vector<uint8_t>>(weightFileSize);
+    std::ifstream fin(weightFilePath, std::ios::in | std::ios::binary);
+    if (!fin.good()) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to open NNEDI weights file \"%s\".\n"), weightFilePath.c_str());
+        return nullptr;
+    }
+    if (fin.read((char *)weights->data(), weights->size()).gcount() != (int64_t)weights->size()) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to read NNEDI weights file \"%s\".\n"), weightFilePath.c_str());
+        return nullptr;
     }
     return weights;
 }
 
-RGY_ERR NVEncFilterNnedi::initParams(const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam) {
-    auto weights = readWeights(pNnediParam->nnedi.weightfile, pNnediParam->hModule);
-    if (!weights) {
+RGY_ERR NVEncFilterNnedi::initParams(const std::shared_ptr<NVEncFilterParamNnedi> prm) {
+    auto err = validateParam(prm->nnedi);
+    if (err != RGY_ERR_NONE) {
+        return err;
+    }
+    const int bitDepth = RGY_CSP_BIT_DEPTH[prm->frameIn.csp];
+    if (bitDepth != 8 && bitDepth != 16) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI supports only 8-bit or 16-bit planar input.\n"));
+        return RGY_ERR_UNSUPPORTED;
+    }
+
+    m_weights = readWeights(prm->nnedi.weightfile, prm->hModule);
+    if (!m_weights) {
         return RGY_ERR_INVALID_PARAM;
     }
-
-    const int weight1size = pNnediParam->nnedi.nns * 2 * (sizeNX[pNnediParam->nnedi.nsize] * sizeNY[pNnediParam->nnedi.nsize] + 1);
-    const int sizeofweight = (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP32) ? 4 : 2;
-    int weight1size_tsize = 0;
-    int weight1size_offset = 0;
-    for (int j = 0; j < (int)_countof(sizeNN); j++) {
-        for (int i = 0; i < (int)_countof(sizeNX); i++) {
-            if (i == pNnediParam->nnedi.nsize
-                && j == get_cx_index(list_vpp_nnedi_nns, pNnediParam->nnedi.nns)) {
-                weight1size_offset = weight1size_tsize;
-            }
-            weight1size_tsize += sizeNN[j] * (sizeNX[i] * sizeNY[i] + 1) * 4;
-        }
+    if ((m_weights->size() % sizeof(float)) != 0) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI weights data is not float-aligned.\n"));
+        return RGY_ERR_INVALID_PARAM;
     }
-
-    std::vector<char> weight0f;
-    weight0f.resize((((pNnediParam->nnedi.pre_screen & VPP_NNEDI_PRE_SCREEN_MODE) >= VPP_NNEDI_PRE_SCREEN_NEW) ? weight0sizenew : weight0size) * sizeofweight);
-    if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP32) {
-        setWeight0<float>((float *)weight0f.data(), weights.get(), pNnediParam);
-    } else {
-#if ENABLE_CUDA_FP16_HOST
-        setWeight0<__half>((__half *)weight0f.data(), weights.get(), pNnediParam);
-#endif //#if ENABLE_CUDA_FP16_HOST
+    const auto selfCheck = rgy_filter_nnedi_weights_self_check();
+    if (!selfCheck.success) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI weights self-check failed: %s.\n"), char_to_tstring(selfCheck.message).c_str());
+        return RGY_ERR_INVALID_PARAM;
     }
-
-    std::array<std::vector<char>, 2> weight1;
-    for (int i = 0; i < 2; i++) {
-        weight1[i].resize(weight1size * sizeofweight, 0);
-        const float *ptrW = weights.get() + weight0size + weight0sizenew * 3 + weight1size_tsize * pNnediParam->nnedi.errortype + weight1size_offset + i * weight1size;
-        if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP32) {
-            setWeight1<float>((float *)weight1[i].data(), ptrW, pNnediParam);
-        } else {
-#if ENABLE_CUDA_FP16_HOST
-            setWeight1<__half>((__half *)weight1[i].data(), ptrW, pNnediParam);
-#endif //#if ENABLE_CUDA_FP16_HOST
-        }
+    RGYFilterNnediWeightsParam weightsParam;
+    weightsParam.nsize = prm->nnedi.nsize;
+    weightsParam.nns = prm->nnedi.nns;
+    weightsParam.quality = prm->nnedi.quality;
+    weightsParam.prescreen = prm->nnedi.prescreen;
+    weightsParam.errortype = prm->nnedi.errortype;
+    weightsParam.bitsPerPixel = bitDepth;
+    std::string weightsError;
+    if (!rgy_filter_nnedi_transform_weights(m_transformedWeights,
+        reinterpret_cast<const float *>(m_weights->data()), m_weights->size() / sizeof(float), weightsParam, &weightsError)) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI weights transform failed: %s.\n"), char_to_tstring(weightsError).c_str());
+        return RGY_ERR_INVALID_PARAM;
     }
-    m_weight0 = CUMemBuf(weight0f.size());
-    m_weight0.alloc();
-    cudaMemcpy(m_weight0.ptr, weight0f.data(), m_weight0.nSize, cudaMemcpyHostToDevice);
-    for (size_t i = 0; i < weight1.size(); i++) {
-        m_weight1[i] = CUMemBuf(weight1[i].size());
-        m_weight1[i].alloc();
-        cudaMemcpy(m_weight1[i].ptr, weight1[i].data(), m_weight1[i].nSize, cudaMemcpyHostToDevice);
+    if (m_transformedWeights.prescreenerFp32.empty()) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI fp32 prescreener weights are empty.\n"));
+        return RGY_ERR_INVALID_PARAM;
+    }
+    if (m_transformedWeights.predictorFp32.empty()) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI fp32 predictor weights are empty.\n"));
+        return RGY_ERR_INVALID_PARAM;
     }
     return RGY_ERR_NONE;
 }
 
-template<typename TypeCalc> TypeCalc toWeight(float f);
-template<> float toWeight<float>(float f) { return f; }
-#if ENABLE_CUDA_FP16_HOST
-template<> __half toWeight<__half>(float f) { return __float2half_rn(f); }
-#endif
-
-template<typename TypeCalc>
-void NVEncFilterNnedi::setWeight0(TypeCalc *ptrDst, const float *ptrW, const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam) {
-    if ((pNnediParam->nnedi.pre_screen & VPP_NNEDI_PRE_SCREEN_MODE) >= VPP_NNEDI_PRE_SCREEN_NEW) {
-        auto index = [](int j, int k) {
-            return ((k >> 3) << 5) + ((j & 3) << 3) + (k & 7);
-        };
-
-        const auto ptr_w = ptrW + weight0size + weight0sizenew * ((pNnediParam->nnedi.pre_screen & VPP_NNEDI_PRE_SCREEN_MODE) - VPP_NNEDI_PRE_SCREEN_NEW);
-        double avg[4] = { 0.0, 0.0, 0.0, 0.0 };
-        for (int j = 0; j < 4; j++) {
-            double sum = 0.0;
-            for (int k = 0; k < 64; k++) {
-                sum += ptr_w[index(j, k)];
-            }
-            avg[j] = sum * (1.0 / 64.0);
-        }
-        const double halfinv = 1.0 / (((1 << 8) - 1) * 0.5);
-        for (int j = 0; j < 4; j++) {
-            for (int k = 0; k < 64; k++) {
-                //ptrDst[index(j, k)] = (float)((ptr_w[index(j, k)] - avg[j]) * halfinv);
-                ptrDst[j*64+k] = toWeight<TypeCalc>((float)((ptr_w[index(j, k)] - avg[j]) * halfinv));
-            }
-        }
-        for (int i = 0; i < 4; i++) {
-            ptrDst[4*64+i] = toWeight<TypeCalc>(ptr_w[4*64+i]);
-        }
-        for (int j = 0; j < 4; j++) {
-            for (int k = 0; k < 4; k++) {
-                ptrDst[4*65+j*4+k] = toWeight<TypeCalc>(ptr_w[4*65+ j + k*4]); //転置
-            }
-        }
-        for (int i = 0; i < 4; i++) {
-            ptrDst[4*65+4*4+i] = toWeight<TypeCalc>(ptr_w[4*65+4*4+i]);
-        }
-        //<<<<<< ここまでで通常(CPU版)の並びのデータが作成できた
-
-        if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP16) {
-            //並べ替え
-            std::vector<TypeCalc> tmp(ptrDst, ptrDst + weight0sizenew);
-            for (int j = 0; j < 4; j++) {
-                for (int k = 0; k < 64; k++) {
-                    int j2 = j / 4;
-                    int j3 = j % 4;
-                    ptrDst[(j2 * 64 + k) * 4 + j3] = tmp[j * 64 + k];
-                }
-            }
-            for (int j = 0; j < 4; j++) {
-                ptrDst[64*4 + j] = tmp[64*4 + j];
-            }
-            for (int j = 0; j < 4; j++) {
-                for (int k = 0; k < 4; k++) {
-                    int j2 = j / 4;
-                    int j3 = j % 4;
-                    ptrDst[65*4 + (j2 * 4 + k) * 4 + j3] = tmp[65*4 + j * 4 + k];
-                }
-            }
-            for (int j = 0; j < 4; j++) {
-                ptrDst[65*4+4*4 + j] = tmp[65*4+4*4 + j];
-            }
-        }
-    } else {
-        const auto ptr_w = ptrW;
-        double avg[4] = { 0.0, 0.0, 0.0, 0.0 };
-        for (int j = 0; j < 4; j++) {
-            double sum = 0.0;
-            for (int k = 0; k < 48; k++) {
-                sum += ptr_w[j * 48 + k];
-            }
-            avg[j] = sum * (1.0 / 48.0);
-        }
-        const double halfinv = 1.0 / (((1 << 8) - 1) * 0.5);
-        for (int j = 0; j < 4; j++) {
-            for (int k = 0; k < 48; k++) {
-                ptrDst[j * 48 + k] = toWeight<TypeCalc>((float)((ptr_w[j * 48 + k] - avg[j]) * halfinv));
-            }
-        }
-        for (int i = 4 * 48; i < 4*49; i++) {
-            ptrDst[i] = toWeight<TypeCalc>(ptr_w[i]);
-        }
-        for (int i = 4 * 49; i < 4*49 + 4*4; i++) {
-            ptrDst[i] = toWeight<TypeCalc>(ptr_w[i]);
-        }
-        for (int i = 4 * 49 + 4*4; i < 4*49 + 4*5; i++) {
-            ptrDst[i] = toWeight<TypeCalc>(ptr_w[i]);
-        }
-        for (int i = 4*49 + 4*5; i < 4*49 + 4*5+ 4*8; i++) {
-            ptrDst[i] = toWeight<TypeCalc>(ptr_w[i]);
-        }
-        for (int i = 4*49 + 4*5+ 4*8; i < 4*49 + 4*5+ 4*9; i++) {
-            ptrDst[i] = toWeight<TypeCalc>(ptr_w[i]);
-        }
-        //<<<<<< ここまでで通常(CPU版)の並びのデータが作成できた
-
-        if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP16) {
-            //並べ替え
-            std::vector<TypeCalc> tmp(ptrDst, ptrDst + weight0size);
-            for (int j = 0; j < 4; j++) {
-                for (int k = 0; k < 48; k++) {
-                    int j2 = j / 4;
-                    int j3 = j % 4;
-                    ptrDst[(j2 * 48 + k) * 4 + j3] = tmp[j * 48 + k];
-                }
-            }
-            for (int j = 0; j < 4; j++) {
-                ptrDst[48*4 + j] = tmp[48*4 + j];
-            }
-            for (int j = 0; j < 4; j++) {
-                for (int k = 0; k < 4; k++) {
-                    int j2 = j / 4;
-                    int j3 = j % 4;
-                    ptrDst[49*4+(j2 * 4 + k) * 4 + j3] = tmp[49*4+j * 4 + k];
-                }
-            }
-            for (int j = 0; j < 4; j++) {
-                ptrDst[49*4+4*4 + j] = tmp[49*4+4*4 + j];
-            }
-            for (int j = 0; j < 4; j++) {
-                for (int k = 0; k < 8; k++) {
-                    int j2 = j / 4;
-                    int j3 = j % 4;
-                    ptrDst[49*4+5*4 + (j2 * 8 + k) * 4 + j3] = tmp[49*4+5*4 + j * 8 + k];
-                }
-            }
-            for (int j = 0; j < 4; j++) {
-                ptrDst[49*4+5*4+8*4 + j] = tmp[49*4+5*4+8*4 + j];
-            }
-        }
-    }
-}
-
-template<typename TypeCalc>
-void NVEncFilterNnedi::setWeight1(TypeCalc *ptrDst, const float *ptrW, const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam) {
-    const int sizeNXY = sizeNX[pNnediParam->nnedi.nsize] * sizeNY[pNnediParam->nnedi.nsize];
-
-    std::vector<double> mean0(pNnediParam->nnedi.nns * 2, 0.0);
-    for (int j = 0; j < pNnediParam->nnedi.nns * 2; j++) {
-        const float *ptr = ptrW + j * sizeNXY;
-        mean0[j] = std::accumulate(ptr, ptr + sizeNXY, 0.0) / (double)sizeNXY;
-    }
-
-    const double inv_nns = 1.0 / (double)pNnediParam->nnedi.nns;
-    std::vector<double> mean1(sizeNXY, 0.0);
-    for (int j = 0; j < pNnediParam->nnedi.nns; j++) {
-        for (int k = 0; k < sizeNXY; k++) {
-            mean1[k] += (ptrW[j * sizeNXY + k] - mean0[j]) * inv_nns;
-        }
-    }
-
-    const float *ptr = ptrW + pNnediParam->nnedi.nns * 2 * sizeNXY;
-    const double mean2 = std::accumulate(ptr, ptr + pNnediParam->nnedi.nns, 0.0) * inv_nns;
-
-    vector<float> buf(pNnediParam->nnedi.nns * 2 * sizeNXY);
-    float max0 = 0.0f, max1 = 0.0f;
-    for (int j = 0; j < pNnediParam->nnedi.nns * 2; j++) {
-        for (int k = 0; k < sizeNXY; k++) {
-            buf[j * sizeNXY + k] = (float)(ptrW[j * sizeNXY + k] - mean0[j] - (j < pNnediParam->nnedi.nns ? mean1[k] : 0.0));
-            if (j < pNnediParam->nnedi.nns) {
-                max0 = std::max(max0, buf[j * sizeNXY + k]);
-            } else {
-                max1 = std::max(max1, buf[j * sizeNXY + k]);
-            }
-        }
-        //fp16の場合、オーバーフローを避けるため途中まで0～1の範囲で計算するので、offsetの部分には1/256が必要
-        float scale = (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP16) ? 1.0f / 256.0f : 1.0f;
-        ptrDst[pNnediParam->nnedi.nns * 2 * sizeNXY + j] = toWeight<TypeCalc>((ptrW[pNnediParam->nnedi.nns * 2 * sizeNXY + j] - (float)(j < pNnediParam->nnedi.nns ? mean2 : 0.0)) * scale);
-    }
-    for (int j = 0; j < pNnediParam->nnedi.nns * 2; j++) {
-        for (int k = 0; k < sizeNXY; k++) {
-            ptrDst[j * sizeNXY + k] = toWeight<TypeCalc>(buf[j * sizeNXY + k]);
-        }
-    }
-    //<<<<<< ここまでで通常(CPU版)の並びのデータが作成できた
-
-#if ENABLE_DP1_WEIGHT_ARRAY_OPT
-    //最適化のため、本来の並びを変更する
-    //[2][nns][nnxy] -> [nns/weight_loop_1][nnxy][weight_loop_1][2]
-    vector<TypeCalc> tmp(pNnediParam->nnedi.nns * 2 * (sizeNXY + 1));
-    memcpy(tmp.data(), ptrDst, sizeof(tmp[0]) * tmp.size());
-    for (int j = 0; j < pNnediParam->nnedi.nns * 2; j++) {
-        for (int k = 0; k < sizeNXY; k++) {
-            const int j1 = j  / pNnediParam->nnedi.nns;
-            const int j2 = j  % pNnediParam->nnedi.nns;
-            const int j3 = j2 / weight_loop_1;
-            const int w  = j2 % weight_loop_1;
-            ptrDst[((j3 * sizeNXY + k) * weight_loop_1 + w) * 2 + j1] = tmp[j * sizeNXY + k];
-        }
-    }
-    ptrDst += pNnediParam->nnedi.nns * 2 * sizeNXY;
-    auto tmp2 = tmp.data() + pNnediParam->nnedi.nns * 2 * sizeNXY;
-    for (int j = 0; j < pNnediParam->nnedi.nns; j++) {
-        ptrDst[j * 2 + 0] = tmp2[j];
-        ptrDst[j * 2 + 1] = tmp2[pNnediParam->nnedi.nns + j];
-    }
-#endif
-}
-
 RGY_ERR NVEncFilterNnedi::init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) {
-    RGY_ERR sts = RGY_ERR_NONE;
     m_pLog = pPrintMes;
-    auto pNnediParam = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(pParam);
-    if (!pNnediParam) {
-        AddMessage(RGY_LOG_ERROR, _T("Invalid parameter type.\n"));
-        return RGY_ERR_INVALID_PARAM;
-    }
-    //パラメータチェック
-    if ((sts = checkParam(pNnediParam)) != RGY_ERR_NONE) {
-        return sts;
-    }
-    if (pNnediParam->nnedi.precision == VPP_FP_PRECISION_AUTO) {
-        pNnediParam->nnedi.precision = VPP_FP_PRECISION_FP32;
-    }
-
-    sts = AllocFrameBuf(pNnediParam->frameOut, pNnediParam->nnedi.isbob() ? 2 : 1);
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("failed to allocate memory: %s.\n"), get_err_mes(sts));
-        return sts;
-    }
-    for (int i = 0; i < RGY_CSP_PLANES[pParam->frameOut.csp]; i++) {
-        pNnediParam->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
-    }
-
-    auto pNnediParamPrev = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
-    if (!pNnediParamPrev
-        || pNnediParamPrev->nnedi != pNnediParam->nnedi) {
-        if ((sts = initParams(pNnediParam)) != RGY_ERR_NONE) {
-            return sts;
-        }
-    }
-    if (pNnediParam->nnedi.isbob()) {
-        pParam->baseFps *= 2;
-        m_pathThrough &= (~(FILTER_PATHTHROUGH_TIMESTAMP));
-    }
-    m_pathThrough &= (~(FILTER_PATHTHROUGH_PICSTRUCT));
-
-    setFilterInfo(pParam->print());
-    m_param = pNnediParam;
-    return sts;
-}
-
-tstring NVEncFilterParamNnedi::print() const {
-    return nnedi.print();
-}
-
-RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) {
-    RGY_ERR sts = RGY_ERR_NONE;
-    if (pInputFrame->ptr[0] == nullptr) {
-        return sts;
-    }
-    auto pNnediParam = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
-    if (!pNnediParam) {
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(pParam);
+    if (!prm) {
         AddMessage(RGY_LOG_ERROR, _T("Invalid parameter type.\n"));
         return RGY_ERR_INVALID_PARAM;
     }
 
-    *pOutputFrameNum = 1;
-    if (ppOutputFrames[0] == nullptr) {
-        auto pOutFrame = m_frameBuf[m_nFrameIdx].get();
-        ppOutputFrames[0] = &pOutFrame->frame;
-        ppOutputFrames[0]->picstruct = pInputFrame->picstruct;
-        m_nFrameIdx = (m_nFrameIdx + 1) % m_frameBuf.size();
-        if (pNnediParam->nnedi.isbob()) {
-            pOutFrame = m_frameBuf[m_nFrameIdx].get();
-            ppOutputFrames[1] = &pOutFrame->frame;
-            ppOutputFrames[1]->picstruct = pInputFrame->picstruct;
-            m_nFrameIdx = (m_nFrameIdx + 1) % m_frameBuf.size();
-            *pOutputFrameNum = 2;
-        }
+    auto err = initParams(prm);
+    if (err != RGY_ERR_NONE) {
+        return err;
     }
 
-    const auto memcpyKind = getCudaMemcpyKind(pInputFrame->mem_type, ppOutputFrames[0]->mem_type);
-    if (memcpyKind != cudaMemcpyDeviceToDevice) {
-        AddMessage(RGY_LOG_ERROR, _T("only supported on device memory.\n"));
+    const int bitDepth = RGY_CSP_BIT_DEPTH[prm->frameIn.csp];
+    if (bitDepth != 8 && bitDepth != 16) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI supports only 8-bit or 16-bit planar input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
-    if (m_param->frameOut.csp != m_param->frameIn.csp) {
-        AddMessage(RGY_LOG_ERROR, _T("csp does not match.\n"));
+    if (!nnediSupportedPlanarCsp(prm->frameIn.csp)) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI supports only planar Y/YV12/YUV422/YUV444 8-bit or 16-bit input.\n"));
         return RGY_ERR_UNSUPPORTED;
     }
-
-    NnediTargetField targetField = NNEDI_GEN_FIELD_UNKNOWN;
-    if (   pNnediParam->nnedi.field == VPP_NNEDI_FIELD_USE_AUTO
-        || pNnediParam->nnedi.field == VPP_NNEDI_FIELD_BOB_AUTO) {
-        if ((pInputFrame->picstruct & RGY_PICSTRUCT_INTERLACED) == 0) {
-            copyFrameAsync(ppOutputFrames[0], pInputFrame, stream);
-            if (pNnediParam->nnedi.isbob()) {
-                copyFrameAsync(ppOutputFrames[1], pInputFrame, stream);
-                setBobTimestamp(pInputFrame, ppOutputFrames);
+    if (nnediFindEnabledPlane(prm->nnedi, prm->frameIn.csp) < 0) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI requires at least one target plane present in the input format.\n"));
+        return RGY_ERR_INVALID_PARAM;
+    }
+    if (prm->nnedi.doubleHeight) {
+        const int planes = RGY_CSP_PLANES[prm->frameIn.csp];
+        for (int iplane = 0; iplane < planes; iplane++) {
+            if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
+                AddMessage(RGY_LOG_ERROR, _T("NNEDI double_height=true changes output height, so all existing input planes must be enabled; plane %d is disabled.\n"), iplane);
+                return RGY_ERR_INVALID_PARAM;
             }
-            return RGY_ERR_NONE;
-        } else if ((pInputFrame->picstruct & RGY_PICSTRUCT_FRAME_TFF) == RGY_PICSTRUCT_FRAME_TFF) {
-            targetField = NNEDI_GEN_FIELD_BOTTOM;
-        } else if ((pInputFrame->picstruct & RGY_PICSTRUCT_FRAME_BFF) == RGY_PICSTRUCT_FRAME_BFF) {
-            targetField = NNEDI_GEN_FIELD_TOP;
         }
-    } else if (pNnediParam->nnedi.field == VPP_NNEDI_FIELD_USE_TOP
-        || pNnediParam->nnedi.field == VPP_NNEDI_FIELD_BOB_TOP_BOTTOM) {
-        targetField = NNEDI_GEN_FIELD_BOTTOM;
-    } else if (pNnediParam->nnedi.field == VPP_NNEDI_FIELD_USE_BOTTOM
-        || pNnediParam->nnedi.field == VPP_NNEDI_FIELD_BOB_BOTTOM_TOP) {
-        targetField = NNEDI_GEN_FIELD_TOP;
-    } else {
-        AddMessage(RGY_LOG_ERROR, _T("Not implemented yet.\n"));
+    }
+    if ((prm->frameIn.height & 1) != 0) {
+        AddMessage(RGY_LOG_ERROR, _T("NNEDI requires even input height.\n"));
         return RGY_ERR_INVALID_PARAM;
     }
-
-    static const std::map<RGY_DATA_TYPE, decltype(proc_frame<uint8_t, uchar4, 8, float, weight_loop_1>)*> func_list_fp32 ={
-        { RGY_DATA_TYPE_U8,  proc_frame<uint8_t,  uchar4,   8, float, weight_loop_1> },
-        { RGY_DATA_TYPE_U16, proc_frame<uint16_t, ushort4, 16, float, weight_loop_1> }
-    };
-#if ENABLE_CUDA_FP16_HOST
-    static const std::map<RGY_DATA_TYPE, decltype(proc_frame<uint8_t, uchar4, 8, __half2, weight_loop_1>)*> func_list_fp16 ={
-        { RGY_DATA_TYPE_U8,  proc_frame<uint8_t,  uchar4,   8, __half2, weight_loop_1> },
-        { RGY_DATA_TYPE_U16, proc_frame<uint16_t, ushort4, 16, __half2, weight_loop_1> }
-    };
-    const auto& func_list = (pNnediParam->nnedi.precision == VPP_FP_PRECISION_FP32) ? func_list_fp32 : func_list_fp16;
-#else
-    const auto& func_list = func_list_fp32;
-#endif
-    if (func_list.count(RGY_CSP_DATA_TYPE[pInputFrame->csp]) == 0) {
-        AddMessage(RGY_LOG_ERROR, _T("unsupported csp %s.\n"), RGY_CSP_NAMES[pInputFrame->csp]);
-        return RGY_ERR_UNSUPPORTED;
+    m_defaultTff = (prm->frameIn.picstruct & RGY_PICSTRUCT_BFF) == 0;
+    RGYNnediTopology topology;
+    err = rgy_nnedi_resolve_topology(&topology, (int)prm->nnedi.field, m_defaultTff);
+    if (err != RGY_ERR_NONE) {
+        return err;
     }
-    sts = func_list.at(RGY_CSP_DATA_TYPE[pInputFrame->csp])(ppOutputFrames[0], pInputFrame,
-        pNnediParam, targetField,
-        m_weight0.ptr,
-        m_weight1[0].ptr,
-        m_weight1[1].ptr,
-        stream
-        );
-    if (sts != RGY_ERR_NONE) {
-        AddMessage(RGY_LOG_ERROR, _T("error at nnedi(%s): %s.\n"),
-            RGY_CSP_NAMES[pInputFrame->csp],
-            get_err_mes(sts));
-        return sts;
-    }
-    ppOutputFrames[0]->picstruct = RGY_PICSTRUCT_FRAME;
 
-    if (pNnediParam->nnedi.isbob()) {
-        targetField = (targetField == NNEDI_GEN_FIELD_BOTTOM) ? NNEDI_GEN_FIELD_TOP : NNEDI_GEN_FIELD_BOTTOM;
-        sts = func_list.at(RGY_CSP_DATA_TYPE[pInputFrame->csp])(ppOutputFrames[1], pInputFrame,
-            pNnediParam, targetField,
-            m_weight0.ptr,
-            m_weight1[0].ptr,
-            m_weight1[1].ptr,
-            stream
-            );
-        if (sts != RGY_ERR_NONE) {
-            AddMessage(RGY_LOG_ERROR, _T("error at nnedi(%s): %s.\n"),
-                RGY_CSP_NAMES[pInputFrame->csp],
-                get_err_mes(sts));
-            return sts;
+    prm->frameOut.picstruct = RGY_PICSTRUCT_FRAME;
+    if (prm->nnedi.doubleHeight) {
+        prm->frameOut.height *= 2;
+    }
+    prm->baseFps *= topology.fpsMultiplier;
+    m_pathThrough &= ~FILTER_PATHTHROUGH_PICSTRUCT;
+    if (topology.doubleRate) {
+        m_pathThrough &= ~FILTER_PATHTHROUGH_TIMESTAMP;
+    }
+
+    setFilterInfo(prm->nnedi.print());
+
+    const int outputSlots = topology.frameMultiplier;
+    err = AllocFrameBuf(prm->frameOut, outputSlots);
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate output frames: %s.\n"), get_err_mes(err));
+        return err;
+    }
+    for (int i = 0; i < RGY_CSP_PLANES[prm->frameOut.csp]; i++) {
+        prm->frameOut.pitch[i] = m_frameBuf[0]->frame.pitch[i];
+    }
+
+    RGYFrameInfo refFrame = prm->frameOut;
+    // chroma plane は getPlane() で縮小されるが、NNEDI の padding は各 plane で同じ値を使う。
+    // ref buffer は luma 基準なので、chroma subsampling 分だけ余白を広げて確保する。
+    refFrame.width += RGY_NNEDI_HPAD * 4 * (1 << nnediMaxPlaneXSub(prm->frameOut.csp));
+    refFrame.height = (refFrame.height >> 1) + RGY_NNEDI_VPAD * 4 * (1 << nnediMaxPlaneYSub(prm->frameOut.csp));
+    m_refBuf.clear();
+    for (int i = 0; i < outputSlots; i++) {
+        auto ref = std::make_unique<CUFrameBuf>(refFrame);
+        ref->releasePtr();
+        err = ref->alloc();
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI ref buffer %d: %s.\n"), i, get_err_mes(err));
+            return err;
         }
-        ppOutputFrames[1]->picstruct = RGY_PICSTRUCT_FRAME;
-        ppOutputFrames[0]->timestamp = pInputFrame->timestamp;
-        ppOutputFrames[0]->duration = (pInputFrame->duration + 1) / 2;
-        ppOutputFrames[1]->timestamp = ppOutputFrames[0]->timestamp + ppOutputFrames[0]->duration;
-        ppOutputFrames[1]->duration = pInputFrame->duration - ppOutputFrames[0]->duration;
-        ppOutputFrames[0]->inputFrameId = pInputFrame->inputFrameId;
-        ppOutputFrames[1]->inputFrameId = pInputFrame->inputFrameId;
+        m_refBuf.push_back(std::move(ref));
     }
-    return sts;
+
+    m_prescreenerWeightBuf = std::make_unique<CUMemBuf>(m_transformedWeights.prescreenerFp32.size() * sizeof(m_transformedWeights.prescreenerFp32[0]));
+    err = m_prescreenerWeightBuf->alloc();
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI prescreener weights buffer.\n"));
+        return err;
+    }
+    err = cudaCheckNnedi(cudaMemcpy(m_prescreenerWeightBuf->ptr, m_transformedWeights.prescreenerFp32.data(), m_prescreenerWeightBuf->nSize, cudaMemcpyHostToDevice));
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to copy NNEDI prescreener weights buffer.\n"));
+        return err;
+    }
+    m_predictorWeightBuf = std::make_unique<CUMemBuf>(m_transformedWeights.predictorFp32.size() * sizeof(m_transformedWeights.predictorFp32[0]));
+    err = m_predictorWeightBuf->alloc();
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI predictor weights buffer.\n"));
+        return err;
+    }
+    err = cudaCheckNnedi(cudaMemcpy(m_predictorWeightBuf->ptr, m_transformedWeights.predictorFp32.data(), m_predictorWeightBuf->nSize, cudaMemcpyHostToDevice));
+    if (err != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to copy NNEDI predictor weights buffer.\n"));
+        return err;
+    }
+
+    int maxWidth4 = 0;
+    int maxHeight = 0;
+    const auto planes = RGY_CSP_PLANES[prm->frameIn.csp];
+    for (int iplane = 0; iplane < planes; iplane++) {
+        const auto plane = getPlane(&prm->frameOut, (RGY_PLANE)iplane);
+        maxWidth4 = std::max(maxWidth4, (plane.width + 3) >> 2);
+        maxHeight = std::max(maxHeight, plane.height >> 1);
+    }
+    const int blocksX = (maxWidth4 + m_tileGroupsX - 1) / m_tileGroupsX;
+    const int blocksY = (maxHeight + m_tileRows - 1) / m_tileRows;
+    const size_t numBlocks = std::max(1, blocksX * blocksY);
+    const size_t candidateMaskBytes = numBlocks * m_tileGroupsX * m_tileRows;
+    const size_t numBlocksBytes = numBlocks * sizeof(int);
+    m_workNNBuf.clear();
+    m_numBlocksBuf.clear();
+    for (int i = 0; i < outputSlots * planes; i++) {
+        auto workNN = std::make_unique<CUMemBuf>(candidateMaskBytes);
+        auto numBlock = std::make_unique<CUMemBuf>(numBlocksBytes);
+        err = workNN->alloc();
+        if (err == RGY_ERR_NONE) {
+            err = numBlock->alloc();
+        }
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to allocate NNEDI prescreen work buffers.\n"));
+            return err;
+        }
+        m_workNNBuf.push_back(std::move(workNN));
+        m_numBlocksBuf.push_back(std::move(numBlock));
+    }
+
+    m_param = pParam;
+    return RGY_ERR_NONE;
 }
 
-void NVEncFilterNnedi::setBobTimestamp(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames) {
-    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+bool NVEncFilterNnedi::getInputTff(const RGYFrameInfo *frame) const {
+    if (frame) {
+        if (frame->picstruct & RGY_PICSTRUCT_BFF) {
+            return false;
+        }
+        if (frame->picstruct & RGY_PICSTRUCT_TFF) {
+            return true;
+        }
+    }
+    return m_defaultTff;
+}
 
+void NVEncFilterNnedi::setDoubleRateTimestamp(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames) const {
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
     auto frameDuration = pInputFrame->duration;
-    if (frameDuration == 0) {
+    if (frameDuration == 0 && prm && prm->timebase.is_valid()) {
         frameDuration = (decltype(frameDuration))((prm->timebase.inv() / prm->baseFps * 2).qdouble() + 0.5);
     }
-    ppOutputFrames[1]->picstruct = RGY_PICSTRUCT_FRAME;
-    ppOutputFrames[0]->timestamp = pInputFrame->timestamp;
-    ppOutputFrames[0]->duration = (frameDuration + 1) / 2;
-    ppOutputFrames[1]->timestamp = ppOutputFrames[0]->timestamp + ppOutputFrames[0]->duration;
-    ppOutputFrames[1]->duration = frameDuration - ppOutputFrames[0]->duration;
+    ppOutputFrames[0]->timestamp    = pInputFrame->timestamp;
+    ppOutputFrames[0]->duration     = (frameDuration + 1) / 2;
+    ppOutputFrames[1]->timestamp    = ppOutputFrames[0]->timestamp + ppOutputFrames[0]->duration;
+    ppOutputFrames[1]->duration     = frameDuration - ppOutputFrames[0]->duration;
     ppOutputFrames[0]->inputFrameId = pInputFrame->inputFrameId;
     ppOutputFrames[1]->inputFrameId = pInputFrame->inputFrameId;
 }
 
+RGY_ERR NVEncFilterNnedi::prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+    if (outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+    if (!prm) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+    const bool doubleHeight = prm->nnedi.doubleHeight;
+    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
+    for (int iplane = 0; iplane < planes; iplane++) {
+        if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
+            continue;
+        }
+        const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
+        auto dstPlane = getPlane(pOutputFrame, (RGY_PLANE)iplane);
+        auto refPlane = getPlane(&m_refBuf[outputSlot]->frame, (RGY_PLANE)iplane);
+        if (srcPlane.ptr[0] == nullptr || dstPlane.ptr[0] == nullptr || refPlane.ptr[0] == nullptr) {
+            continue;
+        }
+        const auto dstOffset = frameMap.sourceFieldOffset * dstPlane.pitch[0];
+        const auto srcOffset = doubleHeight ? 0 : frameMap.sourceFieldOffset * srcPlane.pitch[0];
+        const auto srcPitch = doubleHeight ? srcPlane.pitch[0] : srcPlane.pitch[0] * 2;
+        const auto fieldHeight = doubleHeight ? srcPlane.height : (srcPlane.height >> 1);
+        const auto refBaseHpad = (refPlane.width - srcPlane.width) >> 1;
+        const auto refBaseVpad = (refPlane.height - fieldHeight) >> 1;
+        const auto refOffset = refBaseVpad * refPlane.pitch[0] + refBaseHpad * nnediBytesPerSample(pInputFrame->csp);
+        auto err = (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8)
+            ? launchPadRefAndCopy<uint16_t, ushort4>(dstPlane, refPlane, srcPlane, (int)dstOffset, (int)srcOffset, (int)srcPitch, fieldHeight, (int)refOffset, stream)
+            : launchPadRefAndCopy<uint8_t, uchar4>(dstPlane, refPlane, srcPlane, (int)dstOffset, (int)srcOffset, (int)srcPitch, fieldHeight, (int)refOffset, stream);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_nnedi_pad_ref_and_copy_half_scalar (plane %d): %s.\n"), iplane, get_err_mes(err));
+            return err;
+        }
+    }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR NVEncFilterNnedi::classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+    if (!m_prescreenerWeightBuf || outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+    if (!prm) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
+    for (int iplane = 0; iplane < planes; iplane++) {
+        if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
+            continue;
+        }
+        auto dstPlane = getPlane(pOutputFrame, (RGY_PLANE)iplane);
+        auto refPlane = getPlane(&m_refBuf[outputSlot]->frame, (RGY_PLANE)iplane);
+        if (dstPlane.ptr[0] == nullptr || refPlane.ptr[0] == nullptr) {
+            continue;
+        }
+        const int workIndex = outputSlot * planes + iplane;
+        if (workIndex < 0 || workIndex >= (int)m_workNNBuf.size() || workIndex >= (int)m_numBlocksBuf.size()) {
+            return RGY_ERR_INVALID_PARAM;
+        }
+
+        const auto refBaseHpad = (refPlane.width - dstPlane.width) >> 1;
+        const auto refBaseVpad = (refPlane.height - (dstPlane.height >> 1)) >> 1;
+        const int bytesPerSample = nnediBytesPerSample(pInputFrame->csp);
+        const auto refOriginalOffset = (refBaseVpad + RGY_NNEDI_VPAD) * refPlane.pitch[0] + (refBaseHpad + RGY_NNEDI_HPAD) * bytesPerSample;
+        const auto refEvalOffset = refOriginalOffset + frameMap.evalRefOffsetY * refPlane.pitch[0] - refPlane.pitch[0] - 8 * bytesPerSample;
+        const auto dstOffset = (int)frameMap.generateField * dstPlane.pitch[0];
+        const int width4 = (dstPlane.width + 3) >> 2;
+        const int height = dstPlane.height >> 1;
+        const auto valueRange = nnediPlaneValueRange(prm->nnedi.clamp, pInputFrame->csp, (RGY_PLANE)iplane, RGY_CSP_BIT_DEPTH[pInputFrame->csp]);
+
+        auto err = (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8)
+            ? launchPrescreen<uint16_t, ushort4>(dstPlane, refPlane, m_prescreenerWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, stream)
+            : launchPrescreen<uint8_t, uchar4>(dstPlane, refPlane, m_prescreenerWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, stream);
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_nnedi_prescreen_cubic (plane %d): %s.\n"), iplane, get_err_mes(err));
+            return err;
+        }
+    }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR NVEncFilterNnedi::resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream) {
+    if (!m_predictorWeightBuf || outputSlot < 0 || outputSlot >= (int)m_frameBuf.size() || outputSlot >= (int)m_refBuf.size()) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+    if (!prm) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+
+    auto pOutputFrame = &m_frameBuf[outputSlot]->frame;
+    const auto planes = RGY_CSP_PLANES[pInputFrame->csp];
+    for (int iplane = 0; iplane < planes; iplane++) {
+        if (!nnediPlaneEnabled(prm->nnedi, iplane)) {
+            continue;
+        }
+        auto dstPlane = getPlane(pOutputFrame, (RGY_PLANE)iplane);
+        auto refPlane = getPlane(&m_refBuf[outputSlot]->frame, (RGY_PLANE)iplane);
+        if (dstPlane.ptr[0] == nullptr || refPlane.ptr[0] == nullptr) {
+            continue;
+        }
+        const int workIndex = outputSlot * planes + iplane;
+        if (workIndex < 0 || workIndex >= (int)m_workNNBuf.size() || workIndex >= (int)m_numBlocksBuf.size()) {
+            return RGY_ERR_INVALID_PARAM;
+        }
+
+        const auto refBaseHpad = (refPlane.width - dstPlane.width) >> 1;
+        const auto refBaseVpad = (refPlane.height - (dstPlane.height >> 1)) >> 1;
+        const int bytesPerSample = nnediBytesPerSample(pInputFrame->csp);
+        const auto refOriginalOffset = (refBaseVpad + RGY_NNEDI_VPAD) * refPlane.pitch[0] + (refBaseHpad + RGY_NNEDI_HPAD) * bytesPerSample;
+        const auto refEvalOffset = refOriginalOffset + frameMap.evalRefOffsetY * refPlane.pitch[0]
+            - (((m_transformedWeights.layout.ydia >> 1) - 1) * refPlane.pitch[0] + ((m_transformedWeights.layout.xdia >> 1) - 1) * bytesPerSample);
+        const auto dstOffset = (int)frameMap.generateField * dstPlane.pitch[0];
+        const int width4 = (dstPlane.width + 3) >> 2;
+        const int height = dstPlane.height >> 1;
+        const auto valueRange = nnediPlaneValueRange(prm->nnedi.clamp, pInputFrame->csp, (RGY_PLANE)iplane, RGY_CSP_BIT_DEPTH[pInputFrame->csp]);
+
+        RGY_ERR err = RGY_ERR_INVALID_PARAM;
+        if (RGY_CSP_BIT_DEPTH[pInputFrame->csp] > 8) {
+            switch (prm->nnedi.quality) {
+            case VPP_NNEDI_QUALITY_FAST:
+                err = launchNVEncNnediPredictorU16Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                break;
+            case VPP_NNEDI_QUALITY_SLOW:
+                err = launchNVEncNnediPredictorU16Slow(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                break;
+            default:
+                err = RGY_ERR_INVALID_PARAM;
+                break;
+            }
+        } else {
+            switch (prm->nnedi.quality) {
+            case VPP_NNEDI_QUALITY_FAST:
+                err = launchNVEncNnediPredictorU8Fast(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                break;
+            case VPP_NNEDI_QUALITY_SLOW:
+                err = launchNVEncNnediPredictorU8Slow(dstPlane, refPlane, m_predictorWeightBuf.get(), m_workNNBuf[workIndex].get(), m_numBlocksBuf[workIndex].get(), (int)dstOffset, (int)refEvalOffset, width4, height, valueRange.valMin, valueRange.valMax, (int)prm->nnedi.nsize, prm->nnedi.nns, stream);
+                break;
+            default:
+                err = RGY_ERR_INVALID_PARAM;
+                break;
+            }
+        }
+        if (err != RGY_ERR_NONE) {
+            AddMessage(RGY_LOG_ERROR, _T("error at kernel_nnedi_predictor_network (plane %d): %s.\n"), iplane, get_err_mes(err));
+            return err;
+        }
+    }
+    return RGY_ERR_NONE;
+}
+
+RGY_ERR NVEncFilterNnedi::run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) {
+    *pOutputFrameNum = 0;
+    ppOutputFrames[0] = nullptr;
+    ppOutputFrames[1] = nullptr;
+    if (pInputFrame == nullptr || pInputFrame->ptr[0] == nullptr) {
+        return RGY_ERR_NONE;
+    }
+
+    auto prm = std::dynamic_pointer_cast<NVEncFilterParamNnedi>(m_param);
+    if (!prm) {
+        return RGY_ERR_INVALID_PARAM;
+    }
+    RGYNnediTopology topology;
+    auto err = rgy_nnedi_resolve_topology(&topology, (int)prm->nnedi.field, getInputTff(pInputFrame));
+    if (err != RGY_ERR_NONE) {
+        return err;
+    }
+
+    const bool doubleHeight = prm->nnedi.doubleHeight;
+    const bool autoField = prm->nnedi.field == VPP_NNEDI_FIELD_AUTO || prm->nnedi.field == VPP_NNEDI_FIELD_BOB;
+    const int outputFrames = topology.frameMultiplier;
+    if (!doubleHeight && autoField && (pInputFrame->picstruct & RGY_PICSTRUCT_INTERLACED) == 0) {
+        for (int i = 0; i < outputFrames; i++) {
+            auto pOut = &m_frameBuf[i]->frame;
+            err = copyFrameAsync(pOut, pInputFrame, stream);
+            if (err != RGY_ERR_NONE) {
+                AddMessage(RGY_LOG_ERROR, _T("failed to copy progressive NNEDI passthrough frame %d: %s.\n"), i, get_err_mes(err));
+                return err;
+            }
+            copyFramePropWithoutRes(pOut, pInputFrame);
+            pOut->picstruct = RGY_PICSTRUCT_FRAME;
+            ppOutputFrames[i] = pOut;
+        }
+        *pOutputFrameNum = outputFrames;
+        if (topology.doubleRate) {
+            setDoubleRateTimestamp(pInputFrame, ppOutputFrames);
+        }
+        return RGY_ERR_NONE;
+    }
+    for (int i = 0; i < outputFrames; i++) {
+        if (!doubleHeight) {
+            // 処理するplaneの残すフィールドはprepareFieldReferenceでコピーする。
+            // 生成側は全画素が書かれるため、ここでは処理しないplaneだけを初期化する。
+            for (int iplane = 0; iplane < RGY_CSP_PLANES[pInputFrame->csp]; iplane++) {
+                // 内部アダプターで採用しないUVだけを省き、単独使用時は従来どおり保持する。
+                if (nnediPlaneEnabled(prm->nnedi, iplane)
+                    || (prm->skipUnprocessedChromaCopy && (iplane == (int)RGY_PLANE_U || iplane == (int)RGY_PLANE_V))) {
+                    continue;
+                }
+                auto dstPlane = getPlane(&m_frameBuf[i]->frame, (RGY_PLANE)iplane);
+                const auto srcPlane = getPlane(pInputFrame, (RGY_PLANE)iplane);
+                err = copyPlaneAsync(&dstPlane, &srcPlane, stream);
+                if (err != RGY_ERR_NONE) {
+                    AddMessage(RGY_LOG_ERROR, _T("failed to initialize NNEDI output frame %d plane %d: %s.\n"), i, iplane, get_err_mes(err));
+                    return err;
+                }
+            }
+        }
+        RGYNnediFrameMap frameMap;
+        err = rgy_nnedi_map_output_frame(&frameMap, topology, i);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+        err = prepareFieldReference(pInputFrame, i, frameMap, stream);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+        err = classifyPixelsAndSeedOutput(pInputFrame, i, frameMap, stream);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+        err = resolveClassifiedPixels(pInputFrame, i, frameMap, stream);
+        if (err != RGY_ERR_NONE) {
+            return err;
+        }
+        auto pOut = &m_frameBuf[i]->frame;
+        copyFramePropWithoutRes(pOut, pInputFrame);
+        pOut->picstruct = RGY_PICSTRUCT_FRAME;
+        ppOutputFrames[i] = pOut;
+    }
+    *pOutputFrameNum = outputFrames;
+    if (topology.doubleRate) {
+        setDoubleRateTimestamp(pInputFrame, ppOutputFrames);
+    }
+    return RGY_ERR_NONE;
+}
+
 void NVEncFilterNnedi::close() {
+    m_weights.reset();
+    m_transformedWeights = RGYFilterNnediTransformedWeights();
+    m_refBuf.clear();
+    m_prescreenerWeightBuf.reset();
+    m_predictorWeightBuf.reset();
+    m_workNNBuf.clear();
+    m_numBlocksBuf.clear();
+    m_tileGroupsX = NNEDI_TILE_GROUPS_X;
+    m_tileRows = NNEDI_TILE_ROWS;
+    m_predLocalX = 16;
+    m_predLocalY = 32;
     m_frameBuf.clear();
 }

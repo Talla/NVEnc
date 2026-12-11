@@ -28,20 +28,53 @@
 #include "rgy_output.h"
 #include "rgy_filesystem.h"
 #include "rgy_bitstream.h"
+#if ENABLE_PROBE_BUILD
+#include "rgy_probe_cli.h"
+#endif
 #include "rgy_language.h"
 #include "convert_csp.h"
 #include "rgy_parallel_enc.h"
+#include <fcntl.h>
 #include <filesystem>
 #if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
 #include <smmintrin.h>
 #endif
 
+static bool g_preview_server_mode = false;
+
+void rgy_output_set_preview_server_mode(bool enabled) {
+    g_preview_server_mode = enabled;
+}
+
+bool rgy_output_is_preview_server_mode() {
+    return g_preview_server_mode;
+}
+
+static FILE *rgy_output_stdout() {
+    if (!g_preview_server_mode) return stdout;
+#if defined(_WIN32) || defined(_WIN64)
+    const int fd = _dup(_fileno(stdout));
+    if (fd < 0) return nullptr;
+    FILE *fp = _fdopen(fd, "wb");
+    if (!fp) _close(fd);
+#else
+    const int fd = dup(fileno(stdout));
+    if (fd < 0) return nullptr;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) close(fd);
+#endif
+    return fp;
+}
+
 // H.264とHEVCのAUD(Access Unit Delimiter)の固定ビット列
 static const uint8_t AUD_H264_PRIMARY[] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0x10 }; // AUD (primary_pic_type = 0)
 static const uint8_t AUD_HEVC_PRIMARY[] = { 0x00, 0x00, 0x00, 0x01, 0x46, 0x01 }; // AUD (pic_type = 0)
 
-static RGY_ERR WriteY4MHeader(FILE *fp, const VideoInfo *info, const RGY_CSP csp) {
-    char buffer[256] = { 0 };
+// P010は10bitの値を16bitコンテナのMSB側に詰めて保持するため、LSB詰め10bitに戻す際のシフト量
+static const int RGY_CSP_P010_SHIFT_TO_10BIT = 6;
+
+static RGY_ERR WriteY4MHeader(FILE *fp, const VideoInfo *info, const RGY_CSP csp, const rgy_rational<int>& timebase = rgy_rational<int>(0, 0), const bool writeColorInfo = false) {
+    char buffer[512] = { 0 };
     char *ptr = buffer;
     uint32_t len = 0;
     memcpy(ptr, "YUV4MPEG2 ", 10);
@@ -57,6 +90,26 @@ static RGY_ERR WriteY4MHeader(FILE *fp, const VideoInfo *info, const RGY_CSP csp
     }
     strcpy_s(ptr+len, sizeof(buffer)-len, picstruct); len += 3;
     len += sprintf_s(ptr+len, sizeof(buffer)-len, "A%d:%d ", info->sar[0], info->sar[1]);
+    if (timebase.is_valid()) {
+        len += sprintf_s(ptr+len, sizeof(buffer)-len, "XTIMEBASE=%d:%d ", timebase.n(), timebase.d());
+    }
+    if (writeColorInfo) {
+        // 通常のy4m出力は変えず、プレビュー用拡張のときだけ出力側の色情報を添える。
+        const auto& vui = info->vui;
+        if (vui.colorrange == RGY_COLORRANGE_LIMITED || vui.colorrange == RGY_COLORRANGE_FULL) {
+            len += sprintf_s(ptr+len, sizeof(buffer)-len, "XCOLORRANGE=%s ", vui.colorrange == RGY_COLORRANGE_FULL ? "FULL" : "LIMITED");
+        }
+        const auto appendColor = [&](const char *name, const CX_DESC *list, const int value, const int unspecified) {
+            const auto text = get_chr_from_value(list, value);
+            if (value < 0 || value == COLOR_VALUE_AUTO_RESOLUTION || value == unspecified || _tcscmp(text, _T("unknown")) == 0) return;
+            const auto valueName = tchar_to_string(text);
+            len += sprintf_s(ptr+len, sizeof(buffer)-len, "%s=%s ", name, valueName.c_str());
+        };
+        appendColor("XCOLORMATRIX", list_colormatrix, vui.matrix, RGY_MATRIX_UNSPECIFIED);
+        appendColor("XCOLORPRIM", list_colorprim, vui.colorprim, RGY_PRIM_UNSPECIFIED);
+        appendColor("XTRANSFER", list_transfer, vui.transfer, RGY_TRANSFER_UNSPECIFIED);
+        appendColor("XCHROMALOC", list_chromaloc_str, vui.chromaloc, RGY_CHROMALOC_UNSPECIFIED);
+    }
     const auto cspHeader = csp_rgy_to_y4mheader(csp);
     if (!cspHeader) return RGY_ERR_INVALID_COLOR_FORMAT;
 
@@ -168,7 +221,36 @@ RGY_ERR RGYOutput::readRawDebug(RGYBitstream *pBitstream) {
     return RGY_ERR_NONE;
 }
 
-RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
+RGY_ERR RGYOutput::InitVideoBsf([[maybe_unused]] const VideoInfo *videoOutputInfo) {
+#if ENABLE_PROBE_BUILD
+    // 診断では符号化が成功するかを確認するため、出力補正に使うビットストリームフィルタを省く。
+    return RGY_ERR_NONE;
+#else
+    // フィルタが不要な出力では、遅延ロードされるライブラリを呼ばずに初期化を終える。
+    const bool needsMetadataFilter = (ENCODER_NVENC
+        && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC)
+        && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0)
+        || (ENCODER_QSV
+            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1)
+            && videoOutputInfo->vui.chromaloc != 0)
+        || (ENCODER_VCEENC // VCEEncの場合、常に上書き
+            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1))
+        || (ENCODER_MPP
+            && ((videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) // HEVCの時は常に上書き)
+                || (videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0
+                    || (videoOutputInfo->vui.format != 5
+                        || videoOutputInfo->vui.colorprim != 2
+                        || videoOutputInfo->vui.transfer != 2
+                        || videoOutputInfo->vui.matrix != 2
+                        || videoOutputInfo->vui.chromaloc != 0))));
+    if (!needsMetadataFilter) {
+        return RGY_ERR_NONE;
+    }
+    if (!check_avcodec_dll()) {
+        AddMessage(RGY_LOG_ERROR, error_mes_avcodec_dll_not_found());
+        return RGY_ERR_NULL_PTR;
+    }
+
     // bsfの作成
     std::unique_ptr<AVCodecParameters, RGYAVDeleter<AVCodecParameters>> codecpar(avcodec_parameters_alloc(), RGYAVDeleter<AVCodecParameters>(avcodec_parameters_free));
 
@@ -194,22 +276,7 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
     std::vector<std::unique_ptr<AVBSFContext, RGYAVDeleter<AVBSFContext>>> bsfList;
 
     // VUI情報設定用
-    if ((ENCODER_NVENC
-        && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC)
-        && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0)
-        || (ENCODER_QSV
-            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1)
-            && videoOutputInfo->vui.chromaloc != 0)
-        || (ENCODER_VCEENC // VCEEncの場合、常に上書き
-            && (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC || videoOutputInfo->codec == RGY_CODEC_AV1))
-        || (ENCODER_MPP
-            && ((videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) // HEVCの時は常に上書き)
-                || (videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0
-                    || (videoOutputInfo->vui.format != 5
-                        || videoOutputInfo->vui.colorprim != 2
-                        || videoOutputInfo->vui.transfer != 2
-                        || videoOutputInfo->vui.matrix != 2
-                        || videoOutputInfo->vui.chromaloc != 0))))) {
+    {
         const char *bsf_name = nullptr;
         switch (videoOutputInfo->codec) {
         case RGY_CODEC_H264: bsf_name = "h264_metadata"; break;
@@ -244,12 +311,24 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
         }
         AVDictionary *bsfPrm = nullptr;
         std::unique_ptr<AVDictionary*, decltype(&av_dict_free)> bsfPrmDictDeleter(&bsfPrm, av_dict_free);
+        if (ENCODER_VCEENC && videoOutputInfo->codec == RGY_CODEC_HEVC && m_encPrm.hevcConformanceWindow) {
+            // VA-APIが符号化ブロック境界まで拡張したSPSを、出力解像度に合わせてconformance windowで切り詰める。
+            av_dict_set_int(&bsfPrm, "width", videoOutputInfo->dstWidth, 0);
+            av_dict_set_int(&bsfPrm, "height", videoOutputInfo->dstHeight, 0);
+        }
         if (ENCODER_MPP) {
             const auto level_str = get_cx_desc(get_level_list(videoOutputInfo->codec), videoOutputInfo->codecLevel);
             av_dict_set(&bsfPrm, "level", tchar_to_string(level_str).c_str(), 0);
             AddMessage(RGY_LOG_DEBUG, _T("set level %s by %s filter\n"), level_str, bsf_tname.c_str());
         }
-        if ((ENCODER_NVENC || ENCODER_MPP) && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0) {
+        // mesa radeonsi のハング回避で、VA-API H.264 は SPS の SAR を
+        // エンコーダに渡していない (RGYEncoderVA::init)。
+        // よってここでは BSF 側で SAR を後付けする。
+        // 後付け対象は SPS の aspect_ratio_info だけで、
+        // idc 表に一致すれば idc、不一致なら idc=255 + sar_width/height になる。
+        const bool setSarByBsf = (ENCODER_NVENC || ENCODER_MPP)
+            || (ENCODER_VCEENC && m_encPrm.deferSpsVuiToBsf);
+        if (setSarByBsf && videoOutputInfo->sar[0] * videoOutputInfo->sar[1] > 0) {
             char sar[128];
             sprintf_s(sar, "%d/%d", videoOutputInfo->sar[0], videoOutputInfo->sar[1]);
             av_dict_set(&bsfPrm, "sample_aspect_ratio", sar, 0);
@@ -257,6 +336,12 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
         }
         if (ENCODER_VCEENC || ENCODER_MPP) {
             // HEVCの10bitの時、エンコーダがおかしなVUIを設定することがあるのでこれを常に上書き
+            //
+            // VCEEnc の VA-API H.264 では、mesa radeonsi のハング回避のため
+            // SPS の色記述自体をエンコーダに渡していない (RGYEncoderVA::init)。
+            // このブロックが色記述・video_format・video_full_range_flag を
+            // 出力に書き込む唯一の箇所になるので、値が未指定(UNSPECIFIED等)でも
+            // 必ず BSF 側で設定する必要がある。
             const bool override_always = ENCODER_VCEENC;
             if (override_always || videoOutputInfo->vui.format != 5 /*undef*/) {
                 if (videoOutputInfo->codec == RGY_CODEC_H264 || videoOutputInfo->codec == RGY_CODEC_HEVC) {
@@ -332,6 +417,7 @@ RGY_ERR RGYOutput::InitVideoBsf(const VideoInfo *videoOutputInfo) {
         m_bsf = std::make_unique<RGYOutputBSF>(bsfc, videoOutputInfo->codec, m_strWriterName, m_printMes);
     }
     return RGY_ERR_NONE;
+#endif
 }
 
 template<typename T>
@@ -538,15 +624,17 @@ RGY_ERR RGYOutput::InsertMetadata(RGYBitstream *bitstream, std::vector<std::uniq
 
         bitstream->setSize(0);
         bitstream->setOffset(0);
-        if (!header_check) {
-            for (auto& metadata : metadataList) {
-                if (!metadata->written && metadata->pos == RGYOutputInsertMetadataPosition::Prefix) {
-                    bitstream->append(metadata->mdata.data(), metadata->mdata.size());
-                    metadata->written = true;
+        for (int i = 0; i < (int)nal_list.size(); i++) {
+            // ヘッダーがない場合は、AUDの後 (AUDがない場合は先頭) に挿入する
+            // AUDより前に挿入すると、前のアクセスユニットに属することになってしまう
+            if (!header_check && nal_list[i].type != NALU_HEVC_AUD) {
+                for (auto& metadata : metadataList) {
+                    if (!metadata->written && metadata->pos == RGYOutputInsertMetadataPosition::Prefix) {
+                        bitstream->append(metadata->mdata.data(), metadata->mdata.size());
+                        metadata->written = true;
+                    }
                 }
             }
-        }
-        for (int i = 0; i < (int)nal_list.size(); i++) {
             bitstream->append(nal_list[i].ptr, nal_list[i].size);
             if (nal_list[i].type == NALU_HEVC_VPS || nal_list[i].type == NALU_HEVC_SPS || nal_list[i].type == NALU_HEVC_PPS) {
                 if (i + 1 < (int)nal_list.size()
@@ -752,8 +840,13 @@ RGY_ERR RGYOutputBSF::applyBitstreamFilter(RGYBitstream *bitstream) {
                 char_to_tstring(m_bsfc.get()->filter->name).c_str(), qsv_av_err2str(ret).c_str());
             return RGY_ERR_UNKNOWN;
         }
-        bitstream->clear();
-        bitstream->append(pkt->data, pkt->size);
+        auto sts = bitstream->copy(pkt->data, pkt->size);
+        if (sts != RGY_ERR_NONE) {
+            av_packet_unref(pkt);
+            AddMessage(RGY_LOG_ERROR, _T("failed to copy bitstream after running %s bitstream filter.\n"),
+                char_to_tstring(m_bsfc.get()->filter->name).c_str());
+            return sts;
+        }
         av_bsf_flush(m_bsfc.get());
         av_packet_unref(pkt);
     } else {
@@ -810,7 +903,8 @@ RGY_ERR RGYOutputRaw::Init(const TCHAR *strFileName, const VideoInfo *pVideoOutp
         if (rawPrm->qFirstProcessData) {
             AddMessage(RGY_LOG_DEBUG, _T("using parallel queue\n"));
         } else if (_tcscmp(strFileName, _T("-")) == 0) {
-            m_fDest.reset(stdout);
+            m_fDest.reset(rgy_output_stdout());
+            if (!m_fDest) return RGY_ERR_FILE_OPEN;
             m_outputIsStdout = true;
             AddMessage(RGY_LOG_DEBUG, _T("using stdout\n"));
         } else {
@@ -1053,6 +1147,45 @@ RGY_ERR RGYOutputRaw::WriteNextOneFrame(RGYBitstream *pBitstream) {
     if (!m_qFirstProcessData) {
         const auto dataSize = _fwrite_nolock(pBitstream->data(), 1, pBitstream->size(), m_fDest.get());
         WRITE_CHECK(dataSize, pBitstream->size());
+#if ENABLE_PROBE_BUILD
+        if (rgy_probe::active()) {
+            WRITE_CHECK(std::fflush(m_fDest.get()), 0);
+            bool hasPayload = false;
+            bool showsExistingFrame = false;
+            switch (m_VideoOutputInfo.codec) {
+            case RGY_CODEC_H264: {
+                const auto units = get_parse_nal_unit_h264_func()(pBitstream->data(), dataSize);
+                hasPayload = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+                    return unit.type >= 1 && unit.type <= 5;
+                });
+                break;
+            }
+            case RGY_CODEC_HEVC: {
+                const auto units = get_parse_nal_unit_hevc_func()(pBitstream->data(), dataSize);
+                hasPayload = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+                    return unit.type <= 31;
+                });
+                break;
+            }
+            case RGY_CODEC_AV1: {
+                const auto units = parse_unit_av1(pBitstream->data(), dataSize);
+                for (const auto& unit : units) {
+                    const auto payloadOffset = static_cast<size_t>(unit->obu_offset);
+                    if (payloadOffset >= unit->unit_data.size()) {
+                        continue;
+                    }
+                    hasPayload |= unit->type == OBU_FRAME || unit->type == OBU_TILE_GROUP;
+                    // 既に圧縮済みのフレームの再表示も、表示フレームの1枚として数える。
+                    showsExistingFrame |= unit->type == OBU_FRAME_HEADER
+                        && (unit->unit_data[payloadOffset] & 0x80) != 0;
+                }
+                break;
+            }
+            default: break;
+            }
+            rgy_probe::add_output(hasPayload || showsExistingFrame ? 1 : 0, dataSize, hasPayload);
+        }
+#endif
         nBytesWritten += dataSize;
     }
 
@@ -1067,7 +1200,7 @@ RGY_ERR RGYOutputRaw::WriteNextFrame(RGYFrame *pSurface) {
     return RGY_ERR_UNSUPPORTED;
 }
 
-RGYOutFrame::RGYOutFrame() : m_bY4m(true) {
+RGYOutFrame::RGYOutFrame() : m_bY4m(true), m_y4mTimestamp(false), m_outputTimebase() {
     m_strWriterName = _T("yuv writer");
     m_OutType = OUT_TYPE_SURFACE;
 };
@@ -1078,7 +1211,14 @@ RGYOutFrame::~RGYOutFrame() {
 RGY_ERR RGYOutFrame::Init(const TCHAR *strFileName, const VideoInfo *pVideoOutputInfo, const void *prm) {
     UNREFERENCED_PARAMETER(pVideoOutputInfo);
     if (_tcscmp(strFileName, _T("-")) == 0) {
-        m_fDest.reset(stdout);
+#if defined(_WIN32) || defined(_WIN64)
+        if (_setmode(_fileno(stdout), _O_BINARY) < 0) {
+            AddMessage(RGY_LOG_ERROR, _T("failed to switch stdout to binary mode.\n"));
+            return RGY_ERR_UNDEFINED_BEHAVIOR;
+        }
+#endif //#if defined(_WIN32) || defined(_WIN64)
+        m_fDest.reset(rgy_output_stdout());
+        if (!m_fDest) return RGY_ERR_FILE_OPEN;
         m_outputIsStdout = true;
         AddMessage(RGY_LOG_DEBUG, _T("using stdout\n"));
     } else {
@@ -1094,6 +1234,9 @@ RGY_ERR RGYOutFrame::Init(const TCHAR *strFileName, const VideoInfo *pVideoOutpu
     YUVWriterParam *writerParam = (YUVWriterParam *)prm;
 
     m_bY4m = writerParam->bY4m;
+    m_y4mTimestamp = writerParam->y4mTimestamp;
+    m_outputTimebase = writerParam->outputTimebase;
+    m_previewCutoff = writerParam->previewCutoff;
     m_sourceHWMem = true;
     m_inited = true;
 
@@ -1106,54 +1249,85 @@ RGY_ERR RGYOutFrame::WriteNextFrame(RGYBitstream *pBitstream) {
 }
 
 RGY_ERR RGYOutFrame::WriteNextFrame(RGYFrame *pSurface) {
+    if (!pSurface) {
+        return RGY_ERR_NONE;
+    }
     if (!m_fDest) {
         return RGY_ERR_NULL_PTR;
     }
 
-    if (m_sourceHWMem) {
-        if (m_readBuffer.get() == nullptr) {
-            m_readBuffer.reset((uint8_t *)_aligned_malloc(pSurface->pitch() + 128, 16));
+    const auto frame = pSurface->frameInfo();
+
+#if ENABLE_AVSW_READER
+    // --preview-serverでは、Viewerが表示に使わない先頭のフレームを、pipeへ書かずに捨てる。
+    // 背景: 時間方向のフィルタ(afs、decimate、nlmeansなど)は前のフレームを使うので、
+    // 表示したい位置より前から入力してフィルタの状態を作る(暖機する)必要がある。
+    // 暖機の分もフィルタには通すが、その出力はViewerに不要で、4Kでは1枚で10MB以上になり、
+    // pipeへの書き出しとViewerの受信の時間を無駄にする。そこで、書き出す直前に捨てる。
+    if (m_previewCutoff.outputStartUs != INT64_MIN) {
+        // Viewerが出力開始時刻を指定した場合: その時刻より前の出力を書かない。
+        // 時刻は入力の絶対時刻(--timestamp-passthrough)で比べる。
+        if (frame.timestamp == AV_NOPTS_VALUE || !m_outputTimebase.is_valid()
+            || m_previewCutoff.outputStartUs < INT64_MIN + RGY_PREVIEW_OUTPUT_START_TOLERANCE_US) {
+            return RGY_ERR_INVALID_PARAM;
         }
+        // 境界ちょうどのフレームを誤って捨てないよう、許容幅だけ手前のフレームまでは書く
+        // (許容幅の理由はRGY_PREVIEW_OUTPUT_START_TOLERANCE_USを参照)。
+        const int64_t outputStartUs = m_previewCutoff.outputStartUs - RGY_PREVIEW_OUTPUT_START_TOLERANCE_US;
+        if (av_compare_ts(frame.timestamp, av_make_q(m_outputTimebase), outputStartUs, AVRational{ 1, 1000000 }) < 0) {
+            return RGY_ERR_NONE;
+        }
+    }
+    // 窓の開始時刻より前のフレームを、フィルタへは通した場合(RGYInput::checkPreviewWindowを参照)、
+    // その出力も書かない。出力開始時刻を送らない古いViewerでは、こちらの判定だけが働く。
+    if (m_previewCutoff.dropBeforeStart
+        && av_compare_ts(frame.timestamp, av_make_q(m_outputTimebase), m_previewCutoff.start, av_make_q(m_previewCutoff.timebase)) < 0) {
+        return RGY_ERR_NONE;
+    }
+#endif
+
+    if (frame.csp <= RGY_CSP_NA || frame.csp >= RGY_CSP_COUNT) {
+        return RGY_ERR_INVALID_COLOR_FORMAT;
     }
 
     if (m_bY4m) {
         if (!m_y4mHeaderWritten) {
-            auto csp = pSurface->csp();
+            auto csp = frame.csp;
             if (csp == RGY_CSP_NV12) {
                 csp = RGY_CSP_YV12;
             } else if (csp == RGY_CSP_P010) {
-                csp = RGY_CSP_YV12_16;
+                csp = RGY_CSP_YV12_10;
             }
-            WriteY4MHeader(m_fDest.get(), &m_VideoOutputInfo, csp);
+            WriteY4MHeader(m_fDest.get(), &m_VideoOutputInfo, csp, m_y4mTimestamp ? m_outputTimebase : rgy_rational<int>(0, 0), m_y4mTimestamp);
             m_y4mHeaderWritten = true;
         }
-        WRITE_CHECK(fwrite("FRAME\n", 1, strlen("FRAME\n"), m_fDest.get()), strlen("FRAME\n"));
+        if (m_y4mTimestamp) {
+            char frameHeader[64] = { 0 };
+            const double timebaseSec = (double)m_outputTimebase.n() / m_outputTimebase.d();
+            const double timestampSec = frame.timestamp * timebaseSec;
+            const int64_t duration = frame.duration;
+            const int frameHeaderLen = (duration > 0)
+                ? snprintf(frameHeader, sizeof(frameHeader), "FRAME Xts=%.6f Xdur=%.6f\n", timestampSec, duration * timebaseSec)
+                : snprintf(frameHeader, sizeof(frameHeader), "FRAME Xts=%.6f\n", timestampSec);
+            if (frameHeaderLen <= 0 || frameHeaderLen >= (int)sizeof(frameHeader)) {
+                return RGY_ERR_INVALID_PARAM;
+            }
+            const size_t frameHeaderSize = (size_t)frameHeaderLen;
+            WRITE_CHECK(fwrite(frameHeader, 1, frameHeaderSize, m_fDest.get()), frameHeaderSize);
+        } else {
+            WRITE_CHECK(fwrite("FRAME\n", 1, strlen("FRAME\n"), m_fDest.get()), strlen("FRAME\n"));
+        }
     }
 
-    auto loadLineToBuffer = [](uint8_t *ptrBuf, uint8_t *ptrSrc, const int pitch) {
-#if (defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)) && ENCODER_QSV
-        for (int i = 0; i < pitch; i += 128, ptrSrc += 128, ptrBuf += 128) {
-            __m128i x0 = _mm_stream_load_si128((__m128i *)(ptrSrc +   0));
-            __m128i x1 = _mm_stream_load_si128((__m128i *)(ptrSrc +  16));
-            __m128i x2 = _mm_stream_load_si128((__m128i *)(ptrSrc +  32));
-            __m128i x3 = _mm_stream_load_si128((__m128i *)(ptrSrc +  48));
-            __m128i x4 = _mm_stream_load_si128((__m128i *)(ptrSrc +  64));
-            __m128i x5 = _mm_stream_load_si128((__m128i *)(ptrSrc +  80));
-            __m128i x6 = _mm_stream_load_si128((__m128i *)(ptrSrc +  96));
-            __m128i x7 = _mm_stream_load_si128((__m128i *)(ptrSrc + 112));
-            _mm_store_si128((__m128i *)(ptrBuf +   0), x0);
-            _mm_store_si128((__m128i *)(ptrBuf +  16), x1);
-            _mm_store_si128((__m128i *)(ptrBuf +  32), x2);
-            _mm_store_si128((__m128i *)(ptrBuf +  48), x3);
-            _mm_store_si128((__m128i *)(ptrBuf +  64), x4);
-            _mm_store_si128((__m128i *)(ptrBuf +  80), x5);
-            _mm_store_si128((__m128i *)(ptrBuf +  96), x6);
-            _mm_store_si128((__m128i *)(ptrBuf + 112), x7);
-        }
-#else
-        memcpy(ptrBuf, ptrSrc, pitch);
-#endif
-    };
+    const auto csp = frame.csp;
+    const auto chromaFormat = RGY_CSP_CHROMA_FORMAT[csp];
+    if (chromaFormat != RGY_CHROMAFMT_YUV420 && chromaFormat != RGY_CHROMAFMT_YUV444) {
+        AddMessage(RGY_LOG_ERROR, _T("Unsupported colorspace %s.\n"), RGY_CSP_NAMES[csp]);
+        return RGY_ERR_INVALID_COLOR_FORMAT;
+    }
+    if (frame.width <= 0 || frame.height <= 0) {
+        return RGY_ERR_INVALID_PARAM;
+    }
 
     auto crop = initCrop();
 #if ENCODER_QSV
@@ -1161,102 +1335,162 @@ RGY_ERR RGYOutFrame::WriteNextFrame(RGYFrame *pSurface) {
         crop = mfxsurf->crop();
     }
 #endif
-    const int pixSize = RGY_CSP_BIT_DEPTH[pSurface->csp()] > 8 ? 2 : 1;
-    if (   RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV420
-        || RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV444) {
-        const uint32_t lumaWidthBytes = pSurface->width() * pixSize;
-        const uint32_t cropOffset = crop.e.up * pSurface->pitch() + crop.e.left * pixSize;
-        if (m_sourceHWMem) {
-            for (decltype(pSurface->height()) j = 0; j < pSurface->height(); j++) {
-                uint8_t *ptrBuf = m_readBuffer.get();
-                uint8_t *ptrSrc = pSurface->ptrY() + (crop.e.up + j) * pSurface->pitch();
-                loadLineToBuffer(ptrBuf, ptrSrc, pSurface->pitch());
-                WRITE_CHECK(fwrite(ptrBuf + crop.e.left * pixSize, 1, lumaWidthBytes, m_fDest.get()), lumaWidthBytes);
-            }
-        } else {
-            for (decltype(pSurface->height()) j = 0; j < pSurface->height(); j++) {
-                WRITE_CHECK(fwrite(pSurface->ptrY() + cropOffset + j * pSurface->pitch(), 1, lumaWidthBytes, m_fDest.get()), lumaWidthBytes);
-            }
-        }
-    } else {
-        AddMessage(RGY_LOG_ERROR, _T("Unsupported colorspace %s.\n"), RGY_CSP_NAMES[pSurface->csp()]);
-        return RGY_ERR_INVALID_COLOR_FORMAT;
+    if (crop.e.left < 0 || crop.e.up < 0) {
+        return RGY_ERR_INVALID_PARAM;
     }
 
-    uint32_t frameSize = 0;
-    if (   pSurface->csp() == RGY_CSP_NV12
-        || pSurface->csp() == RGY_CSP_P010) {
-        const uint32_t widthUV = pSurface->width() >> 1;
-        const uint32_t heightUV = pSurface->height() >> 1;
-        const uint32_t planeOffsetUV = ALIGN32((widthUV * heightUV + 32) * pixSize);
-        if (!m_UVBuffer) {
-            m_UVBuffer.reset((uint8_t *)_aligned_malloc(planeOffsetUV * 2, 32));
+    const int pixSize = RGY_CSP_BIT_DEPTH[csp] > 8 ? 2 : 1;
+    const bool splitUV = csp == RGY_CSP_NV12 || csp == RGY_CSP_P010;
+    const int planeCount = splitUV ? 3 : RGY_CSP_PLANES[csp];
+    // getterはgetInfo()の変換・付加情報コピーを伴うため、行や画素のループへ持ち込まない。
+    struct OutputPlane {
+        const uint8_t *src = nullptr;
+        size_t pitch = 0;
+        size_t rowBytes = 0;
+        size_t rows = 0;
+        size_t offset = 0;
+    };
+    std::array<OutputPlane, RGY_MAX_PLANES> planes;
+    size_t frameBytes = 0;
+    const size_t cropLeftBytes = (size_t)crop.e.left * pixSize;
+    for (int iplane = 0; iplane < planeCount; iplane++) {
+        auto& outputPlane = planes[iplane];
+        const int subsample = iplane > 0 && chromaFormat == RGY_CHROMAFMT_YUV420 ? 1 : 0;
+        outputPlane.rows = (size_t)(frame.height >> subsample);
+        outputPlane.rowBytes = (size_t)(frame.width >> subsample) * pixSize;
+        outputPlane.offset = frameBytes;
+        frameBytes += outputPlane.rowBytes * outputPlane.rows;
+        if ((splitUV && iplane > 0) || outputPlane.rowBytes == 0 || outputPlane.rows == 0) continue;
+
+        const auto sourcePlane = getPlane(&frame, (RGY_PLANE)iplane);
+        outputPlane.pitch = sourcePlane.pitch[0];
+        // planarのchromaは444/alphaを含め、既存writerのcrop位置と行幅を維持する。
+        const size_t leftBytes = iplane == 0 ? cropLeftBytes : cropLeftBytes >> 1;
+        if (leftBytes + outputPlane.rowBytes > outputPlane.pitch) {
+            return RGY_ERR_INVALID_PARAM;
         }
+        outputPlane.src = sourcePlane.ptr[0] + (size_t)crop.e.up * outputPlane.pitch + leftBytes;
+    }
 
-        for (uint32_t j = 0; j < heightUV; j++) {
-            uint8_t *ptrSrc = pSurface->ptrUV() + (crop.e.up + j) * pSurface->pitch();
-            uint8_t *ptrBuf = ptrSrc;
-            if (m_sourceHWMem) {
-                loadLineToBuffer(m_readBuffer.get(), ptrSrc, pSurface->pitch());
-                ptrBuf = m_readBuffer.get();
+    size_t scratchOffset = frameBytes;
+    size_t scratchBytes = 0;
+    size_t allocationBytes = frameBytes;
+    const uint8_t *sourceUV = nullptr;
+    size_t pitchUV = 0;
+    const bool hasUV = splitUV && planes[1].rowBytes > 0 && planes[1].rows > 0;
+    if (hasUV) {
+        const auto uvPlane = getPlane(&frame, RGY_PLANE_C);
+        // NV12/P010のUVは既存と同じY pitchとcropを使う。
+        pitchUV = planes[0].pitch;
+        scratchBytes = planes[1].rowBytes * 2;
+        if (cropLeftBytes + scratchBytes > pitchUV) {
+            return RGY_ERR_INVALID_PARAM;
+        }
+        scratchOffset = (frameBytes + 31) & ~(size_t)31;
+        allocationBytes = scratchOffset + scratchBytes;
+        sourceUV = uvPlane.ptr[0] + (size_t)crop.e.up * pitchUV + cropLeftBytes;
+    }
+    if (allocationBytes > m_frameBufferCapacity) {
+        std::unique_ptr<uint8_t, aligned_malloc_deleter> buffer((uint8_t *)_aligned_malloc(allocationBytes, 32));
+        if (!buffer) return RGY_ERR_MEMORY_ALLOC;
+        m_frameBuffer = std::move(buffer);
+        m_frameBufferCapacity = allocationBytes;
+    }
+
+    auto copyLine = [this](uint8_t *dst, const uint8_t *src, size_t bytes) {
+#if (defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)) && ENCODER_QSV
+        if (m_sourceHWMem) {
+            // cropや行幅で非整列になっても、必要なbyteだけを読み出す。
+            const size_t prefix = std::min(bytes, (16 - ((uintptr_t)src & 15)) & 15);
+            if (prefix > 0) {
+                memcpy(dst, src, prefix);
+                dst += prefix;
+                src += prefix;
+                bytes -= prefix;
             }
+            for (; bytes >= 128; bytes -= 128, src += 128, dst += 128) {
+                const __m128i x0 = _mm_stream_load_si128((__m128i *)(src +   0));
+                const __m128i x1 = _mm_stream_load_si128((__m128i *)(src +  16));
+                const __m128i x2 = _mm_stream_load_si128((__m128i *)(src +  32));
+                const __m128i x3 = _mm_stream_load_si128((__m128i *)(src +  48));
+                const __m128i x4 = _mm_stream_load_si128((__m128i *)(src +  64));
+                const __m128i x5 = _mm_stream_load_si128((__m128i *)(src +  80));
+                const __m128i x6 = _mm_stream_load_si128((__m128i *)(src +  96));
+                const __m128i x7 = _mm_stream_load_si128((__m128i *)(src + 112));
+                _mm_storeu_si128((__m128i *)(dst +   0), x0);
+                _mm_storeu_si128((__m128i *)(dst +  16), x1);
+                _mm_storeu_si128((__m128i *)(dst +  32), x2);
+                _mm_storeu_si128((__m128i *)(dst +  48), x3);
+                _mm_storeu_si128((__m128i *)(dst +  64), x4);
+                _mm_storeu_si128((__m128i *)(dst +  80), x5);
+                _mm_storeu_si128((__m128i *)(dst +  96), x6);
+                _mm_storeu_si128((__m128i *)(dst + 112), x7);
+            }
+            for (; bytes >= 16; bytes -= 16, src += 16, dst += 16) {
+                _mm_storeu_si128((__m128i *)dst, _mm_stream_load_si128((__m128i *)src));
+            }
+        }
+#endif
+        if (bytes > 0) memcpy(dst, src, bytes);
+    };
 
-            const void *ptrLineUV = ptrBuf + crop.e.left * pixSize;
-            void *ptrLineU = m_UVBuffer.get() + j * widthUV * pixSize;
-            void *ptrLineV = m_UVBuffer.get() + j * widthUV * pixSize + planeOffsetUV;
-            if (pSurface->csp() == RGY_CSP_NV12) {
-                const uint8_t *ptrUV = (const uint8_t *)ptrLineUV;
-                uint8_t *ptrU = (uint8_t *)ptrLineU;
-                uint8_t *ptrV = (uint8_t *)ptrLineV;
+    const int lumaShiftDown = csp == RGY_CSP_P010 ? RGY_CSP_P010_SHIFT_TO_10BIT : 0;
+    const auto& luma = planes[0];
+    uint8_t *const frameBuffer = m_frameBuffer.get();
+    for (size_t j = 0; j < luma.rows; j++) {
+        uint8_t *const dst = frameBuffer + j * luma.rowBytes;
+        copyLine(dst, luma.src + j * luma.pitch, luma.rowBytes);
+        if (lumaShiftDown > 0) {
+            uint16_t *const line = (uint16_t *)dst;
+            for (int i = 0; i < frame.width; i++) line[i] >>= lumaShiftDown;
+        }
+    }
+    if (hasUV) {
+        uint8_t *const scratch = frameBuffer + scratchOffset;
+        const size_t widthUV = (size_t)frame.width >> 1;
+        for (size_t j = 0; j < planes[1].rows; j++) {
+            copyLine(scratch, sourceUV + j * pitchUV, scratchBytes);
+            uint8_t *const dstU = frameBuffer + planes[1].offset + j * planes[1].rowBytes;
+            uint8_t *const dstV = frameBuffer + planes[2].offset + j * planes[2].rowBytes;
+            if (csp == RGY_CSP_NV12) {
+                const uint8_t *ptrUV = scratch;
+                uint8_t *ptrU = dstU;
+                uint8_t *ptrV = dstV;
+                size_t i = 0;
 #if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64)
                 alignas(16) static const uint16_t MASK_LOW8[] = {
                     0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff, 0x00ff
                 };
                 const __m128i xMaskLow8 = _mm_load_si128((__m128i *)MASK_LOW8);
-
-                for (uint32_t i = 0; i < widthUV; i += 16, ptrUV += 32, ptrU += 16, ptrV += 16) {
-                    __m128i x0 = _mm_loadu_si128((const __m128i *)(ptrUV + 0));
-                    __m128i x1 = _mm_loadu_si128((const __m128i *)(ptrUV + 16));
+                // 既存のSIMD分離を維持し、16画素未満の末尾だけscalarで処理する。
+                for (; i + 16 <= widthUV; i += 16, ptrUV += 32, ptrU += 16, ptrV += 16) {
+                    const __m128i x0 = _mm_loadu_si128((const __m128i *)(ptrUV + 0));
+                    const __m128i x1 = _mm_loadu_si128((const __m128i *)(ptrUV + 16));
                     _mm_storeu_si128((__m128i *)ptrU, _mm_packus_epi16(_mm_and_si128(x0, xMaskLow8), _mm_and_si128(x1, xMaskLow8)));
                     _mm_storeu_si128((__m128i *)ptrV, _mm_packus_epi16(_mm_srli_epi16(x0, 8), _mm_srli_epi16(x1, 8)));
                 }
-#else
-                convert_nv12_to_yv12_line_c<uint8_t, 8, uint8_t, 8>(ptrU, ptrV, ptrUV, widthUV);
 #endif
-            } else if (pSurface->csp() == RGY_CSP_P010) {
-                const uint16_t *ptrUV = (const uint16_t *)ptrLineUV;
-                uint16_t *ptrU = (uint16_t *)ptrLineU;
-                uint16_t *ptrV = (uint16_t *)ptrLineV;
-                switch (RGY_CSP_BIT_DEPTH[pSurface->csp()]) {
-                case 10: convert_nv12_to_yv12_line_c<uint16_t, 10, uint16_t, 16>(ptrU, ptrV, ptrUV, widthUV); break;
-                case 12: convert_nv12_to_yv12_line_c<uint16_t, 12, uint16_t, 16>(ptrU, ptrV, ptrUV, widthUV); break;
-                case 14: convert_nv12_to_yv12_line_c<uint16_t, 14, uint16_t, 16>(ptrU, ptrV, ptrUV, widthUV); break;
-                case 16:
-                default: convert_nv12_to_yv12_line_c<uint16_t, 16, uint16_t, 16>(ptrU, ptrV, ptrUV, widthUV); break;
-                }
+                convert_nv12_to_yv12_line_c<uint8_t, 8, uint8_t, 8>(ptrU, ptrV, ptrUV, (int)(widthUV - i));
             } else {
-                return RGY_ERR_INVALID_COLOR_FORMAT;
+                // P010は従来と同じ丸めでMSB詰め16bitからLSB詰め10bitへ変換する。
+                convert_nv12_to_yv12_line_c<uint16_t, 16 - RGY_CSP_P010_SHIFT_TO_10BIT, uint16_t, 16>((uint16_t *)dstU, (uint16_t *)dstV, (const uint16_t *)scratch, (int)widthUV);
             }
         }
-        WRITE_CHECK(fwrite(m_UVBuffer.get(),                 1, widthUV * heightUV, m_fDest.get()), widthUV * heightUV);
-        WRITE_CHECK(fwrite(m_UVBuffer.get() + planeOffsetUV, 1, widthUV * heightUV, m_fDest.get()), widthUV * heightUV);
-    } else if (RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV420
-            || RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV444) {
-        uint8_t *const ptrBuf = m_readBuffer.get();
-
-        for (int iplane = 1; iplane < RGY_CSP_PLANES[pSurface->csp()]; iplane++) {
-            const uint32_t widthUV = pSurface->width() >> (RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV420 ? 1 : 0);
-            const uint32_t heightUV = pSurface->height() >> (RGY_CSP_CHROMA_FORMAT[pSurface->csp()] == RGY_CHROMAFMT_YUV420 ? 1 : 0);
-            for (uint32_t i = 0; i < heightUV; i++) {
-                loadLineToBuffer(ptrBuf, pSurface->ptrPlane((RGY_PLANE)iplane) + (crop.e.up + i) * pSurface->pitch((RGY_PLANE)iplane), pSurface->pitch((RGY_PLANE)iplane));
-                WRITE_CHECK(fwrite(ptrBuf + (crop.e.left * pixSize >> 1), 1, widthUV * pixSize, m_fDest.get()), widthUV * pixSize);
+    } else if (!splitUV) {
+        for (int iplane = 1; iplane < planeCount; iplane++) {
+            const auto& plane = planes[iplane];
+            if (plane.rowBytes == 0) continue;
+            for (size_t j = 0; j < plane.rows; j++) {
+                copyLine(frameBuffer + plane.offset + j * plane.rowBytes, plane.src + j * plane.pitch, plane.rowBytes);
             }
         }
-    } else {
-        return RGY_ERR_INVALID_COLOR_FORMAT;
     }
 
-    m_encSatusInfo->SetOutputData(RGY_FRAMETYPE_IDR, frameSize, 0);
+    WRITE_CHECK(fwrite(frameBuffer, 1, frameBytes, m_fDest.get()), frameBytes);
+    // 完成したframeをここで送り出し、バッファリングされた書込失敗も検出する。
+    WRITE_CHECK(fflush(m_fDest.get()), 0);
+    WRITE_CHECK(ferror(m_fDest.get()), 0);
+    m_encSatusInfo->SetOutputData(RGY_FRAMETYPE_IDR, 0, 0);
     return RGY_ERR_NONE;
 }
 
@@ -1316,6 +1550,13 @@ static bool audioSelected(const AudioSelect *sel, const AVDemuxStream *stream) {
     if (sel->trackID == TRACK_SELECT_BY_LANG && rgy_lang_equal(sel->lang, stream->lang)) {
         return true;
     }
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        const auto langs = split(sel->lang, ",");
+        return std::none_of(langs.begin(), langs.end(), [&](const auto& lang) { return rgy_lang_equal(lang, stream->lang); });
+    }
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return std::find(sel->excludeTrackIDs.begin(), sel->excludeTrackIDs.end(), trackID(stream->trackId)) == sel->excludeTrackIDs.end();
+    }
     if (sel->trackID == TRACK_SELECT_BY_CODEC && stream->stream != nullptr && avcodec_equal(sel->selectCodec, stream->stream->codecpar->codec_id)) {
         return true;
     }
@@ -1328,6 +1569,13 @@ static bool subSelected(const SubtitleSelect *sel, const AVDemuxStream *stream) 
     if (sel->trackID == TRACK_SELECT_BY_LANG && rgy_lang_equal(sel->lang, stream->lang)) {
         return true;
     }
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        const auto langs = split(sel->lang, ",");
+        return std::none_of(langs.begin(), langs.end(), [&](const auto& lang) { return rgy_lang_equal(lang, stream->lang); });
+    }
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return std::find(sel->excludeTrackIDs.begin(), sel->excludeTrackIDs.end(), trackID(stream->trackId)) == sel->excludeTrackIDs.end();
+    }
     if (sel->trackID == TRACK_SELECT_BY_CODEC && stream->stream != nullptr && avcodec_equal(sel->selectCodec, stream->stream->codecpar->codec_id)) {
         return true;
     }
@@ -1339,6 +1587,13 @@ static bool dataSelected(const DataSelect *sel, const AVDemuxStream *stream) {
     }
     if (sel->trackID == TRACK_SELECT_BY_LANG && rgy_lang_equal(sel->lang, stream->lang)) {
         return true;
+    }
+    if (sel->trackID == TRACK_SELECT_BY_LANG_EXCLUDE) {
+        const auto langs = split(sel->lang, ",");
+        return std::none_of(langs.begin(), langs.end(), [&](const auto& lang) { return rgy_lang_equal(lang, stream->lang); });
+    }
+    if (sel->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE) {
+        return std::find(sel->excludeTrackIDs.begin(), sel->excludeTrackIDs.end(), trackID(stream->trackId)) == sel->excludeTrackIDs.end();
     }
     if (sel->trackID == TRACK_SELECT_BY_CODEC && stream->stream != nullptr && avcodec_equal(sel->selectCodec, stream->stream->codecpar->codec_id)) {
         return true;
@@ -1355,6 +1610,7 @@ RGY_ERR initWriters(
     const VideoInfo *input,
     const RGYParamControl *ctrl,
     const VideoInfo outputVideoInfo,
+    const RGYOutputEncoderPrm &encPrm,
     const sTrimParam& trimParam,
     const rgy_rational<int> outputTimebase,
 #if ENABLE_AVSW_READER
@@ -1383,7 +1639,10 @@ RGY_ERR initWriters(
         && (((common->muxOutputFormat.length() > 0 && 0 == _tcscmp(common->muxOutputFormat.c_str(), _T("raw")))) //--formatにrawが指定されている
         || std::filesystem::path(common->outputFilename).extension().empty() //拡張子がない
         || check_ext(common->outputFilename.c_str(), { ".m2v", ".264", ".h264", ".avc", ".avc1", ".x264", ".265", ".h265", ".hevc", ".vp9", ".av1", ".raw" })); //特定の拡張子
-    if (!useESOutput) {
+    const bool useRawY4MOutput = outputVideoInfo.codec == RGY_CODEC_RAW && common->muxOutputFormat == _T("y4m") && common->y4mTimestamp;
+    if (useRawY4MOutput) {
+        common->AVMuxTarget &= ~RGY_MUX_VIDEO;
+    } else if (!useESOutput) {
         common->AVMuxTarget |= RGY_MUX_VIDEO;
     }
 
@@ -1547,7 +1806,7 @@ RGY_ERR initWriters(
                             pDataSelect = common->ppDataSelectList[i];
                         }
                     }
-                    if (pSubtitleSelect == nullptr) {
+                    if (pDataSelect == nullptr) {
                         //一致するTrackIDがなければ、trackID = 0 (全指定)を探す
                         for (int i = 0; i < common->nDataSelectCount; i++) {
                             if (common->ppDataSelectList[i]->trackID == 0) {
@@ -1560,6 +1819,9 @@ RGY_ERR initWriters(
                 if (pAudioSelect != nullptr || audioCopyAll || streamMediaType != AVMEDIA_TYPE_AUDIO) {
                     streamTrackUsed.push_back(stream.trackId);
                     if (pSubtitleSelect == nullptr && streamMediaType == AVMEDIA_TYPE_SUBTITLE) {
+                        continue;
+                    }
+                    if (pDataSelect == nullptr && streamMediaType == AVMEDIA_TYPE_DATA) {
                         continue;
                     }
                     AVOutputStreamPrm prm;
@@ -1729,7 +1991,7 @@ RGY_ERR initWriters(
             }
             vector_cat(streamList, otherSrcStreams);
         }
-        auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &writerPrm, log, pStatus);
+        auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &writerPrm, log, pStatus, encPrm);
         if (sts != RGY_ERR_NONE) {
             log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
             return sts;
@@ -1747,7 +2009,10 @@ RGY_ERR initWriters(
             pFileWriter = std::make_shared<RGYOutFrame>();
             YUVWriterParam param;
             param.bY4m = common->muxOutputFormat != _T("raw");
-            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &param, log, pStatus);
+            param.y4mTimestamp = common->y4mTimestamp && param.bY4m;
+            param.outputTimebase = outputTimebase;
+            param.previewCutoff = pFileReader->previewOutputCutoff();
+            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &param, log, pStatus, encPrm);
             if (sts != RGY_ERR_NONE) {
                 log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
                 return sts;
@@ -1779,7 +2044,7 @@ RGY_ERR initWriters(
             rawPrm.outReplayFile = common->outReplayFile;
             rawPrm.outReplayCodec = common->outReplayCodec;
             rawPrm.insertHeader = insertHeader;
-            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &rawPrm, log, pStatus);
+            auto sts = pFileWriter->Init(common->outputFilename.c_str(), &outputVideoInfo, &rawPrm, log, pStatus, encPrm);
             if (sts != RGY_ERR_NONE) {
                 log->write(RGY_LOG_ERROR, RGY_LOGT_OUT, pFileWriter->GetOutputMessage());
                 return sts;

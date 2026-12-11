@@ -37,6 +37,7 @@
 #include <cmath>
 #include <numeric>
 #include <algorithm>
+#include <limits>
 #include "rgy_log.h"
 #include "cpu_info.h"
 #include "rgy_err.h"
@@ -79,8 +80,14 @@ void EncodeStatus::Init(uint32_t outputFPSRate, uint32_t outputFPSScale,
     if (trim.list.size() > 0 && trim.list.back().fin != TRIM_MAX) {
         //途中終了することになる
         const auto estFrames = std::max((uint32_t)(m_sData.totalDuration * outputFPSRate / outputFPSScale + 0.5), m_sData.frameTotal);
-        m_sData.frameTotal = std::min<uint32_t>(estFrames, trim.list.back().fin);
-        m_sData.totalDuration = std::min(m_sData.totalDuration, trim.list.back().fin * outputFPSScale / (double)outputFPSRate);
+        uint64_t trimFrames = 0;
+        for (const auto& range : trim.list) {
+            if (range.fin >= range.start) {
+                trimFrames += (uint64_t)range.fin - range.start + 1;
+            }
+        }
+        m_sData.frameTotal = std::min<uint32_t>(estFrames, (uint32_t)std::min<uint64_t>(trimFrames, std::numeric_limits<uint32_t>::max()));
+        m_sData.totalDuration = std::min(m_sData.totalDuration, trimFrames * outputFPSScale / (double)outputFPSRate);
     }
 #if defined(_WIN32) || defined(_WIN64)
     DWORD mode = 0;
@@ -155,32 +162,20 @@ RGY_ERR EncodeStatus::UpdateDisplay(double progressPercent) {
     m_tmLastUpdate = tm;
     m_sData.progressPercent = progressPercent;
 
-    bool qsv_metric = false;
     bool bVideoEngineUsage = false;
     bool bGPUUsage = false;
     double gpudecoder_usage = 0.0;
     double gpuencoder_usage = 0.0;
     double gpuusage = 0.0;
-#if ENABLE_METRIC_FRAMEWORK
-    QSVGPUInfo info = { 0 };
-    bGPUUsage = bVideoEngineUsage = m_pPerfMonitor && m_pPerfMonitor->GetQSVInfo(&info);
-    if (bVideoEngineUsage) {
-        qsv_metric = true;
-        gpuusage = info.dEULoad;
-        gpuencoder_usage = info.dMFXLoad;
-    }
-#endif //#if ENABLE_METRIC_FRAMEWORK
 #if ENABLE_PERF_COUNTER
     if (m_pPerfMonitor) {
         const auto counters = m_pPerfMonitor->GetPerfCounters();
         bGPUUsage = bVideoEngineUsage = counters.size() > 0;
         if (bVideoEngineUsage) {
-            if (!qsv_metric) { //QSVではMETRIC_FRAMEWORKを優先
-                gpuencoder_usage = std::max(
-                    RGYGPUCounterWinEntries(counters).filter_type(L"encode").max(),
-                    RGYGPUCounterWinEntries(counters).filter_type(L"codec").max()); //vce rx5xxx
-                bVideoEngineUsage = !ENCODER_QSV || gpuencoder_usage > 0.0; //QSVのMFX使用率はこれでは取れない
-            }
+            gpuencoder_usage = std::max(
+                RGYGPUCounterWinEntries(counters).filter_type(L"encode").max(),
+                RGYGPUCounterWinEntries(counters).filter_type(L"codec").max()); //vce rx5xxx
+            bVideoEngineUsage = !ENCODER_QSV || gpuencoder_usage > 0.0; //QSVのMFX使用率はこれでは取れない
             gpuusage = std::max(std::max(std::max(
                 RGYGPUCounterWinEntries(counters).filter_type(L"cuda").max(), //nvenc
                 RGYGPUCounterWinEntries(counters).filter_type(L"compute").max()), //vce-opencl
@@ -464,11 +459,8 @@ void EncodeStatus::WriteResults() {
     WriteFrameTypeResult(_T("frame type B   "), m_sData.frameOutB, maxCount, m_sData.frameOutBSize, maxFrameSize, (m_sData.frameOutB && m_sData.frameOutBQPSum) ? m_sData.frameOutBQPSum / (double)m_sData.frameOutB : -1);
 }
 int64_t EncodeStatus::getStartTimeMicroSec() {
-#if defined(_WIN32) || defined(_WIN64)
+    // PROCESS_TIME::creation は Windows(FILETIME) / Linux(CLOCK_MONOTONIC) とも 100ns 単位に揃えている
     return m_sStartTime->creation / 10;
-#else
-    return (int)(m_sStartTime->creation * (double)(1e6 / CLOCKS_PER_SEC) + 0.5);
-#endif
 }
 bool EncodeStatus::getEncStarted() {
     return m_bEncStarted;
@@ -485,6 +477,10 @@ EncodeStatusData EncodeStatus::GetEncodeData() {
 
 void EncodeStatus::addChildStatus(const std::pair<double, RGYParallelEncodeStatusData*>& encStatus) {
     m_childStatus.push_back(encStatus);
+}
+
+void EncodeStatus::clearChildStatus() {
+    m_childStatus.clear();
 }
 
 void EncodeStatus::WriteResultLine(const TCHAR *mes) {

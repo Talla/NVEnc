@@ -214,6 +214,365 @@ NVIDIA グラフィックドライバ 551.23
 今後の更新で設定ファイルの互換性がなくなるかもしれません。
 
 【メモ】
+2026.11.29 (9.43)
+- NVVFXフレーム補間で高ビット深度のSDRがHDRと誤判定される問題を修正。
+
+2026.11.28 (9.42)
+- --vpp-resizeのngx-vsrで、Q4とStreaming Ultraを同一解像度で使えるように。 ( #816 )
+- --vpp-nvvfx-framegenに10bit HDR10入力対応を追加。 ( #811 )
+- --vpp-colorspaceのhdr2sdrにbt2446a-previewを追加。
+- --vpp-kfmを高速化し、GPUバッファ使用量を削減。
+- --vpp-degrainを高速化。
+- --vpp-rtgmcを高速化。
+- --vpp-afsを高速化。
+- libplacebo API 387に対応。
+- 使用するffmpegのライブラリを9.1に更新。
+- --vpp-afsの細かな不具合を修正。
+- --output-resが入力と同じとき--vpp-descale後のリサイズがスキップされる問題を修正。 ( #810 )
+- --vpp-frucのraw出力でバッファが枯渇する問題と、同期出力時の二重返却を修正。 ( #813 )
+
+2026.11.13 (9.41)
+- VPPフィルタのプレビューを可能に。(HWEncVppPreview)
+- --vpp-kfmを高速化。
+- --vpp-rtgmcのsearch prefilterを高速化。
+- --vpp-degrainを高速化。
+- - --seekをavi/avs/vpy読み込みに対応。
+- y4m/raw出力の書き出しを高速化。
+- --vpp-onnxのprovider=autoをTensorRT優先(使えなければCUDAへフォールバック)に変更。 ( #791 )
+- --vpp-afsと--vpp-kfm mode=24でのtimestamp出力を改善。
+- --vpp-afsで--avsync vfrや独自の--timebaseで時刻がずれる問題を修正。
+- --vpp-colorspaceでrangeと行列などを同時に変えるとno pathになる問題を修正。
+- flush中の中断で終了せずメモリが増え続ける問題を修正。
+- デコードスレッドが正常終了したときに「Decode thread is not responding」となる競合を修正。
+- GPUカウンタのスレッド終了処理を修正。 ( #809 )
+
+2026.10.31 (9.40)
+- --vpp-kfmの高速化。
+- --vpp-onnxでONNXの単一フレーム・マスク・複数フレームの前後処理をCUDAに統一。
+- GPU負荷時に--vpp-onnxが推論結果の更新前のフレームを読む競合を修正。
+- raw出力の転送中にGPUバッファが再利用される競合を修正。
+- PAL/SECAM向けのVHS修復フィルタを追加。(--vpp-vhs-restore) ( rigaya/HWEnc-onnx-models#1 )
+  モデルはHWEnc-onnx-modelsのデインターレース用アーカイブに追加。
+
+2026.10.23 (9.39)
+- --vpp-kfm/--vpp-rtgmcの再構成処理の高速化。
+- --vpp-kfmのucf=on時の処理を高速化。
+- --vpp-kfm/--vpp-rtgmcのメモリ使用量を削減。
+- --vpp-kfm mode=24,ucf=onで出力が停止する問題を修正。
+- --vpp-kfm ucf=onのVFR/P24出力で終端でエラー終了する問題を修正。
+- --vpp-kfmで24p・UCF・高bit-depthで出力が停止する問題を修正。
+- Windows版で--vpp-resizeのdpid_lambda指定が拒否される問題を修正。 ( #804 )
+
+2026.10.07 (9.38)
+- mpegts/mp4入力で--seek/--seektoの精度を改善。
+- 端数サイズで--ssimが1.0を超える問題を修正。
+- パイプラインflush中のエラーでフレームが失われる問題を修正。
+- LinuxでIO統計が取得できない場合のエラーログ出力を修正。 ( #807 )
+- --vpp-resizeのdpidパラメータの説明を追加。 ( #806 )
+
+2026.10.03 (9.37)
+- TrueHDの--audio-copyで丸め誤差が累積し、音ズレする問題を修正。 ( #805 )
+- --audio-filterの再初期化時の競合を修正。
+- --vpp-debandで結果が不定になる問題を修正。
+- --vpp-kfmのucf=onで--trimを併用すると異常終了する問題を修正。
+- LinuxでのCPU使用率取得を改善。
+- エンコード終了時に異常終了する可能性があった問題を修正。
+- --parallelの初期化失敗時に異常終了する可能性があった問題を修正。
+
+2026.09.26 (9.36)
+- VFX SDK 1.3 に更新し、NGX/NVVFX系フィルタを整理。
+  - --vpp-resizeのngx-vsrを拡張。 ( #796 )
+    - VFX SDK 1.2のqualityモード8-19に対応。
+    - VFX SDK 1.3のstreamingモード21/23とvsr-strengthに対応。
+    - 旧nvvfx-superresをngx-vsrへ移行。
+  - フレーム補間フィルタを追加。(--vpp-nvvfx-framegen) ( #801 )
+  - VFX SDKから削除された--vpp-nvvfx-artifact-reductionを廃止。
+  - --vpp-nvvfx-denoiseもVFX SDK 1.3に更新。
+    - モジュールとモデルサイズが大きいので、別途下記追加パッケージが必要。
+      https://github.com/rigaya/NVEnc/releases/download/9.35/NVEncNVVFXDenoise_20260925_x64.7z
+- 同梱のNGX DLLをVFX SDK 1.3対応版に更新。
+- --framesと--trimを同時に指定したときに、初期化直後の空のtrimリストを参照していた問題を修正。
+- --vpp-tweakの行末越境書き込みを修正。
+- --vpp-afsの非決定性を修正。
+- 画素フォーマット変換の不具合を修正。
+- Kepler向けSASSも埋め込み、R470が扱えない新しいPTXのJITを回避。
+- 中国語のドキュメントの更新と日本語/英語ドキュメントの問題点を修正。( #803 )
+
+2026.09.11 (9.35)
+- --vpp-kfmのmode=24/60のRFF対応。
+- NVMLのバージョン付きAPIを優先してロードし、ロード対象を.so.1にも拡大。( #795 )
+- --vpp-onnxのout_res=のresizeにOpenCL系以外を指定できてしまう不具合を修正。
+- --vpp-afsのsubgroup集計で共有領域の読み書き競合を修正。
+- --vpp-descaleを高速化。
+- --vpp-hqdn3dを高速化。
+- --vpp-maaを高速化。
+- --vpp-softlightを高速化。
+
+2026.09.07 (9.34)
+- y4m入力を使用するとタイムスタンプがおかしくなっていた問題を修正。
+- --vpp-kfmのmode=24を高速化。
+
+2026.08.29 (9.33)
+- arm64ビルドに対応。
+- arm環境でのavhwの制限を解除。
+- --timecodeのraw出力に対応。
+- y4m入出力にタイムスタンプ拡張を追加。(--y4m-timestamp)
+- --dynamic-rcに新機能を追加し、一部を修正。
+  - フレーム番号と時刻指定が混在するゾーンの順序を修正。
+  - 時刻範囲指定start-time/end-timeを追加。
+  - フレーム指定をVPP前の入力フレームIDで判定するよう修正。
+- フィルタを追加。
+  - BM3Dデノイズフィルタを追加。(--vpp-bm3d)
+  - --vpp-dehazeを追加。
+  - --vpp-claheを追加。
+  - --vpp-guidedfilterを追加。
+  - --vpp-nnedi-upscale(NNEDIによる2倍拡大)を追加。
+  - --vpp-resizeにdpid(detail preserving downscaling)を追加。
+  - --vpp-resizeにarea補間を追加。
+  - --vpp-colorfixに光源色温度の指定temperature=を追加。
+  - --vpp-tweakにvibrance調整を追加。
+  - --vpp-lenscorrectionに周辺減光補正を追加。
+  - --vpp-rife-ovに任意フレームレート変換を追加。
+  - --vpp-rife-ovの10bit入力に対応。
+  - --vpp-deblockにブロック境界間隔指定を追加。
+  - --vpp-onnxの高ビット深度YUV入力に対応。 ( #794 )
+  - ONNX輝度モデルの前後処理をCUDAに統一。
+- 一部フィルタの修正。
+  - --vpp-rife-ov変換時の末尾フレーム欠落を修正。
+  - --vpp-ivtcの末尾フレーム欠落を修正。
+- 音声・字幕・データの!によるトラック除外指定に対応。
+- Linuxビルドでlibass_staticのデフォルトをfalseに。 ( #792 )
+
+2026.08.15 (9.32)
+- 使用するffmpegのライブラリを更新。
+  - ffmpeg 8.0 -> 9.0.1
+  - libvmaf 3.0.0 -> 3.2.0
+  - libpng 1.6.50 -> 1.6.58
+  - xz 5.8.2 -> 5.8.3
+  - expat 2.7.1 -> 2.8.2
+  - harfbuzz 11.4.4 -> 14.3.0
+  - libunibreak 6.1 -> 7.0
+  - libass 0.17.4 -> 0.17.5
+  - lame 3.100 -> 4.0
+  - libxml2 2.14.5 -> 2.15.3
+  - libbluray 1.3.4 -> 1.5.0
+  - libaribcaption 1.1.1 -> 1.1.2
+  - libav1d 1.5.3 -> 1.5.4
+  - libvpl 2.16.0 -> 2.17.0
+  - nv-codec-headers 12.2.72.0 -> 13.1.15.0
+  - glslang 15.4.0 -> 16.5.0
+  - shaderc 2024.1 -> 2026.3
+  - dovi_tool 2.3.1 -> 2.3.3
+  - libjpeg-turbo 3.1.1 -> 3.2.0
+  - lcms2 2.17 -> 2.19.1
+  - vulkan-loader 1.3.295 -> 1.4.359
+  - libplacebo 7.351.0 -> 7.360.1
+  - vvenc 1.13.1 -> 1.14.0
+  - svt-av1 3.1.0 -> 4.2.0
+  - dovi_tool 2.3.1 -> 2.3.3
+  - hdr10plus_tool 1.7.1 -> 1.7.2
+- --vpp-onnxのゼロコピー失敗後のホスト経路を再初期化。
+- --vpp-anime4k-shaderのdeblurのstrength指定順を修正。
+- LUT3Dの入力ドメイン処理を修正。(--vpp-colorspace)
+- --vpp-tweakの彩度係数の二重適用を修正。
+
+2026.08.08 (9.31)
+- NVENC SDK 13.1に対応。
+- AV1 hierarchical Bフレーム参照モードに対応。(--bref-mode hierarchical)
+- 入力途中の解像度変更に対応。
+- 可変解像度の最大入力解像度指定を追加。(--adapt-resolution)
+- PMT変更追従機能を追加。
+- ONNXデインターレースフィルタを追加。(--vpp-onnx-deint)
+- 音声・字幕の言語除外指定に対応。
+- --vpp-kfmのmode=24で長尺処理時にGPUメモリが増え続ける問題を修正。
+- --vpp-kfmとNVENC入力のメモリ保持を改善。
+- エラー発生時もmp4のtrailerを書き込むように。
+
+2026.08.04 (9.30)
+- AviUtl2 2.1.3で音声が出力されないことがある問題を修正。
+
+2026.08.03 (9.29)
+- GPU IDをCUDAの列挙順に統一。 ( #789 )
+
+2026.08.01 (9.28)
+- --vpp-kfm/--vpp-degrainを高速化。
+- --vpp-onnxの登録モデルでフレーム数指定に対応。
+- --vpp-onnxをゼロコピー化して高速化。
+- --vpp-rife-ovのCUDA経路をゼロコピー化して高速化。
+- libvmafのCUDA実装を修正し、不正アクセス例外を修正。
+- Linux配布用CUDAを11.8へ更新。
+
+2026.07.27 (9.27)
+- AviUtl2でプロジェクト単位の出力設定の保存・復元に対応。
+- --vpp-kfm/--vpp-rtgmc/--vpp-degrainの動き探索にSAD閾値による打ち切りを追加して高速化。
+- --vpp-kfmの冗長処理を除去し高速化。
+- --vpp-kfmで混合RFF素材を適切に処理するように。
+- --vpp-kfmのmode=24の出力停止とタイムスタンプを修正。
+- --vpp-rtgmcの色差Degrain解析を修正。 ( #786 )
+- --vpp-nnediの高ビット深度分散計算を修正。 ( #779 )
+
+2026.07.25 (9.26)
+- --vpp-lenscorrectionと--vpp-v360を追加。
+- --vpp-onnxにマスク入力とマルチフレーム(時系列)対応を追加。
+- --vpp-libplacebo-shaderにcustom指定を追加。
+- --vpp-onnxのfp16指定がTensorRTでfp32になる問題を修正。
+- --vpp-kfm/--vpp-degrainを高速化。
+- --vpp-rtgmcの精度・動作を修正し、高速化。
+- --vpp-rtgmcの10bitでのオーバーフローを修正。
+- --vship-ssimulacra2の統計情報をログに追加。
+- TensorRTキャッシュを実行環境・入力条件ごとに分離。
+
+2026.07.18 (9.25)
+- Windowsの名前付きパイプに対応。 ( #785 )
+- --vpp-kfmの精度を改善。
+- --vpp-degrain/--vpp-rtgmcの処理を、キャッシュのゼロコピー参照化と動き探索の並列化により高速化。
+- libvmafを更新し、enable_floatを有効に。 ( #783 )
+- libvmafのCPU自動fallbackを追加。
+- --vpp-libplacebo-tonemappingのuse_doviをbool文字列で指定した際に誤って失敗扱いになる問題を修正。
+- --audio-source/--sub-sourceのinput_optで末尾トークンの範囲外読み取りを修正。
+- 潜在的な不具合を修正。
+
+2026.07.11 (9.24)
+- 長時間処理時の--vpp-kfmを高速化。
+- --vpp-fft3d フィルタの時間軸オプションを拡張。
+- ONNX Runtime読み込み失敗時の診断を改善。
+- --vmaf のCUDA版で生じるnanを回避。( #781 )
+- LinuxのVMAF CUDA対応漏れを修正。( #781 )
+- Linuxでlibvshipのビルドを有効に。
+- --vpp-onnxにSDR to HDRモデル対応を追加。
+- 存在しないVMAF jsonモデル指定のエラーを明確化。( #783 )
+- OpenVINO RIFEフレーム補間フィルタ --vpp-rife-ov を追加。
+- --vpp-tweak にcoringとhue範囲指定を追加。
+- --vpp-curves に補間方式を追加しall指定を修正。
+- --vpp-hqdering に詳細パラメータを追加。
+- --vpp-cas にchroma指定を追加。
+- --vpp-descale に有効ソースサイズ指定を追加。
+- --vpp-mpdecimate にkeep指定を追加し状態管理を修正。
+- --vpp-ivtc に判定パラメータを追加。
+- --vpp-nnedi にplanes指定を追加。
+- --vpp-knn の時間方向半径を取り込み、時間方向処理を整理。
+- yuv444→y410の変換を修正。
+- --vpp-msmooth のmask出力を修正。
+- --vpp-vinverse のchroma処理を修正。
+- YadifのcopyFrameAsyncエラーを伝播するよう修正。
+- Nvvfx出力cropの高さ判定を修正。
+- alpha入力バッファの幅設定を修正。
+- smooth QP tableの参照座標clampを修正。
+- Anime4K spline36の一次項を修正。
+- AFS mie_spot8の4要素目の参照元を修正。
+- colorspace LUT3Dのgreen軸scale出力を修正。
+- libplaceboのradius警告の引数不足を修正。
+- libplacebo debandのgrain適用先を修正。
+- delogoの2点最小二乗の切片計算を修正。
+- decimateの差分計算グリッド高さを修正。
+- decombの縞判定グリッドのY方向strideを修正。
+- RGBからYUV420変換のクロマ参照行を修正。
+- denoiseフィルタの修正を適用。
+- Convolution3Dのしきい値指定を修正。
+
+2026.07.04 (9.23)
+- libvmafのCUDA版に対応。
+- --vpp-finedehalo の高精度化。
+- --vpp-finedehalo をインタレ非対応と明示。
+- VMAFのCUDA使用状態をフィルタ情報に表示。
+- vpp-ivtc の expand/mixed パスでフレーム破損する問題を修正。
+- vpp-anime4k-shader の chroma joint-bilateral が YUV444 で OOB になる問題を修正。
+- vpp-afs の map_filter の SRCPTR マクロの clamp 上限を修正。
+- vpp-subburn で字幕描画位置が負の場合の OOB write を防止。
+- vpp-deflicker でシーンチェンジ後にフィルタが無効化される問題を修正。
+- input-avs の音声トラック選択フォールバックのループ条件を修正。
+- vpp-curves の LUT 境界の clamp 漏れとスプライン係数の参照ミスを修正。
+- vpp-colorspace の constant-luminance YUV→RGB 変換で逆行列を使っていた問題を修正。
+- YUV444/NV24 色変換のバグを修正。
+- degrain fallback analyze の MV/SAD を scene-change 遅延出力向けにスナップショット。
+- --vpp-denoise-dct の候補リストを修正。
+
+2026.06.28 (9.22)
+- --vpp-rtgmc の post-tr2 補正を改善。
+
+2026.06.27 (9.21)
+- ONNX Runtime を用いたフィルタ --vpp-onnx を追加。
+- Anime4K シェーダフィルタ --vpp-anime4k-shader を追加。
+- --vpp-rtgmc の chroma degrain 処理を修正。
+- RTGMC で RFF 展開後の source frame 参照を修正。
+- --parallelを使用するフィルタによらず強制するオプションを追加。
+
+2026.06.23 (9.20)
+- --vpp-chromashift を追加。
+- --vpp-deblock を追加。
+- --vpp-deflicker を追加。
+- --vpp-colorfix を追加。
+- --vpp-dehalo, --vpp-finedehalo, --vpp-hqdering を追加。
+- --vpp-maa フィルタを追加。
+- --vpp-stab を追加。
+- --vpp-vinverse を追加。
+- --vpp-hqdn3d, --vpp-cas, --vpp-descale を追加。
+- --vpp-nlmeans で一部の設定でノイズが出てしまうのを修正。
+- --vpp-msmooth, --vpp-msharpen, --vpp-warpsharp を拡張。
+- --vpp-ivtc を更新。
+- --vpp-resize に fsr1 を追加。
+- --vpp-rtgmc order指定時、実際の解除に反映するように修正。
+- --vpp-rtgmc slower source-match の chroma 補正を修正。
+- --vpp-deflicker の scene change 判定を修正。
+- --vpp-chromashift auto検出の budget を修正。
+- --vpp-colorfix の調整。
+- KFM realtime で source cache 不足による失敗を修正。
+- KFM search luma 保持でフレームプールが枯渇する問題を修正。
+- vpp-nnedi の参照バッファ確保不足を修正。
+- 音声 PTS 未設定時の mux タイムスタンプを補正。
+- hqdn3d の VPP オプション名を共通化。
+- 多数のフレーム出力が行われる場合のパイプライン制御を修正。
+
+2026.06.15 (9.19)
+- nnedi3_weight.binをパッケージに同梱。
+- vpp-kfmのRTGMC preset medium時のエラーを修正。(vpp-nnediのnnsize=5) ( #776 )
+- --vpp-rtgmc の chroma_motion=false の処理を修正。( #777 )
+- chroma_motion=true, source_match=3 で failed to copy edi side-data frame となる問題を修正。
+- vpp-rtgmcのDegrain解析結果の再利用を修正。
+- rtgmc-search-prefilterのフレームプール確保を修正。
+
+2026.06.13 (9.18)
+- 24/30/60混合VFR対応高品質インタレ解除フィルタ --vpp-kfm を追加。
+- 高品質インタレ解除フィルタ --vpp-rtgmc を追加。
+- 動き補償デノイズフィルタ --vpp-degrain を追加。
+- --vpp-nnedi を新仕様に更新。
+- 出力解像度が偶数になる条件の奇数cropに対応。( #772 )
+- libavformatが負のptsを返す場合に音ズレしてしまう場合があったのを修正。
+- --vpp-kfm VFRモード + raw出力時にクラッシュする問題を修正。
+- --vpp-kfmの挙動を修正。
+- --vpp-kfm, --vpp-rtgmcのインタレ解除反映を修正。
+
+[NVEnc.auo]
+- --vpp-rtgmc, --vpp-kfmを設定欄に追加。
+- NVEnc.auoの挙動を修正。
+- NVEnc.auo2のビルドを修正。
+
+2026.06.06 (9.17)
+- --vpp-bwdif, --vpp-ivtc を追加。
+- --vpp-detailsharpen を追加。( #762 )
+- 色被り中和・明度正規化・コントラスト/彩度強調を行うSoftLightフィルタを追加。(--vpp-softlight)
+- yuv444入力時のクロップ処理で端の画素が正しく書き込まれない問題を修正。( #763 )
+- neroaacencで2pass出力ができない問題を修正。
+- AV1エンコードの--qvbrの上限を63まで拡張。
+- --lowlatencyが9.15からLinux環境で壊れていたのを修正。
+
+[NVEnc.auo]
+- AviUtl2では不要になったiniファイルへのファイルフィルタへの書き出しを削除。
+- ffmpeg(opus)のエンコードエラーを修正。
+
+2026.05.01 (9.16)
+- bluray等のMPEG-TS入力で字幕焼きこみが正しく動作するように。 ( #756 )
+- libopusで 5.1 / 7.1 などのエンコードができない問題を修正。
+
+2026.04.21 (9.15)
+- --vpp-msmooth, --vpp-msharpen を追加。
+- --lowlatency時に遅延を最小化し、自動的に出力スレッドを無効化するように。
+- パイプ時の遅延短縮。
+- vshipを利用した画質指標判定を追加。(--vship-ssimulacra2, --vship-butteraugli, --vship-cvvdp)
+- 音声処理がないと字幕が--vpp-subburnに渡らなかった問題を修正。 ( #756 )
+- --vpp-libplacebo-shaderにsigmoid系のオプションと入力色空間指定オプションを追加。
+- --vpp-libplacebo-shaderでres指定が必要そうな条件を見つけたら警告を表示するように。
+
 2026.04.04 (9.14)
 - Linuxでも --vmaf を動作可能に。
 - Vapoursynth関連のエラーメッセージを改善。

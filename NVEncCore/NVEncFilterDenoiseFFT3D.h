@@ -35,8 +35,9 @@ class NVEncFilterParamDenoiseFFT3D : public NVEncFilterParam {
 public:
     VppDenoiseFFT3D fft3d;
     std::pair<int, int> compute_capability;
+    bool processChroma;
 
-    NVEncFilterParamDenoiseFFT3D() : fft3d(), compute_capability() {
+    NVEncFilterParamDenoiseFFT3D() : fft3d(), compute_capability(), processChroma(true) {
 
     };
     virtual ~NVEncFilterParamDenoiseFFT3D() {};
@@ -51,14 +52,17 @@ static std::pair<int, int> getBlockCount(const int width, const int height, cons
 }
 
 typedef RGY_ERR (*func_fft3d_fft)(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2,
-    const float *ptrBlockWindow, cudaStream_t stream);
+    const float *ptrBlockWindow, const bool processChroma, cudaStream_t stream);
 typedef RGY_ERR (*func_fft3d_tfft_filter_ifft)(RGYFrameInfo *pOutputFrame,
     const RGYFrameInfo *pInputFrameA, const RGYFrameInfo *pInputFrameB, const RGYFrameInfo *pInputFrameC, const RGYFrameInfo *pInputFrameD, const RGYFrameInfo *pInputFrameE,
     const float *ptrBlockWindowInverse,
     const int widthY, const int heightY, const int widthUV, const int heightUV, const int ov1, const int ov2,
-    const float sigma, const float limit, const int filterMethod,
-    const float *sigmaTable, cudaStream_t stream);
-typedef RGY_ERR (*func_fft3d_merge)(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2, cudaStream_t stream);
+    const float *ptrSigma, const float limit, const int filterMethod,
+    const float *ptrWSharpen, const float sminSq, const float smaxSq,
+    const float *ptrGridSample, const float degridFactor,
+    const float *sigmaTable,
+    const bool processChroma, cudaStream_t stream);
+typedef RGY_ERR (*func_fft3d_merge)(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, const int ov1, const int ov2, const bool processChroma, cudaStream_t stream);
 
 class DenoiseFFT3DBase {
 public:
@@ -96,9 +100,15 @@ protected:
     int m_ov2;
 
     NVEncFilterDenoiseFFT3DBuffer m_bufFFT;
+    NVEncFilterDenoiseFFT3DBuffer m_srcBuf;
     std::unique_ptr<CUFrameBuf> m_filteredBlocks;
     std::unique_ptr<CUMemBuf> m_windowBuf;
     std::unique_ptr<CUMemBuf> m_windowBufInverse;
+    std::unique_ptr<CUMemBuf> m_sigmaBuf;    // per-frequency-bin sigma table (sigma/sigma2/3/4)
+    std::unique_ptr<CUMemBuf> m_wsharpenBuf; // per-frequency-bin sharpen weight (strength x gaussian high-pass)
+    std::unique_ptr<CUMemBuf> m_gridBuf;     // gridsample spectrum (complex, for degrid)
+    float m_gridDC;                          // DC of the gridsample spectrum
+    float m_noisePowerGain;                  // sum(w^2)^2: per-bin noise power gain of the windowed FFT (for signorm)
     // Per-bin sigma² LUT for dfttest-style slocation curves.
     // Layout: temporalCount × BLOCK_SIZE × BLOCK_SIZE (row-major: [z][y][x]).
     // Null when sigma_curve is empty (scalar-sigma path unchanged).

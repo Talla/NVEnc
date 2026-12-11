@@ -155,6 +155,25 @@ private:
     int64_t dataDuration;
     RGYFrameData **frameDataList;
     int frameDataNum;
+
+    void freeMem() {
+        if (dataptr && maxLength) {
+            _aligned_free(dataptr);
+        }
+        dataptr = nullptr;
+        maxLength = 0;
+    }
+
+    void copyMetadataFrom(const RGYBitstream *pBitstream) {
+        dataDts = pBitstream->dataDts;
+        dataPts = pBitstream->dataPts;
+        dataFlag = pBitstream->dataFlag;
+        dataAvgQP = pBitstream->dataAvgQP;
+        dataFrametype = pBitstream->dataFrametype;
+        dataPicstruct = pBitstream->dataPicstruct;
+        dataFrameIdx = pBitstream->dataFrameIdx;
+        dataDuration = pBitstream->dataDuration;
+    }
 public:
     uint8_t *bufptr() const {
         return dataptr;
@@ -262,14 +281,10 @@ public:
     }
 
     void clear() {
-        if (dataptr && maxLength) {
-            _aligned_free(dataptr);
-        }
-        dataptr = nullptr;
+        freeMem();
         clearFrameDataList();
         dataLength = 0;
         dataOffset = 0;
-        maxLength = 0;
     }
 
     RGY_ERR init(size_t nSize) {
@@ -297,11 +312,13 @@ public:
             return RGY_ERR_MORE_BITSTREAM;
         }
         if (maxLength < setSize) {
-            clear();
-            auto sts = init(setSize);
-            if (sts != RGY_ERR_NONE) {
-                return sts;
+            freeMem();
+            dataLength = 0;
+            dataOffset = 0;
+            if (nullptr == (dataptr = (uint8_t *)_aligned_malloc(setSize, 32))) {
+                return RGY_ERR_NULL_PTR;
             }
+            maxLength = setSize;
         }
         dataLength = setSize;
         dataOffset = 0;
@@ -343,6 +360,7 @@ public:
         if (sts != RGY_ERR_NONE) {
             return sts;
         }
+        copyMetadataFrom(pBitstream);
         return RGY_ERR_NONE;
     }
 
@@ -356,7 +374,7 @@ public:
         if (dataLength) {
             memcpy(pData, dataptr + dataOffset, (std::min)(nDataLen, nNewSize));
         }
-        clear();
+        freeMem();
 
         dataptr       = pData;
         dataOffset = 0;
@@ -476,10 +494,11 @@ public:
     uint32_t height() const {
         return info.height;
     }
-    uint64_t timestamp() const {
+    int64_t timestamp() const {
         return info.timestamp;
     }
-    void setTimestamp(uint64_t frame_timestamp) {
+    // CUVIDから返るtimestampも内部ではsigned timestampとして扱う。
+    void setTimestamp(int64_t frame_timestamp) {
         info.timestamp = frame_timestamp;
     }
     int64_t duration() const {
@@ -525,7 +544,5 @@ static inline RGYBitstream RGYBitstreamInit(const NV_ENC_LOCK_BITSTREAM& nv_bits
     bitstream.setDuration(nv_bitstream.outputDuration);
     return bitstream;
 }
-
-int64_t rational_rescale(int64_t v, rgy_rational<int> from, rgy_rational<int> to);
 
 #endif //__NVENC_UTIL_H__

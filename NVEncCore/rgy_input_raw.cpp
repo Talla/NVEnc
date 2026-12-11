@@ -26,7 +26,9 @@
 // ------------------------------------------------------------------------------------------
 
 #include <sstream>
+#include <cmath>
 #include <fcntl.h>
+#include "rgy_filesystem.h"
 #include "rgy_input_raw.h"
 
 #if ENABLE_RAW_READER
@@ -100,6 +102,15 @@ RGY_ERR RGYInputRaw::ParseY4MHeader(char *buf, VideoInfo *pInfo) {
                 return RGY_ERR_INVALID_COLOR_FORMAT;
             }
             break;
+        case 'X':
+            if (strncmp(p, "XTIMEBASE=", 10) == 0) {
+                int n = 0, d = 0;
+                if ((sscanf_s(p + 10, "%d:%d", &n, &d) == 2 || sscanf_s(p + 10, "%d/%d", &n, &d) == 2)
+                    && n > 0 && d > 0) {
+                    m_y4mHeaderTimebase = rgy_rational<int>(n, d);
+                }
+            }
+            break;
         default:
             break;
         }
@@ -118,7 +129,8 @@ RGYInputRaw::RGYInputRaw() :
     m_pBuffer(),
     m_isPipe(false),
     m_chunkPipeHandle(),
-    m_firstKeyPts(-1) {
+    m_firstKeyPts(-1),
+    m_y4mHeaderTimebase({ 0, 0 }) {
     m_readerName = _T("raw");
 }
 
@@ -127,12 +139,13 @@ RGYInputRaw::~RGYInputRaw() {
 }
 
 void RGYInputRaw::Close() {
-    if (m_fSource) {
+    if (m_fSource && m_fSource != stdin) {
         fclose(m_fSource);
-        m_fSource = NULL;
     }
+    m_fSource = NULL;
     m_pBuffer.reset();
     m_nBufSize = 0;
+    m_y4mHeaderTimebase = rgy_rational<int>(0, 0);
     RGYInput::Close();
 }
 
@@ -143,7 +156,10 @@ RGY_ERR RGYInputRaw::Init(const TCHAR *strFileName, VideoInfo *pInputInfo, const
     m_convert = std::make_unique<RGYConvertCSP>(prm->threadCsp, prm->threadParamCsp);
     m_chunkPipeHandle = reinterpret_cast<const RGYInputPrmRaw *>(prm)->chunkPipeHandle;
 
-    m_isPipe = _tcscmp(strFileName, _T("-")) == 0;
+    const bool isStdin = _tcscmp(strFileName, _T("-")) == 0;
+    // Windows 名前付きパイプは標準入力と同様に seek 不可のパイプとして扱う。
+    // 開く処理は _tfopen_s を通すため、標準入力へは割り当てない。
+    m_isPipe = isStdin || rgy_path_is_windows_named_pipe(strFileName);
     // 並列エンコード時
     // 親 -> 普通に標準入力を開いてヘッダ取得(m_chunkPipeHandleはセットされていない)
     // 子 -> m_chunkPipeHandle.handleを開いてヘッダ取得(担当するchunkPipeHandleがセットされている)
@@ -178,7 +194,7 @@ RGY_ERR RGYInputRaw::Init(const TCHAR *strFileName, VideoInfo *pInputInfo, const
             m_firstKeyPts = rational_rescale(pts + duration, m_timecode->timebase(), getInputTimebase());
         }
         AddMessage(RGY_LOG_DEBUG, _T("Chunk FirstKeyPts: %lld.\n"), (long long int)GetVideoFirstKeyPts());
-    } else if (m_isPipe) {
+    } else if (isStdin) {
         m_fSource = stdin;
 #if defined(_WIN32) || defined(_WIN64)
         if (_setmode(_fileno(stdin), _O_BINARY) < 0) {
@@ -202,7 +218,7 @@ RGY_ERR RGYInputRaw::Init(const TCHAR *strFileName, VideoInfo *pInputInfo, const
     if (m_inputVideoInfo.type == RGY_INPUT_FMT_Y4M) {
         //read y4m header
         auto orig_picstruct = m_inputVideoInfo.picstruct; // ParseY4MHeaderで書き換えられるので退避
-        char buf[128] = { 0 };
+        char buf[256] = { 0 };
         if (fread(buf, 1, strlen("YUV4MPEG2"), m_fSource) != strlen("YUV4MPEG2")
             || strcmp(buf, "YUV4MPEG2") != 0
             || !fgets(buf, sizeof(buf), m_fSource)
@@ -214,6 +230,11 @@ RGY_ERR RGYInputRaw::Init(const TCHAR *strFileName, VideoInfo *pInputInfo, const
             m_inputVideoInfo.picstruct = orig_picstruct; // 自動あるいはデフォルト値でない場合、復帰させる
         }
         m_inputCsp = m_inputVideoInfo.csp;
+        // XTIMEBASEは書き出し側の出力timebaseそのもの。Xts/Xdurの単位と一致させるため、--timebaseより優先する
+        if (m_y4mHeaderTimebase.is_valid()) {
+            m_timebase = m_y4mHeaderTimebase;
+            AddMessage(RGY_LOG_DEBUG, _T("y4m header XTIMEBASE %d/%d.\n"), m_y4mHeaderTimebase.n(), m_y4mHeaderTimebase.d());
+        }
     } else {
         auto rawprm = reinterpret_cast<const RGYInputPrmRaw *>(prm);
         m_inputCsp = (rawprm->inputCsp == RGY_CSP_NA) ? RGY_CSP_YV12 : rawprm->inputCsp; //input-cspで指定されたraw読み込みの値
@@ -344,6 +365,8 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
         return m_encSatusInfo->UpdateDisplay();
     }
 
+    int64_t y4mTimestamp = AV_NOPTS_VALUE;
+    int64_t y4mDuration = -1;
     if (m_inputVideoInfo.type == RGY_INPUT_FMT_Y4M) {
         uint8_t y4m_buf[8] = { 0 };
         if (_fread_nolock(y4m_buf, 1, strlen("FRAME"), m_fSource) != strlen("FRAME")) {
@@ -354,11 +377,35 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
             AddMessage(RGY_LOG_DEBUG, _T("header2: finish.\n"));
             return RGY_ERR_MORE_DATA;
         }
-        int i;
-        for (i = 0; _fgetc_nolock(m_fSource) != '\n'; i++) {
-            if (i >= 64) {
+        char frameParam[65] = { 0 };
+        int frameParamLen = 0;
+        for (;;) {
+            const int c = _fgetc_nolock(m_fSource);
+            if (c == '\n') break;
+            if (c == EOF || frameParamLen >= 64) {
                 AddMessage(RGY_LOG_DEBUG, _T("header3: finish.\n"));
                 return RGY_ERR_MORE_DATA;
+            }
+            frameParam[frameParamLen++] = (char)c;
+        }
+        // FRAME行の拡張パラメータ(Xts=表示時刻, Xdur=表示時間, いずれも秒)を取り込む
+        // keyが一致しない、または値が不正な場合は負値を返し、そのパラメータは無視される
+        const auto parseSec = [](const char *token, const char *key) {
+            const size_t keyLen = strlen(key);
+            if (strncmp(token, key, keyLen) != 0) return -1.0;
+            char *endptr = nullptr;
+            const double sec = strtod(token + keyLen, &endptr);
+            return (endptr != token + keyLen && *endptr == '\0' && std::isfinite(sec) && sec >= 0.0) ? sec : -1.0;
+        };
+        const auto timebase = getInputTimebase();
+        const auto toTick = [&timebase](const double sec) { return (int64_t)std::llround(sec * timebase.d() / timebase.n()); };
+        char *context = nullptr;
+        for (char *token = strtok_s(frameParam, " ", &context); token != nullptr; token = strtok_s(nullptr, " ", &context)) {
+            double sec = -1.0;
+            if ((sec = parseSec(token, "Xts=")) >= 0.0) {
+                y4mTimestamp = toTick(sec);
+            } else if ((sec = parseSec(token, "Xdur=")) > 0.0) {
+                y4mDuration = toTick(sec);
             }
         }
     }
@@ -461,8 +508,18 @@ RGY_ERR RGYInputRaw::LoadNextFrameInternal(RGYFrame *pSurface) {
         dst_array, src_array, m_inputVideoInfo.srcWidth, m_inputVideoInfo.srcPitch,
         src_uv_pitch, pSurface->pitch(), pSurface->pitch(RGY_PLANE_C), m_inputVideoInfo.srcHeight, m_inputVideoInfo.srcHeight, m_inputVideoInfo.crop.c);
     auto inputFps = rgy_rational<int>(m_inputVideoInfo.fpsN, m_inputVideoInfo.fpsD);
-    pSurface->setDuration(rational_rescale(1, getInputTimebase().inv(), inputFps));
-    pSurface->setTimestamp(rational_rescale(GetVideoFirstKeyPts() + m_encSatusInfo->m_sData.frameIn, getInputTimebase().inv(), inputFps));
+    const auto cfrDuration = rational_rescale(1, getInputTimebase().inv(), inputFps);
+    if (m_timecode && y4mTimestamp != AV_NOPTS_VALUE && m_encSatusInfo->m_sData.frameIn == 0) {
+        AddMessage(RGY_LOG_WARN, _T("Ignoring y4m Xts timestamps because --tcfile-in is specified.\n"));
+    }
+    if (y4mTimestamp != AV_NOPTS_VALUE && !m_timecode) {
+        pSurface->setTimestamp(y4mTimestamp);
+        // Xdurがない場合はヘッダFPSから求めたCFRのdurationで代用する
+        pSurface->setDuration(y4mDuration > 0 ? y4mDuration : cfrDuration);
+    } else {
+        pSurface->setDuration(cfrDuration);
+        pSurface->setTimestamp(rational_rescale(GetVideoFirstKeyPts() + m_encSatusInfo->m_sData.frameIn, getInputTimebase().inv(), inputFps));
+    }
 
     m_encSatusInfo->m_sData.frameIn++;
     return m_encSatusInfo->UpdateDisplay();

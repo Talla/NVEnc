@@ -31,6 +31,7 @@
 #include "NVEncFilter.h"
 #include "rgy_prm.h"
 #include <array>
+#include <vector>
 
 #if (defined(WIN32) || defined(WIN64)) && defined(_M_IX86)
 #define ENABLE_VPP_NLMEANS 0
@@ -57,6 +58,8 @@ class NVEncFilterDenoiseNLMeans : public NVEncFilter {
 public:
     NVEncFilterDenoiseNLMeans();
     virtual ~NVEncFilterDenoiseNLMeans();
+    // 時間方向の参照がない設定だけを許可し、未知の値も履歴依存として扱う。
+    virtual bool dependsOnHistory(const RGYParamVpp& prm) const override { return prm.nlmeans.d != 0; }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
 #if ENABLE_VPP_NLMEANS
@@ -65,10 +68,17 @@ protected:
         RGYFrameInfo *pTmpUPlane, RGYFrameInfo *pTmpVPlane,
         RGYFrameInfo *pTmpIWPlane,
         const RGYFrameInfo *pInputPlane,
+        const std::vector<const RGYFrameInfo *> &refPlanes,
         cudaStream_t stream);
-    RGY_ERR denoiseFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame, cudaStream_t stream);
+    RGY_ERR denoiseFrame(RGYFrameInfo *pOutputFrame, const RGYFrameInfo *pInputFrame,
+        const std::vector<const RGYFrameInfo *> &refFrames, cudaStream_t stream);
+    RGY_ERR emitFrame(int idx_cur, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream);
 #endif
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
     virtual void close() override;
     std::array<std::unique_ptr<CUFrameBuf>, 2 + 1 + RGY_NLMEANS_DXDY_STEP> m_tmpBuf;
+    std::vector<std::unique_ptr<CUFrameBuf>> m_cacheFrames;
+    int  m_inputCount;
+    int  m_outputCount;
+    bool m_drained;
 };

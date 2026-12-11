@@ -191,7 +191,7 @@ struct CUFrameEnc : public CUFrameBufBase {
         return std::make_pair(RGY_ERR_UNSUPPORTED, nullptr);
     }
     virtual RGY_ERR map() = 0;
-    virtual void unmap() = 0;
+    virtual RGY_ERR unmap() = 0;
     EncodeBuffer *encBuffer() { return m_encBuffer; }
 protected:
     CUFrameEnc(const CUFrameEnc &) = delete;
@@ -201,7 +201,10 @@ protected:
     }
     virtual RGY_ERR memfree(uint8_t **mem) override {
         if (mem[0]) {
-            unmap();
+            const auto sts = unmap();
+            if (sts != RGY_ERR_NONE) {
+                return sts;
+            }
             mem[0] = nullptr;
         }
         return RGY_ERR_NONE;
@@ -228,27 +231,44 @@ struct CUFrameEncDevWrap : public CUFrameEnc {
         clear();
     }
     virtual RGY_ERR map() override {
+        if (m_encBuffer->stInputBfr.hInputSurface != nullptr
+            || m_encBuffer->stInputBfrAlpha.hInputSurface != nullptr) {
+            return RGY_ERR_INVALID_CALL;
+        }
         auto nvencret = m_encoder->NvEncMapInputResource(m_encBuffer->stInputBfr.nvRegisteredResource, &m_encBuffer->stInputBfr.hInputSurface);
         if (nvencret != NV_ENC_SUCCESS) {
             return err_to_rgy(nvencret);
         }
         if (m_encBuffer->stInputBfrAlpha.nvRegisteredResource) {
             nvencret = m_encoder->NvEncMapInputResource(m_encBuffer->stInputBfrAlpha.nvRegisteredResource, &m_encBuffer->stInputBfrAlpha.hInputSurface);
-                if (nvencret != NV_ENC_SUCCESS) {
-                    return err_to_rgy(nvencret);
+            if (nvencret != NV_ENC_SUCCESS) {
+                m_encoder->NvEncUnmapInputResource(m_encBuffer->stInputBfr.hInputSurface);
+                m_encBuffer->stInputBfr.hInputSurface = nullptr;
+                return err_to_rgy(nvencret);
             }
         }
         frame.ptr[0] = (uint8_t *)m_encBuffer->stInputBfr.pNV12devPtr;
         frame.pitch[0] = m_encBuffer->stInputBfr.uNV12Stride;
         return RGY_ERR_NONE;
     }
-    virtual void unmap() override {
-        m_encoder->NvEncUnmapInputResource(m_encBuffer->stInputBfr.hInputSurface);
-        if (m_encBuffer->stInputBfrAlpha.nvRegisteredResource) {
-            m_encoder->NvEncUnmapInputResource(m_encBuffer->stInputBfrAlpha.hInputSurface);
+    virtual RGY_ERR unmap() override {
+        auto sts = RGY_ERR_NONE;
+        if (m_encBuffer->stInputBfr.hInputSurface != nullptr) {
+            sts = err_to_rgy(m_encoder->NvEncUnmapInputResource(m_encBuffer->stInputBfr.hInputSurface));
+            if (sts == RGY_ERR_NONE) {
+                m_encBuffer->stInputBfr.hInputSurface = nullptr;
+            }
         }
-        frame.ptr[0] = nullptr;
-        frame.pitch[0] = 0;
+        if (m_encBuffer->stInputBfrAlpha.hInputSurface != nullptr) {
+            const auto alphaSts = err_to_rgy(m_encoder->NvEncUnmapInputResource(m_encBuffer->stInputBfrAlpha.hInputSurface));
+            if (alphaSts == RGY_ERR_NONE) {
+                m_encBuffer->stInputBfrAlpha.hInputSurface = nullptr;
+            }
+            if (sts == RGY_ERR_NONE) {
+                sts = alphaSts;
+            }
+        }
+        return sts;
     }
 protected:
     CUFrameEncDevWrap(const CUFrameEncDevWrap &) = delete;
@@ -278,11 +298,15 @@ struct CUFrameEncHostWrap : public CUFrameEnc {
         frame.pitch[0] = lockedPitch;
         return RGY_ERR_NONE;
     }
-    virtual void unmap() override {
-        m_encoder->NvEncUnlockInputBuffer(m_encBuffer->stInputBfr.hInputSurface);
+    virtual RGY_ERR unmap() override {
+        auto sts = err_to_rgy(m_encoder->NvEncUnlockInputBuffer(m_encBuffer->stInputBfr.hInputSurface));
         if (m_encBuffer->stInputBfrAlpha.nvRegisteredResource) {
-            m_encoder->NvEncUnlockInputBuffer(m_encBuffer->stInputBfrAlpha.hInputSurface);
+            const auto alphaSts = err_to_rgy(m_encoder->NvEncUnlockInputBuffer(m_encBuffer->stInputBfrAlpha.hInputSurface));
+            if (sts == RGY_ERR_NONE) {
+                sts = alphaSts;
+            }
         }
+        return sts;
     }
 protected:
     CUFrameEncHostWrap(const CUFrameEncHostWrap &) = delete;
@@ -304,6 +328,19 @@ struct VppVilterBlock {
 
     VppVilterBlock(std::vector<std::unique_ptr<NVEncFilter>>& filter) : type(VppFilterType::FILTER_CUDA), vppnv(std::move(filter)) {};
 };
+
+static bool hasFilterForStreams(const std::vector<VppVilterBlock>& vpFilters) {
+    for (const auto& filterBlock : vpFilters) {
+        if (filterBlock.type == VppFilterType::FILTER_OPENCL) {
+            for (const auto& filter : filterBlock.vppnv) {
+                if (filter->targetTrackIdx() != 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 enum class PipelineTaskOutputType {
     UNKNOWN,
@@ -459,9 +496,8 @@ public:
             m_surfaces[i] = std::make_unique<PipelineTaskSurfacesPair>(std::move(frames[i]));
         }
     }
-    PipelineTaskSurface addSurface(std::unique_ptr<CUFrameBuf>& surf) {
-        deleteFreedSurface();
-        m_surfaces.push_back(std::move(std::unique_ptr<PipelineTaskSurfacesPair>(new PipelineTaskSurfacesPair(std::move(surf)))));
+    PipelineTaskSurface addSurface(std::unique_ptr<CUFrameBuf> surf) {
+        m_surfaces.push_back(std::make_unique<PipelineTaskSurfacesPair>(std::move(surf)));
         return m_surfaces.back()->getRef();
     }
     PipelineTaskSurface addSurface(std::unique_ptr<CUFrameCuvid>& surf) {
@@ -570,19 +606,19 @@ protected:
     CUvideoctxlock m_vidCtxLock;
 public:
     PipelineTaskOutputSurf(CUvideoctxlock vidCtxLock, PipelineTaskSurface surf) :
-        PipelineTaskOutput(PipelineTaskOutputType::SURFACE), m_vidCtxLock(vidCtxLock), m_surf(surf), m_dependencyFrame(), m_cuevents() {
+        PipelineTaskOutput(PipelineTaskOutputType::SURFACE), m_surf(surf), m_dependencyFrame(), m_cuevents(), m_vidCtxLock(vidCtxLock) {
     };
     PipelineTaskOutputSurf(CUvideoctxlock vidCtxLock, PipelineTaskSurface surf, std::unique_ptr<PipelineTaskOutputDataCustom>& customData) :
-        PipelineTaskOutput(PipelineTaskOutputType::SURFACE, customData), m_vidCtxLock(vidCtxLock), m_surf(surf), m_dependencyFrame(), m_cuevents() {
+        PipelineTaskOutput(PipelineTaskOutputType::SURFACE, customData), m_surf(surf), m_dependencyFrame(), m_cuevents(), m_vidCtxLock(vidCtxLock) {
     };
     PipelineTaskOutputSurf(CUvideoctxlock vidCtxLock, PipelineTaskSurface surf, std::shared_ptr<cudaEvent_t>& cuevent) :
         PipelineTaskOutput(PipelineTaskOutputType::SURFACE),
-        m_vidCtxLock(vidCtxLock), m_surf(surf), m_dependencyFrame(), m_cuevents() {
+        m_surf(surf), m_dependencyFrame(), m_cuevents(), m_vidCtxLock(vidCtxLock) {
         m_cuevents.push_back(cuevent);
     };
     PipelineTaskOutputSurf(CUvideoctxlock vidCtxLock, PipelineTaskSurface surf, std::unique_ptr<PipelineTaskOutput>& dependencyFrame, std::shared_ptr<cudaEvent_t>& cuevent) :
         PipelineTaskOutput(PipelineTaskOutputType::SURFACE),
-        m_vidCtxLock(vidCtxLock), m_surf(surf), m_dependencyFrame(std::move(dependencyFrame)), m_cuevents() {
+        m_surf(surf), m_dependencyFrame(std::move(dependencyFrame)), m_cuevents(), m_vidCtxLock(vidCtxLock) {
         m_cuevents.push_back(cuevent);
     };
     virtual ~PipelineTaskOutputSurf() {
@@ -591,7 +627,7 @@ public:
     };
 
     PipelineTaskSurface& surf() { return m_surf; }
-    virtual int64_t timestamp() const override { return (m_surf.frame()) ? m_surf.frame()->timestamp() : AV_NOPTS_VALUE; }
+    virtual int64_t timestamp() const override { return (m_surf.frame()) ? (int64_t)m_surf.frame()->timestamp() : AV_NOPTS_VALUE; }
     virtual int64_t duration() const override { return (m_surf.frame()) ? m_surf.frame()->duration() : 0; }
     virtual int64_t frameId() const override { return (m_surf.frame()) ? m_surf.frame()->inputFrameId() : -1; }
 
@@ -905,6 +941,7 @@ class PipelineTask {
 protected:
     PipelineTaskType m_type;
     NVGPUInfo *m_dev;
+    PipelineTask *m_nextTask = nullptr;
     std::deque<std::unique_ptr<PipelineTaskOutput>> m_outQeueue;
     PipelineTaskSurfaces m_workSurfs;
     int m_inFrames;
@@ -957,7 +994,7 @@ public:
         }
         return total;
     }
-    virtual void printStatus() {
+    virtual void printStatus(RGYLogLevel logLevel = RGY_LOG_INFO) {
         size_t queueFrames = 0;
         int64_t firstTimestamp = AV_NOPTS_VALUE, lastTimestamp = AV_NOPTS_VALUE;
         int64_t firstDuration = 0, lastDuration = 0;
@@ -977,7 +1014,7 @@ public:
                 lastFrameId = m_outQeueue.back()->frameId();
             }
         }
-        PrintMes(RGY_LOG_INFO, _T("in %d, out %d, pending %d, outQeueue size: %d, queue first(ts=%lld,dur=%lld,id=%lld), last(ts=%lld,dur=%lld,id=%lld).\n"),
+        PrintMes(logLevel, _T("in %d, out %d, pending %d, outQeueue size: %d, queue first(ts=%lld,dur=%lld,id=%lld), last(ts=%lld,dur=%lld,id=%lld).\n"),
             m_inFrames, m_outFrames, m_inFrames - m_outFrames, (int)queueFrames,
             (lls)firstTimestamp, (lls)firstDuration, (lls)firstFrameId,
             (lls)lastTimestamp, (lls)lastDuration, (lls)lastFrameId);
@@ -999,7 +1036,7 @@ public:
                 if (m_outQeueueMtx) {
                     lock.emplace(*m_outQeueueMtx);
                 }
-                if (m_outQeueue.size() <= m_outMaxQueueSize) {
+                if ((int)m_outQeueue.size() <= m_outMaxQueueSize) {
                     break;
                 }
                 out = std::move(m_outQeueue.front());
@@ -1026,6 +1063,13 @@ public:
     }
     int workSurfacesAllocPriority() const {
         return getPipelineTaskAllocPriority(m_type);
+    }
+    //隣接タスクの対はinitPipeline()で先に構築しておく。isPassThroughなタスクはスキップ済みのものが渡される
+    void setNextTask(PipelineTask *next) {
+        m_nextTask = next;
+    }
+    PipelineTask *nextTask() const {
+        return m_nextTask;
     }
     size_t workSurfacesCount() const {
         return m_workSurfs.bufCount();
@@ -1067,6 +1111,53 @@ protected:
         return RGY_ERR_NONE;
     }
 public:
+    //自身(t0)と次のタスク(t1)の間で共有するワークサーフェスを確保する。
+    //元はNVEncCore::allocatePiplelineFrames()にタスク種別ごとの分岐として書かれていたが、
+    //タスク固有の事情(デコーダ管理のサーフェスは確保不要など)はタスク側のoverrideで表現できるようにここへ内部化した。
+    virtual RGY_ERR allocWorkSurfaces(const int asyncDepth) {
+        if (m_nextTask == nullptr) {
+            PrintMes(RGY_LOG_ERROR, _T("AllocFrames: invalid pipeline, next task not found!\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+
+        const auto t0Alloc = requiredSurfOut();
+        const auto t1Alloc = m_nextTask->requiredSurfIn();
+        int t0RequestNumFrame = 0;
+        int t1RequestNumFrame = 0;
+        RGYFrameInfo allocateFrameInfo;
+        if (t0Alloc.has_value() && t1Alloc.has_value()) {
+            t0RequestNumFrame = t0Alloc.value().second;
+            t1RequestNumFrame = t1Alloc.value().second;
+            allocateFrameInfo = (workSurfacesAllocPriority() >= m_nextTask->workSurfacesAllocPriority()) ? t0Alloc.value().first : t1Alloc.value().first;
+            allocateFrameInfo.width = std::max(t0Alloc.value().first.width, t1Alloc.value().first.width);
+            allocateFrameInfo.height = std::max(t0Alloc.value().first.height, t1Alloc.value().first.height);
+        } else if (t0Alloc.has_value()) {
+            allocateFrameInfo = t0Alloc.value().first;
+            t0RequestNumFrame = t0Alloc.value().second;
+        } else if (t1Alloc.has_value()) {
+            allocateFrameInfo = t1Alloc.value().first;
+            t1RequestNumFrame = t1Alloc.value().second;
+        } else {
+            PrintMes(RGY_LOG_ERROR, _T("AllocFrames: invalid pipeline: cannot get request from either t0 or t1!\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+
+        const int requestNumFrames = std::max(1, t0RequestNumFrame + t1RequestNumFrame + asyncDepth + 1);
+        PrintMes(RGY_LOG_DEBUG, _T("AllocFrames: %s-%s, type: CL, %s %dx%d, request %d frames\n"),
+            print().c_str(), m_nextTask->print().c_str(), RGY_CSP_NAMES[allocateFrameInfo.csp],
+            allocateFrameInfo.width, allocateFrameInfo.height, requestNumFrames);
+        const auto allocStart = std::chrono::steady_clock::now();
+        auto sts = workSurfacesAllocCUBuf(requestNumFrames, allocateFrameInfo);
+        if (sts != RGY_ERR_NONE) {
+            PrintMes(RGY_LOG_ERROR, _T("AllocFrames:   Failed to allocate frames for %s-%s: %s."), print().c_str(), m_nextTask->print().c_str(), get_err_mes(sts));
+            return sts;
+        }
+        CUDA_DEBUG_SYNC_ERR;
+        const auto allocMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - allocStart).count();
+        PrintMes(RGY_LOG_DEBUG, _T("AllocFrames: %s-%s, type: CL, request %d frames, %lld ms\n"),
+            print().c_str(), m_nextTask->print().c_str(), requestNumFrames, (lls)allocMs);
+        return RGY_ERR_NONE;
+    }
     virtual RGY_ERR workSurfacesAllocCUBuf(const int numFrames, const RGYFrameInfo &frame) {
         auto sts = workSurfacesClear();
         if (sts != RGY_ERR_NONE) {
@@ -1184,7 +1275,10 @@ public:
     }
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfIn() override { return std::nullopt; };
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfOut() override {
-        const auto inputFrameInfo = m_input->GetInputFrameInfo();
+        //可変解像度avswでは、現在の実解像度ではなく--adapt-resolutionで指定した上限を使って初期確保する。
+        //ここをGetInputFrameInfo()のままにすると、readerが後で上限内の大きいAVFrameを検出できても、
+        //その書き込み先は開始時の小さいサイズのままなので、変換時点でバッファオーバーランする。
+        const auto inputFrameInfo = m_input->GetInputFrameInfoForAlloc();
         RGYFrameInfo info(inputFrameInfo.srcWidth, inputFrameInfo.srcHeight, inputFrameInfo.csp, inputFrameInfo.bitdepth, inputFrameInfo.picstruct, RGY_MEM_TYPE_GPU);
         return std::make_pair(info, m_outMaxQueueSize);
     };
@@ -1252,6 +1346,21 @@ public:
             return err;
         }
         if (m_stopwatch) m_stopwatch->add(0, 3);
+        //入力途中の解像度変更(--avsw / avhwのsw decode時)への追従。
+        //サーフェス自体は設定上限の解像度で確保されたものを使い回すが(そのため新解像度は設定上限以下であることが前提)、
+        //width/heightを実際の解像度に更新しないと、下流のフィルタが確保時の解像度で処理してしまう。
+        //hostFrame側も更新するのは、readerがhostFrameに対して書き込みを行うため。
+        //確保容量はCUFrameBuf内部に残るので、ここでframe.width/heightを小さくしても再確保や容量縮小は発生しない。
+        const auto inputFrameInfo = m_input->GetInputFrameInfo();
+        if (   cuframe->frame.width != inputFrameInfo.srcWidth || cuframe->frame.height != inputFrameInfo.srcHeight
+            || cuframe->refFrameHost->frame.width != inputFrameInfo.srcWidth || cuframe->refFrameHost->frame.height != inputFrameInfo.srcHeight) {
+            PrintMes(RGY_LOG_DEBUG, _T("input frame surface resolution updated from %dx%d to %dx%d.\n"),
+                cuframe->frame.width, cuframe->frame.height, inputFrameInfo.srcWidth, inputFrameInfo.srcHeight);
+            cuframe->frame.width = inputFrameInfo.srcWidth;
+            cuframe->frame.height = inputFrameInfo.srcHeight;
+            cuframe->refFrameHost->frame.width = inputFrameInfo.srcWidth;
+            cuframe->refFrameHost->frame.height = inputFrameInfo.srcHeight;
+        }
         hostFrame->setInputFrameId(m_inFrames++);
         if (m_endPts >= 0
             && (int64_t)hostFrame->timestamp() != AV_NOPTS_VALUE // timestampが設定されていない場合は無視
@@ -1339,12 +1448,23 @@ public:
         RGYFrameInfo info(inputFrameInfo.srcWidth, inputFrameInfo.srcHeight, inputFrameInfo.csp, inputFrameInfo.bitdepth, inputFrameInfo.picstruct, RGY_MEM_TYPE_GPU);
         return std::make_pair(info, 0);
     };
+    //cuvidデコーダのサーフェスはデコーダ自身が管理しているため、ここでの確保は不要
+    virtual RGY_ERR allocWorkSurfaces(const int asyncDepth) override {
+        UNREFERENCED_PARAMETER(asyncDepth);
+        if (m_nextTask == nullptr) {
+            PrintMes(RGY_LOG_ERROR, _T("AllocFrames: invalid pipeline, next task not found!\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        PrintMes(RGY_LOG_DEBUG, _T("AllocFrames: %s-%s, allocation skipped (decoder-managed surfaces)\n"),
+            print().c_str(), m_nextTask->print().c_str());
+        return RGY_ERR_NONE;
+    }
     virtual bool isDrainingAfterInputEOF() const override {
         return m_state == RGY_STATE_RUNNING && m_dec->frameQueue()->isEndOfDecode() && !m_dec->frameQueue()->isEmpty();
     }
-    virtual void printStatus() override {
-        PipelineTask::printStatus();
-        PrintMes(RGY_LOG_INFO, _T("state %d, decoderQueue %d, dataFlagQueue %d, hdr10plusQueue %d.\n"),
+    virtual void printStatus(RGYLogLevel logLevel = RGY_LOG_INFO) override {
+        PipelineTask::printStatus(logLevel);
+        PrintMes(logLevel, _T("state %d, decoderQueue %d, dataFlagQueue %d, hdr10plusQueue %d.\n"),
             (int)m_state, m_dec->frameQueue()->framesInQueue(), (int)m_dataFlag.size(), (int)m_queueHDR10plusMetadata.size());
     }
 
@@ -1353,6 +1473,7 @@ public:
     }
 
     void closeThread() {
+        m_state = RGY_STATE_ABORT;
         PrintMes(RGY_LOG_DEBUG, _T("Flushing Decoder\n"));
 #if THREAD_DEC_USE_FUTURE
         if (m_thDecoder.valid()) {
@@ -1391,6 +1512,8 @@ public:
             m_thDecoder.join();
 #endif
         }
+        //停止後の再呼び出しでは、先に破棄された下流タスクの解放キューを参照しない
+        m_frameReleaseData = nullptr;
     }
     RGY_ERR startThread() {
         m_state = RGY_STATE_RUNNING;
@@ -1501,12 +1624,28 @@ protected:
                     m_frameReleaseData->waitFrameSingleThread(0);
                     m_workSurfs.deleteFreedSurface(); // これを呼ばないとフレームが解放されず、デコードが止まってしまうことがある
                 }
+                //デコーダから解像度変更に伴うリセット要求が出ている場合、デコーダのフレームを誰も参照していない状態
+                //(フレームキューが空 && ワークサーフェスがすべて解放済み)になったらリセットを許可する。
+                //デコーダの再作成/reconfigureはデコーダの保持するフレームを無効化するため、参照が残ったまま行うと絵が壊れる。
+                //ここに来るのはフレームが取り出せなかったとき、つまり解放待ちの状態なので、リセット待ちで進まなくなることはない。
+                if (m_dec->formatChangeReq()
+                    && m_dec->frameQueue()->isEmpty()
+                    && m_workSurfs.isAllFree()) {
+                    m_dec->allowFormatChange();
+                }
                 m_dec->frameQueue()->waitForQueueUpdate();
 #if THREAD_DEC_USE_FUTURE
                 if (m_thDecoder.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
 #else
                 if (m_thDecoder.native_handle() && !RGYThreadStillActive(m_thDecoder.native_handle())) {
 #endif
+                    // 待機中に正常終了した場合も、残った出力とEOFを先に確認する。
+                    // スレッド終了だけを異常扱いすると、最後のフレームを捨ててしまう。
+                    if (!m_dec->frameQueue()->isEmpty()) continue;
+                    if (m_dec->frameQueue()->isEndOfDecode()) {
+                        m_state = RGY_STATE_EOF;
+                        return RGY_ERR_MORE_BITSTREAM;
+                    }
                     PrintMes(RGY_LOG_ERROR, _T("Decode thread is not responding.\n"));
                     m_state = RGY_STATE_ERROR;
                     return RGY_ERR_UNKNOWN;
@@ -1583,13 +1722,14 @@ protected:
                 const auto pos = reader->GetFramePosList()->findpts(pts, &m_sourcePicturePosIdx);
                 surfDecOut->setSourceFrameType(reader->GetSourceFrameType(pos, pts));
             }
-            surfDecOut->setFlags(getDataFlag(surfDecOut->timestamp()));
+            const int64_t surfDecOutTimestamp = (int64_t)surfDecOut->timestamp();
+            surfDecOut->setFlags(getDataFlag(surfDecOutTimestamp));
 
             surfDecOut->clearDataList();
-            if (auto data = getMetadata(RGY_FRAME_DATA_HDR10PLUS, surfDecOut->timestamp()); data) {
+            if (auto data = getMetadata(RGY_FRAME_DATA_HDR10PLUS, surfDecOutTimestamp); data) {
                 surfDecOut->dataList().push_back(data);
             }
-            if (auto data = getMetadata(RGY_FRAME_DATA_DOVIRPU, surfDecOut->timestamp()); data) {
+            if (auto data = getMetadata(RGY_FRAME_DATA_DOVIRPU, surfDecOutTimestamp); data) {
                 surfDecOut->dataList().push_back(data);
             }
             m_outQeueue.push_back(std::make_unique<PipelineTaskOutputSurf>(m_dev->vidCtxLock(), m_workSurfs.addSurface(surfDecOut)));
@@ -1818,7 +1958,7 @@ public:
         m_input(input), m_currentChunk(-1), m_encTimestamp(encTimestamp), m_timecode(timecode),
         m_parallelEnc(parallelEnc), m_encStatus(encStatus), m_encFps(encFps), m_outputTimebase(outputTimebase),
         m_taskAudio(std::move(taskAudio)), m_fReader(std::unique_ptr<FILE, fp_deleter>(nullptr, fp_deleter())),
-        m_firstPts(-1), m_maxPts(-1), m_ptsOffset(0), m_encFrameOffset(0), m_inputFrameOffset(0), m_maxEncFrameIdx(-1), m_maxInputFrameIdx(-1),
+        m_firstPts(AV_NOPTS_VALUE), m_maxPts(AV_NOPTS_VALUE), m_ptsOffset(0), m_encFrameOffset(0), m_inputFrameOffset(0), m_maxEncFrameIdx(-1), m_maxInputFrameIdx(-1),
         m_decInputBitstream(), m_inputBitstreamEOF(false), m_bitStreamOut(), m_durationCheck(), m_tsDebug(false) {
         m_decInputBitstream.init(AVCODEC_READER_INPUT_BUF_SIZE);
         auto reader = dynamic_cast<RGYInputAvcodec*>(input);
@@ -1899,9 +2039,12 @@ protected:
         const auto inputFpsTimebase = rgy_rational<int>((int)inputFrameInfo.fpsD, (int)inputFrameInfo.fpsN);
         const auto srcTimebase = (m_input->getInputTimebase().n() > 0 && m_input->getInputTimebase().is_valid()) ? m_input->getInputTimebase() : inputFpsTimebase;
         // seek結果による入力ptsを用いて計算した本来のpts offset
-        const auto ptsOffsetOrig = (m_firstPts < 0) ? 0 : rational_rescale(m_parallelEnc->getVideofirstKeyPts(m_currentChunk), srcTimebase, m_outputTimebase) - m_firstPts;
+        // 33bit wrap後の負timestampは正当値なので、未初期化判定はAV_NOPTS_VALUEで行う。
+        const bool gotFirstPts = m_firstPts != AV_NOPTS_VALUE;
+        const bool gotMaxPts = m_maxPts != AV_NOPTS_VALUE;
+        const auto ptsOffsetOrig = (!gotFirstPts) ? 0 : rational_rescale(m_parallelEnc->getVideofirstKeyPts(m_currentChunk), srcTimebase, m_outputTimebase) - m_firstPts;
         // 直前のフレームから計算したpts offset(-1フレーム分) 最低でもこれ以上のoffsetがないといけない
-        const auto ptsOffsetMax = (m_firstPts < 0) ? 0 : m_maxPts - m_firstPts;
+        const auto ptsOffsetMax = (!gotFirstPts || !gotMaxPts) ? 0 : m_maxPts - m_firstPts;
         // フレームの長さを決める
         int64_t lastDuration = 0;
         const auto frameDuration = m_durationCheck.getDuration(lastDuration);
@@ -1935,7 +2078,7 @@ protected:
         } else {
             // ptsOffsetOrigが必要offsetの最小値(ptsOffsetMax)より大きく、そのずれが2フレーム以内ならそれを採用する
             // そうでなければ、ptsOffsetMaxに1フレーム分の時間を足した時刻にする
-            m_ptsOffset = (m_firstPts < 0) ? 0 :
+            m_ptsOffset = (!gotFirstPts) ? 0 :
                 ((ptsOffsetOrig - ptsOffsetMax > 0 && ptsOffsetOrig - ptsOffsetMax <= rational_rescale(2, m_encFps.inv(), m_outputTimebase))
                     ? ptsOffsetOrig : (ptsOffsetMax + rational_rescale(1, m_encFps.inv(), m_outputTimebase)));
         }
@@ -2077,8 +2220,12 @@ public:
             std::vector<std::shared_ptr<RGYFrameData>> metadatalist;
             const auto duration = (ENCODER_QSV) ? header.duration : bsOut->duration(); // QSVの場合、Bitstreamにdurationの値がないため、durationはheaderから取得する
             m_encTimestamp->add(bsOut->pts(), header.inputFrameIdx, header.encodeFrameIdx, duration, metadatalist);
-            if (m_firstPts < 0) m_firstPts = bsOut->pts();
-            m_maxPts = std::max(m_maxPts, bsOut->pts());
+            if (bsOut->pts() != AV_NOPTS_VALUE) {
+                if (m_firstPts == AV_NOPTS_VALUE) {
+                    m_firstPts = bsOut->pts();
+                }
+                m_maxPts = (m_maxPts == AV_NOPTS_VALUE) ? bsOut->pts() : std::max(m_maxPts, bsOut->pts());
+            }
             m_maxEncFrameIdx = std::max(m_maxEncFrameIdx, header.encodeFrameIdx);
             m_maxInputFrameIdx = std::max(m_maxInputFrameIdx, header.inputFrameIdx);
             PrintMes(m_tsDebug ? RGY_LOG_ERROR : RGY_LOG_DEBUG, _T("Packet: pts %lld, dts: %lld, duration: %d, input idx: %lld, encode idx: %lld, size %lld.\n"), bsOut->pts(), bsOut->dts(), duration, header.inputFrameIdx, header.encodeFrameIdx, bsOut->size());
@@ -2130,6 +2277,11 @@ public:
         }
         m_inFrames++;
         PipelineTaskOutputSurf *taskSurf = dynamic_cast<PipelineTaskOutputSurf *>(frame.get());
+        // --preview-serverの窓の外のフレーム(開始時刻より前で捨てる分、上限を超えた分)は、フィルタへ渡さない。
+        bool keepPreview = true;
+        const auto previewErr = m_input->checkPreviewWindow(taskSurf->surf().frame()->timestamp(), m_srcTimebase, keepPreview);
+        if (previewErr != RGY_ERR_NONE) return previewErr;
+        if (!keepPreview) return RGY_ERR_NONE;
         const auto trimSts = frame_inside_range(taskSurf->surf().frame()->inputFrameId(), m_trimParam.list);
         const auto inputFramePts = rational_rescale(taskSurf->surf().frame()->timestamp(), m_srcTimebase, m_outTimebase);
         if ((trimSts.second > 0) //check_pts内で最初のフレームのptsを0とするようnOutFirstPtsが設定されるので、先頭のtrim blockについてはここでは処理しない
@@ -2241,7 +2393,8 @@ public:
             }
         }
         PrintMes(RGY_LOG_TRACE, _T("check_pts(%d/%d): nOutEstimatedPts %lld, outPtsSource %lld, outDuration %d\n"), taskSurf->surf().frame()->inputFrameId(), m_inFrames, m_tsOutEstimated, outPtsSource, outDuration);
-        if (m_tsOutFirst == INVALID_PTS) {
+        const bool firstInputPts = m_tsOutFirst == INVALID_PTS;
+        if (firstInputPts) {
             m_tsOutFirst = outPtsSource; //最初のpts
             PrintMes(RGY_LOG_DEBUG, _T("check_pts: m_tsOutFirst %lld\n"), outPtsSource);
         }
@@ -2249,6 +2402,10 @@ public:
         if (!m_timestampPassThrough) {
             //最初のptsを0に修正
             outPtsSource -= m_tsOutFirst;
+        }
+        if (firstInputPts && (m_vpp_rff || m_vpp_afs_rff_aware)) {
+            // 初回の入力原点をgapと誤認しないよう、正規化後の入力と同じ時計から推定を始める。
+            m_tsOutEstimated = outPtsSource;
         }
 
         if ((m_avsync & RGY_AVSYNC_VFR) || m_vpp_rff || m_vpp_afs_rff_aware) {
@@ -2307,8 +2464,15 @@ public:
         if (m_tsPrev >= outPtsSource) {
             if (m_tsPrev - outPtsSource >= MAX_FORCECFR_INSERT_FRAMES * m_outFrameDuration) {
                 PrintMes(RGY_LOG_DEBUG, _T("check_pts: previous pts %lld, current pts %lld, estimated pts %lld, m_tsOutFirst %lld, changing offset.\n"), m_tsPrev, outPtsSource, m_tsOutEstimated, m_tsOutFirst);
-                m_tsOutFirst += (outPtsSource - m_tsOutEstimated); //今後の位置合わせのための補正
-                outPtsSource = m_tsOutEstimated;
+                //m_tsOutEstimatedはCFR仮定でoutDurationを積み上げた値のため、vfrや長尺では
+                //実際の出力pts(m_tsPrev)から徐々にずれていく(長尺TSで数十フレーム分遅れる例あり)。
+                //そのままm_tsOutEstimatedを採用すると出力ptsが直前のフレームより前に戻ってしまい、
+                //muxerに "non monotonically increasing dts" で拒否されて出力が破綻するため、
+                //必ず直前のフレームより後になる位置を選ぶ
+                const auto tsOutNext = std::max(m_tsOutEstimated, m_tsPrev + m_outFrameDuration);
+                m_tsOutFirst += (outPtsSource - tsOutNext); //今後の位置合わせのための補正
+                outPtsSource = tsOutNext;
+                m_tsOutEstimated = tsOutNext; //ずれをここで解消しておかないと、以降のフレームでも同じ逆行が起こる
                 PrintMes(RGY_LOG_DEBUG, _T("check_pts:   changed to m_tsOutFirst %lld, outPtsSource %lld.\n"), m_tsOutFirst, outPtsSource);
             } else {
                 if (m_avsync & RGY_AVSYNC_FORCE_CFR) {
@@ -2824,7 +2988,6 @@ protected:
     std::vector<int>& m_keyFile;
     bool m_keyOnChapter;
     std::vector<std::unique_ptr<AVChapter>>& m_Chapters;
-    bool m_lowLatency;
     std::thread m_threadOutput;
     std::promise<RGY_ERR> m_threadOutputPromise;
     std::future<RGY_ERR> m_threadOutputFuture;
@@ -2840,13 +3003,13 @@ public:
         NVGPUInfo *dev, NVEncRunCtx *runCtx, RGY_CODEC encCodec, int encWidth, int encHeight, RGY_CSP encCsp, int encBitdepth, RGY_PICSTRUCT encPicStruct,
         const NV_ENC_CONFIG& stEncConfig, const NV_ENC_INITIALIZE_PARAMS& stCreateEncodeParams,
         RGYTimecode *timecode, RGYTimestamp *encTimestamp, rgy_rational<int> outputTimebase, const RGYHDR10Plus *hdr10plus, const DOVIRpu *doviRpu,
-        std::vector<NVEncRCParam>& dynamicRC, std::vector<int>& keyFile, bool keyOnChapter, std::vector<std::unique_ptr<AVChapter>>& chapters, bool lowLatency,
+        std::vector<NVEncRCParam>& dynamicRC, std::vector<int>& keyFile, bool keyOnChapter, std::vector<std::unique_ptr<AVChapter>>& chapters,
          int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log)
         : PipelineTask(PipelineTaskType::NVENC, dev, outMaxQueueSize, m_bEnableOutputThread, threadParam, log),
         m_runCtx(runCtx), m_encCodec(encCodec), m_encWidth(encWidth), m_encHeight(encHeight), m_encCsp(encCsp), m_encBitdepth(encBitdepth), m_encPicStruct(encPicStruct),
         m_stEncConfig(stEncConfig), m_stCreateEncodeParams(stCreateEncodeParams),
         m_timecode(timecode), m_encTimestamp(encTimestamp), m_outputTimebase(outputTimebase),
-        m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters), m_lowLatency(lowLatency),
+        m_bitStreamOut(), m_hdr10plus(hdr10plus), m_doviRpu(doviRpu), m_dynamicRC(dynamicRC), m_appliedDynamicRC(-1), m_keyFile(keyFile), m_keyOnChapter(keyOnChapter), m_Chapters(chapters),
         m_threadOutput(), m_threadOutputPromise(), m_threadOutputFuture(), m_threadOutputResult(), m_threadOutputAbort(false) {
         runThreadOutput();
     };
@@ -2871,9 +3034,9 @@ public:
     bool useOutputThread() const {
         return m_bEnableOutputThread;
     }
-    virtual void printStatus() override {
-        PipelineTask::printStatus();
-        PrintMes(RGY_LOG_INFO, _T("encodeBuffer used=%d, free=%d.\n"),
+    virtual void printStatus(RGYLogLevel logLevel = RGY_LOG_INFO) override {
+        PipelineTask::printStatus(logLevel);
+        PrintMes(logLevel, _T("encodeBuffer used=%d, free=%d.\n"),
             (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
     }
 
@@ -2896,14 +3059,8 @@ public:
         }
         return m_threadOutputResult;
     }
-public:
-    enum class OutputThreadFuncMode {
-        Flush,
-        WaitOneFrame,
-        TryOneFrameIfReady
-    };
 protected:
-    std::pair<RGY_ERR, std::shared_ptr<RGYBitstream>> getOutputBitstream(const EncodeBuffer *pEncodeBuffer, const bool doNotWait = false) {
+    std::pair<RGY_ERR, std::shared_ptr<RGYBitstream>> getOutputBitstream(const EncodeBuffer *pEncodeBuffer) {
         if (!pEncodeBuffer->stOutputBfr.hBitstreamBuffer && !pEncodeBuffer->stOutputBfr.bEOSFlag) {
             return { RGY_ERR_INVALID_PARAM, nullptr };
         }
@@ -2929,7 +3086,7 @@ protected:
         NV_ENC_LOCK_BITSTREAM lockBitstreamData = { 0 };
         m_dev->encoder()->setStructVer(lockBitstreamData);
         lockBitstreamData.outputBitstream = pEncodeBuffer->stOutputBfr.hBitstreamBuffer;
-        lockBitstreamData.doNotWait = doNotWait;
+        lockBitstreamData.doNotWait = false;
 
         auto nvStatus = m_dev->encoder()->NvEncLockBitstream(&lockBitstreamData);
         if (nvStatus != NV_ENC_SUCCESS) {
@@ -2945,9 +3102,15 @@ protected:
         return { RGY_ERR_NONE, output };
     }
 public:
-    RGY_ERR outputThreadFunc(const OutputThreadFuncMode mode) {
-        const bool getOneFrame = mode != OutputThreadFuncMode::Flush;
-        const bool waitForOutput = mode != OutputThreadFuncMode::TryOneFrameIfReady;
+    RGY_ERR outputThreadFunc(const bool getOneFrame) {
+        const auto outputStart = std::chrono::steady_clock::now();
+        int outputFrames = 0;
+        int64_t outputBitstreamWaitMsTotal = 0;
+        int64_t outputBitstreamWaitMsMax = 0;
+        if (!getOneFrame) {
+            PrintMes(RGY_LOG_DEBUG, _T("flush output start (used=%d, free=%d).\n"),
+                (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
+        }
         while (!m_threadOutputAbort) {
             struct CUFrameEncAutoDelete {
                 RGYQueueMPMP<CUFrameEnc *>& qEncodeBufferFree;
@@ -2955,11 +3118,9 @@ public:
                 void operator()(CUFrameEnc* p) { if (p) qEncodeBufferFree.push(p); }
             };
             std::unique_ptr<CUFrameEnc, CUFrameEncAutoDelete> frameEnc(nullptr, CUFrameEncAutoDelete(m_runCtx->qEncodeBufferFree()));
-            CUFrameEnc *frameEncPtr = nullptr;
             {
-                while (!(waitForOutput
-                    ? m_runCtx->qEncodeBufferUsed().front_copy_and_pop_no_lock(&frameEncPtr)
-                    : m_runCtx->qEncodeBufferUsed().front_copy_no_lock(&frameEncPtr))) {
+                CUFrameEnc *frameEncPtr = nullptr;
+                while (!m_runCtx->qEncodeBufferUsed().front_copy_and_pop_no_lock(&frameEncPtr)) {
                     if (getOneFrame) {
                         return RGY_ERR_NONE;
                     }
@@ -2971,17 +3132,38 @@ public:
                 if (!frameEncPtr) {
                     continue;
                 }
-                if (waitForOutput) {
-                    frameEnc.reset(frameEncPtr);
+                frameEnc.reset(frameEncPtr);
+            }
+            const auto getOutputStart = std::chrono::steady_clock::now();
+            auto outBs = getOutputBitstream(frameEnc->encBuffer());
+            const auto getOutputMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - getOutputStart).count();
+            outputBitstreamWaitMsTotal += getOutputMs;
+            outputBitstreamWaitMsMax = (std::max)(outputBitstreamWaitMsMax, getOutputMs);
+            const bool devFrame = frameEnc->bufType() == CUFrameBufType::EncDevWrap;
+            if (outBs.first == RGY_ERR_NONE && devFrame) {
+                // NVENCが入力surfaceを使い終えた後、free queueへ戻す前に必ずmapを解除する。
+                // 同じ登録resourceをmapしたまま再利用すると、ドライバ側の管理情報が長時間蓄積する。
+                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                const auto unmapSts = frameEnc->unmap();
+                if (unmapSts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to unmap input frame: %s.\n"), get_err_mes(unmapSts));
+                    // map状態が不明なsurfaceをfree queueへ戻さず、パイプライン停止後の破棄時に再解放する。
+                    frameEnc.release();
+                    return unmapSts;
                 }
             }
-            auto outBs = getOutputBitstream(frameEncPtr->encBuffer(), !waitForOutput);
             if (outBs.first != RGY_ERR_NONE) {
-                if (!waitForOutput && outBs.first == RGY_WRN_DEVICE_BUSY) {
-                    return RGY_ERR_NONE;
+                if (devFrame) {
+                    // NVENCの完了を確認できないsurfaceは再利用しない。
+                    frameEnc.release();
                 }
                 if (outBs.first == RGY_ERR_MORE_DATA) {
-                    if (getOneFrame) {
+                    if (!getOneFrame) {
+                        const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - outputStart).count();
+                        PrintMes(RGY_LOG_DEBUG, _T("flush output reached EOS (%lld ms, frames=%d, outputWaitTotal=%lld ms, outputWaitMax=%lld ms, used=%d, free=%d).\n"),
+                            (lls)totalMs, outputFrames, (lls)outputBitstreamWaitMsTotal, (lls)outputBitstreamWaitMsMax,
+                            (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
+                    } else {
                         PrintMes(RGY_LOG_DEBUG, _T("Output thread reached EOS.\n"));
                     }
                 } else {
@@ -2989,18 +3171,7 @@ public:
                 }
                 return outBs.first;
             }
-            if (!waitForOutput) {
-                CUFrameEnc *frameEncPoped = nullptr;
-                if (!m_runCtx->qEncodeBufferUsed().front_copy_and_pop_no_lock(&frameEncPoped) || frameEncPoped == nullptr) {
-                    PrintMes(RGY_LOG_ERROR, _T("Failed to pop ready encode buffer from used queue.\n"));
-                    return RGY_ERR_UNDEFINED_BEHAVIOR;
-                }
-                if (frameEncPoped != frameEncPtr) {
-                    PrintMes(RGY_LOG_ERROR, _T("Unexpected used encode buffer order while polling output.\n"));
-                    return RGY_ERR_UNDEFINED_BEHAVIOR;
-                }
-                frameEnc.reset(frameEncPoped);
-            }
+            outputFrames++;
             frameEnc.reset();
             {
                 // m_outQeueueへのロックが必要ならロックを取得
@@ -3014,6 +3185,12 @@ public:
                 return RGY_ERR_NONE;
             }
         }
+        if (!getOneFrame) {
+            const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - outputStart).count();
+            PrintMes(RGY_LOG_DEBUG, _T("flush output aborted (%lld ms, frames=%d, outputWaitTotal=%lld ms, outputWaitMax=%lld ms, used=%d, free=%d).\n"),
+                (lls)totalMs, outputFrames, (lls)outputBitstreamWaitMsTotal, (lls)outputBitstreamWaitMsMax,
+                (int)m_runCtx->qEncodeBufferUsed().size(), (int)m_runCtx->qEncodeBufferFree().size());
+        }
         return RGY_ERR_NONE;
     }
 protected:
@@ -3024,7 +3201,7 @@ protected:
             auto err = RGY_ERR_NONE;
             m_threadParam.apply(GetCurrentThread());
             try {
-                err = outputThreadFunc(OutputThreadFuncMode::Flush);
+                err = outputThreadFunc(false);
             } catch (const std::exception &e) {
                 PrintMes(RGY_LOG_ERROR, _T("Output thread failed: %s.\n"), e.what());
                 err = RGY_ERR_UNKNOWN;
@@ -3048,13 +3225,20 @@ protected:
 
         if (m_dynamicRC.size() > 0) {
             int selectedIdx = DYNAMIC_PARAM_NOT_SELECTED;
+            const double timeSec = timestamp * (double)m_outputTimebase.n() / m_outputTimebase.d();
             for (int i = 0; i < (int)m_dynamicRC.size(); i++) {
-                const int end = (m_dynamicRC[i].end < 0) ? std::numeric_limits<decltype(id)>::max() : m_dynamicRC[i].end;
-                if (m_dynamicRC[i].start <= id && id <= end) {
-                    selectedIdx = i;
-                }
-                if (m_dynamicRC[i].start > id) {
-                    break;
+                const auto& prm = m_dynamicRC[i];
+                if (prm.startTime >= 0.0 || prm.endTime >= 0.0) {
+                    const double start = (prm.startTime < 0.0) ? 0.0 : prm.startTime;
+                    const double end = (prm.endTime < 0.0) ? std::numeric_limits<double>::max() : prm.endTime;
+                    if (start <= timeSec && timeSec < end) {
+                        selectedIdx = i;
+                    }
+                } else {
+                    const int end = (prm.end < 0) ? std::numeric_limits<decltype(inputFrameId)>::max() : prm.end;
+                    if (prm.start <= inputFrameId && inputFrameId <= end) {
+                        selectedIdx = i;
+                    }
                 }
             }
             if (m_appliedDynamicRC != selectedIdx) {
@@ -3243,7 +3427,7 @@ protected:
             getOutputThreadResult(300 * 1000);
         } else {
             // 出力スレッドがない場合は、自分で出力処理を行う必要がある
-            sts = outputThreadFunc(OutputThreadFuncMode::Flush);
+            sts = outputThreadFunc(false);
             if (sts != RGY_ERR_NONE) {
                 return sts;
             }
@@ -3277,7 +3461,11 @@ public:
                     return sts;
                 }
             } else if (surfEncodeIn->bufType() == CUFrameBufType::EncHostWrap) {
-                surfEncodeIn->unmap();
+                const auto sts = surfEncodeIn->unmap();
+                if (sts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to unlock input frame: %s.\n"), get_err_mes(sts));
+                    return sts;
+                }
             }
             if (m_stopwatch) m_stopwatch->add(0, 0);
         }
@@ -3285,19 +3473,19 @@ public:
         if (surfEncodeIn) {
             auto sts = encodeFrame(surfEncodeIn->encBuffer(), m_inFrames++, surfEncodeIn->timestamp(), surfEncodeIn->duration(), surfEncodeIn->inputFrameId(), surfEncodeIn->dataList());
             if (sts != RGY_ERR_NONE) {
+                if (surfEncodeIn->bufType() == CUFrameBufType::EncDevWrap) {
+                    NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                    const auto unmapSts = surfEncodeIn->unmap();
+                    if (unmapSts != RGY_ERR_NONE) {
+                        PrintMes(RGY_LOG_ERROR, _T("Failed to unmap input frame after encode error: %s.\n"), get_err_mes(unmapSts));
+                    }
+                }
                 PrintMes(RGY_LOG_ERROR, _T("Failed to encode frame: %s.\n"), get_err_mes(sts));
                 return sts;
             }
             surfEncodeIn->clearDataList();
 
             m_runCtx->qEncodeBufferUsed().push(surfEncodeIn);
-            if (m_lowLatency && !useOutputThread()) {
-                sts = outputThreadFunc(OutputThreadFuncMode::TryOneFrameIfReady);
-                if (sts != RGY_ERR_NONE) {
-                    PrintMes(RGY_LOG_ERROR, _T("Failed to poll output bitstream: %s.\n"), get_err_mes(sts));
-                    return sts;
-                }
-            }
             if (m_stopwatch) m_stopwatch->add(0, 1);
         } else {
             // フレームがない場合は、エンコーダのキューをフラッシュ
@@ -3330,12 +3518,230 @@ protected:
     cudaStream_t m_streamDownload;
     std::unique_ptr<PipelineTaskOutput> m_cuvidPrev;
     PipelineTaskNVEncode *m_encode;
+    //以下6つは入力途中の解像度変更対応用。解像度変更を下流に伝播させないため、チェーン先頭を新解像度で作り直した直後に元の解像度へ戻す正規化resizeを挿入する
+    RGYFrameInfo m_normalizeTargetFrame;                              //初期化時のチェーン先頭の出力フレーム情報。正規化resizeはここへ戻す(=下流から見た解像度は不変)
+    std::shared_ptr<NVEncFilterParamResize> m_normalizeResizeParam;   //正規化resizeのパラメータ雛形。NVEncCore::InitFilters()で生成されsetNormalizeResizeParam()で渡される
+    RGY_CSP m_normalizeFilterCsp;                                     //フィルタチェーンで使用するplanarのcsp。vppなし構成でチェーンを組み立てる際に必要
+    int m_inputCropOffsetW;                                           //入力サーフェスとフィルタ入力の解像度差(=cropで削られる分)。新解像度からフィルタ入力解像度を求めるのに使う
+    int m_inputCropOffsetH;
+    int m_normalizeResizeIdx;                                         //挿入済みの正規化resizeのm_vpFilters内index。-1なら未挿入(=まだ解像度変更が起きていない)
+
+    //入力途中の解像度変更対応の本丸。チェーン先頭のcropを新解像度で作り直し、その直後に元の解像度へ戻す正規化resizeを挿入する。
+    //これにより2段目以降のフィルタとエンコーダは解像度変更を一切知らずに済む(=下流の再初期化が不要になる)。
+    //呼び出し前にチェーンのdrain(内部に溜まったフレームの吐き出し)が完了していることが前提。
+    RGY_ERR reconstructFilterChain(const RGYFrameInfo& newInputFrame) {
+        if (m_vpFilters.empty()) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported for an empty filter configuration.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        const auto *firstFilterParam = m_vpFilters.front()->GetFilterParam();
+        if (firstFilterParam == nullptr) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported because the first filter has no parameters.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        if (newInputFrame.csp != firstFilterParam->frameIn.csp) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change with colorspace change is not supported: %s -> %s.\n"),
+                RGY_CSP_NAMES[firstFilterParam->frameIn.csp], RGY_CSP_NAMES[newInputFrame.csp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+        //想定するチェーン構成は2通り。
+        //  reconstructSingleFilter: vppなし構成。チェーンはcsp変換のcrop 1個だけで、出力はエンコーダに渡すNV12等(<3plane)。
+        //    この構成ではresizeを差し込む場所がないので、[新解像度crop(→planar)] + [正規化resize] + [既存cropをplanar→NV12に再init] の3段に組み替える。
+        //  reconstructPlanarChain: vppあり構成。チェーン先頭のcropがplanarを出力しているので、その直後にresizeを挿入するだけでよい。
+        const bool reconstructSingleFilter = m_vpFilters.size() == 1 && RGY_CSP_PLANES[firstFilterParam->frameOut.csp] < 3;
+        const bool reconstructPlanarChain = m_vpFilters.size() >= 2 && RGY_CSP_PLANES[firstFilterParam->frameOut.csp] >= 3;
+        if (!reconstructSingleFilter && !reconstructPlanarChain) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported for this filter configuration yet (filters: %d, first frameOut csp: %s).\n"),
+                (int)m_vpFilters.size(), RGY_CSP_NAMES[firstFilterParam->frameOut.csp]);
+            return RGY_ERR_UNSUPPORTED;
+        }
+        const auto *oldCropParam = dynamic_cast<const NVEncFilterParamCrop *>(firstFilterParam);
+        if (oldCropParam == nullptr) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported because the first filter is not CspCrop.\n"));
+            return RGY_ERR_UNSUPPORTED;
+        }
+        if (m_normalizeResizeParam == nullptr || m_normalizeTargetFrame.width <= 0 || m_normalizeTargetFrame.height <= 0) {
+            PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported because the normalization resize parameters are not initialized.\n"));
+            return RGY_ERR_INVALID_OPERATION;
+        }
+        if (reconstructSingleFilter) {
+            if (m_normalizeFilterCsp == RGY_CSP_NA || RGY_CSP_PLANES[m_normalizeFilterCsp] < 3) {
+                PrintMes(RGY_LOG_ERROR, _T("resolution change is not supported because the normalization planar colorspace is invalid: %s.\n"),
+                    RGY_CSP_NAMES[m_normalizeFilterCsp]);
+                return RGY_ERR_INVALID_OPERATION;
+            }
+
+            //1段目: 新解像度を入力とするcrop。出力はplanar(m_normalizeFilterCsp)にして、次段のresizeが扱えるようにする。
+            //cropのパラメータ(--crop指定分)は元のものをそのまま引き継ぐ = 新解像度に対しても同じ画素数だけ削られる。
+            auto firstCropParam = std::make_shared<NVEncFilterParamCrop>(*oldCropParam);
+            firstCropParam->frameIn.width = newInputFrame.width;
+            firstCropParam->frameIn.height = newInputFrame.height;
+            firstCropParam->frameIn.picstruct = newInputFrame.picstruct;
+            for (int i = 0; i < (int)_countof(firstCropParam->frameIn.pitch); i++) {
+                firstCropParam->frameIn.pitch[i] = newInputFrame.pitch[i];
+            }
+            firstCropParam->frameOut.csp = m_normalizeFilterCsp;
+            firstCropParam->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[m_normalizeFilterCsp];
+            auto firstCropFilter = std::make_unique<NVEncFilterCspCrop>();
+            {
+                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                const auto sts = firstCropFilter->init(firstCropParam, m_log);
+                if (sts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to initialize the first CspCrop on resolution change (%dx%d): %s.\n"),
+                        newInputFrame.width, newInputFrame.height, get_err_mes(sts));
+                    return sts;
+                }
+            }
+
+            //2段目: 正規化resize。1段目のcrop後の解像度を、初期化時のチェーン先頭出力(=下流が期待する解像度)へ戻す。
+            //csp/bitdepthはm_normalizeTargetFrameのものではなく1段目の出力(planar)に合わせる必要がある(csp変換は3段目のcropの仕事)。
+            auto resizeParam = std::make_shared<NVEncFilterParamResize>(*m_normalizeResizeParam);
+            resizeParam->frameIn = firstCropParam->frameOut;
+            resizeParam->frameOut = m_normalizeTargetFrame;
+            resizeParam->frameOut.csp = resizeParam->frameIn.csp;
+            resizeParam->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[resizeParam->frameOut.csp];
+            //m_normalizeTargetFrameは解像度変更前のpicstructを保持しているため、変更後のものに合わせる
+            resizeParam->frameOut.picstruct = resizeParam->frameIn.picstruct;
+            resizeParam->baseFps = m_normalizeResizeParam->baseFps;
+            auto resizeFilter = std::make_unique<NVEncFilterResize>();
+            {
+                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                const auto sts = resizeFilter->init(resizeParam, m_log);
+                if (sts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to initialize the normalization resize on resolution change: %s.\n"), get_err_mes(sts));
+                    return sts;
+                }
+            }
+
+            //3段目: 既存のcropフィルタをplanar -> エンコーダ入力cspの変換専用として再init。
+            //frameOutは元のまま(=下流から見た出力は不変)。
+            auto lastCropParam = std::make_shared<NVEncFilterParamCrop>(*oldCropParam);
+            lastCropParam->frameIn = resizeParam->frameOut;
+            lastCropParam->frameOut = oldCropParam->frameOut;
+            // cropは新しい先頭フィルタで適用済みのため、末尾フィルタでは二重適用しない。
+            lastCropParam->crop = initCrop();
+            {
+                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                const auto sts = m_vpFilters.front()->init(lastCropParam, m_log);
+                if (sts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to reinitialize the last CspCrop on resolution change: %s.\n"), get_err_mes(sts));
+                    return sts;
+                }
+            }
+
+            //すべてのinitが成功してから差し替える(途中で失敗した場合に既存チェーンを壊さないため)
+            m_vpFilters.insert(m_vpFilters.begin(), std::move(firstCropFilter));
+            m_vpFilters.insert(m_vpFilters.begin() + 1, std::move(resizeFilter));
+            m_normalizeResizeIdx = 1;
+            PrintMes(RGY_LOG_DEBUG, _T("resolution change: first CspCrop inserted (frameIn: %dx%d %s, frameOut: %dx%d %s).\n"),
+                firstCropParam->frameIn.width, firstCropParam->frameIn.height, RGY_CSP_NAMES[firstCropParam->frameIn.csp],
+                firstCropParam->frameOut.width, firstCropParam->frameOut.height, RGY_CSP_NAMES[firstCropParam->frameOut.csp]);
+            PrintMes(RGY_LOG_DEBUG, _T("resolution change: normalization resize inserted (frameIn: %dx%d %s, frameOut: %dx%d %s).\n"),
+                resizeParam->frameIn.width, resizeParam->frameIn.height, RGY_CSP_NAMES[resizeParam->frameIn.csp],
+                resizeParam->frameOut.width, resizeParam->frameOut.height, RGY_CSP_NAMES[resizeParam->frameOut.csp]);
+            PrintMes(RGY_LOG_DEBUG, _T("resolution change: last CspCrop reinitialized (frameIn: %dx%d %s, frameOut: %dx%d %s).\n"),
+                lastCropParam->frameIn.width, lastCropParam->frameIn.height, RGY_CSP_NAMES[lastCropParam->frameIn.csp],
+                lastCropParam->frameOut.width, lastCropParam->frameOut.height, RGY_CSP_NAMES[lastCropParam->frameOut.csp]);
+
+            //degrainやrtgmcなど前後フレームを内部に保持するフィルタは、解像度変更をまたいだ状態が無効になるためリセットする。
+            //先頭のcropと正規化resizeはたった今initしたばかりなので対象外。
+            int temporalStateResetCount = 0;
+            for (int i = 0; i < (int)m_vpFilters.size(); i++) {
+                if (i != 0 && i != m_normalizeResizeIdx) {
+                    m_vpFilters[i]->resetTemporalState();
+                    temporalStateResetCount++;
+                }
+            }
+            PrintMes(RGY_LOG_DEBUG, _T("resolution change: reset temporal state for %d filters.\n"), temporalStateResetCount);
+            PrintMes(RGY_LOG_DEBUG, _T("resolution change: filter chain reconstruction completed.\n"));
+            return RGY_ERR_NONE;
+        }
+
+        //ここからはreconstructPlanarChain(vppあり構成)の処理。
+        //先頭のcropを新解像度で再initし、その出力を正規化resizeで元の解像度へ戻す。2段目以降は触らない。
+        auto newCropParam = std::make_shared<NVEncFilterParamCrop>(*oldCropParam);
+        newCropParam->frameIn.width = newInputFrame.width;
+        newCropParam->frameIn.height = newInputFrame.height;
+        newCropParam->frameIn.picstruct = newInputFrame.picstruct;
+        for (int i = 0; i < (int)_countof(newCropParam->frameIn.pitch); i++) {
+            newCropParam->frameIn.pitch[i] = newInputFrame.pitch[i];
+        }
+        {
+            NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+            const auto sts = m_vpFilters.front()->init(newCropParam, m_log);
+            if (sts != RGY_ERR_NONE) {
+                PrintMes(RGY_LOG_ERROR, _T("Failed to reinitialize the first CspCrop on resolution change (%dx%d): %s.\n"),
+                    newInputFrame.width, newInputFrame.height, get_err_mes(sts));
+                return sts;
+            }
+        }
+        const auto& cropParam = *m_vpFilters.front()->GetFilterParam();
+        PrintMes(RGY_LOG_DEBUG, _T("resolution change: first CspCrop reinitialized (frameIn: %dx%d %s, frameOut: %dx%d %s).\n"),
+            cropParam.frameIn.width, cropParam.frameIn.height, RGY_CSP_NAMES[cropParam.frameIn.csp],
+            cropParam.frameOut.width, cropParam.frameOut.height, RGY_CSP_NAMES[cropParam.frameOut.csp]);
+
+        auto resizeParam = std::make_shared<NVEncFilterParamResize>(*m_normalizeResizeParam);
+        resizeParam->frameIn = cropParam.frameOut;
+        resizeParam->frameOut = m_normalizeTargetFrame;
+        resizeParam->frameOut.csp = resizeParam->frameIn.csp;
+        resizeParam->frameOut.bitdepth = RGY_CSP_BIT_DEPTH[resizeParam->frameOut.csp];
+        //m_normalizeTargetFrameは解像度変更前のpicstructを保持しているため、変更後のものに合わせる
+        //(実際のpicstructはrun_filter内で入力フレームのものに上書きされるが、パラメータ間で不整合を残さないようにする)
+        resizeParam->frameOut.picstruct = resizeParam->frameIn.picstruct;
+        resizeParam->baseFps = m_normalizeResizeParam->baseFps;
+        //初回の解像度変更なら正規化resizeを挿入し、2回目以降は既に挿入済みのものをre-initして解像度だけ更新する。
+        //毎回挿入するとチェーンにresizeが積み上がってしまうので、m_normalizeResizeIdxで挿入済みかを管理する。
+        const bool insertResize = m_normalizeResizeIdx < 0;
+        if (insertResize) {
+            auto resizeFilter = std::make_unique<NVEncFilterResize>();
+            {
+                NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                const auto sts = resizeFilter->init(resizeParam, m_log);
+                if (sts != RGY_ERR_NONE) {
+                    PrintMes(RGY_LOG_ERROR, _T("Failed to initialize the normalization resize on resolution change: %s.\n"), get_err_mes(sts));
+                    return sts;
+                }
+            }
+            m_vpFilters.insert(m_vpFilters.begin() + 1, std::move(resizeFilter));
+            m_normalizeResizeIdx = 1;
+        } else {
+            if (m_normalizeResizeIdx >= (int)m_vpFilters.size()) {
+                PrintMes(RGY_LOG_ERROR, _T("Invalid normalization resize filter index: %d.\n"), m_normalizeResizeIdx);
+                return RGY_ERR_INVALID_OPERATION;
+            }
+            NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+            const auto sts = m_vpFilters[m_normalizeResizeIdx]->init(resizeParam, m_log);
+            if (sts != RGY_ERR_NONE) {
+                PrintMes(RGY_LOG_ERROR, _T("Failed to reinitialize the normalization resize on resolution change: %s.\n"), get_err_mes(sts));
+                return sts;
+            }
+        }
+        PrintMes(RGY_LOG_DEBUG, _T("resolution change: normalization resize %s (frameIn: %dx%d %s, frameOut: %dx%d %s).\n"),
+            insertResize ? _T("inserted") : _T("updated"),
+            resizeParam->frameIn.width, resizeParam->frameIn.height, RGY_CSP_NAMES[resizeParam->frameIn.csp],
+            resizeParam->frameOut.width, resizeParam->frameOut.height, RGY_CSP_NAMES[resizeParam->frameOut.csp]);
+
+        //degrainやrtgmcなど前後フレームを内部に保持するフィルタは、解像度変更をまたいだ状態が無効になるためリセットする。
+        //先頭のcropと正規化resizeはたった今initしたばかりなので対象外。
+        int temporalStateResetCount = 0;
+        for (int i = 0; i < (int)m_vpFilters.size(); i++) {
+            if (i != 0 && i != m_normalizeResizeIdx) {
+                m_vpFilters[i]->resetTemporalState();
+                temporalStateResetCount++;
+            }
+        }
+        PrintMes(RGY_LOG_DEBUG, _T("resolution change: reset temporal state for %d filters.\n"), temporalStateResetCount);
+        PrintMes(RGY_LOG_DEBUG, _T("resolution change: filter chain reconstruction completed.\n"));
+        return RGY_ERR_NONE;
+    }
 public:
     PipelineTaskCUDAVpp(NVGPUInfo *dev, std::vector<std::unique_ptr<NVEncFilter>>& vppfilters, NVEncFilterSsim *videoMetric,
     RGYQueueMPMP<CUFrameEnc *>& qEncodeBufferFree, bool rgbAsYUV444, int cudaStreamOpt, int cudaMT, bool singleFilterStream, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log) :
         PipelineTask(PipelineTaskType::CUDA, dev, outMaxQueueSize, false, threadParam, log), m_vpFilters(vppfilters), m_videoMetric(videoMetric),
         m_frameReleaseData(dev->vidCtxLock(), 4, threadParam), m_inFrameUseFinEvent(), m_qEncodeBufferFree(qEncodeBufferFree), m_rgbAsYUV444(rgbAsYUV444),
-        m_cudaStreamOpt(cudaStreamOpt), m_cudaMT(cudaMT), m_singleFilterStream(singleFilterStream), m_eventDefaultToFilter(nullptr),m_streamFilter(nullptr), m_streamDownload(nullptr), m_cuvidPrev(), m_encode(nullptr) {
+        m_cudaStreamOpt(cudaStreamOpt), m_cudaMT(cudaMT), m_singleFilterStream(singleFilterStream), m_eventDefaultToFilter(nullptr),m_streamFilter(nullptr), m_streamDownload(nullptr), m_cuvidPrev(), m_encode(nullptr),
+        m_normalizeTargetFrame(), m_normalizeResizeParam(), m_normalizeFilterCsp(RGY_CSP_NA),
+        m_inputCropOffsetW(0), m_inputCropOffsetH(0), m_normalizeResizeIdx(-1) {
 
         NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
         if (cudaStreamOpt > 1) {
@@ -3383,9 +3789,9 @@ public:
         );
     }
 
-    virtual void printStatus() override {
-        PipelineTask::printStatus();
-        PrintMes(RGY_LOG_INFO, _T("frame release: %d.\n"), (int)m_frameReleaseData.queueSize());
+    virtual void printStatus(RGYLogLevel logLevel = RGY_LOG_INFO) override {
+        PipelineTask::printStatus(logLevel);
+        PrintMes(logLevel, _T("frame release: %d.\n"), (int)m_frameReleaseData.queueSize());
     }
 
     void setEncodeTask(PipelineTaskNVEncode *encode) {
@@ -3394,6 +3800,24 @@ public:
 
     void setVideoQualityMetricFilter(NVEncFilterSsim *videoMetric) {
         m_videoMetric = videoMetric;
+    }
+
+    //以下4つは入力途中の解像度変更対応用のパラメータ設定。NVEncCore::initPipeline()から呼ばれる
+    void setNormalizeTargetFrame(const RGYFrameInfo& targetFrame) {
+        m_normalizeTargetFrame = targetFrame;
+    }
+
+    void setNormalizeResizeParam(const std::shared_ptr<NVEncFilterParamResize>& resizeParam) {
+        m_normalizeResizeParam = resizeParam;
+    }
+
+    void setNormalizeFilterCsp(const RGY_CSP filterCsp) {
+        m_normalizeFilterCsp = filterCsp;
+    }
+
+    void setInputCropOffset(const int cropOffsetW, const int cropOffsetH) {
+        m_inputCropOffsetW = cropOffsetW;
+        m_inputCropOffsetH = cropOffsetH;
     }
 
     FrameReleaseData<cudaEvent_t> *cuvidFrameReleaseData() {
@@ -3406,7 +3830,11 @@ public:
     };
     virtual std::optional<std::pair<RGYFrameInfo, int>> requiredSurfOut() override {
         auto lastFilterFrame = m_vpFilters.back()->GetFilterParam()->frameOut;
-        return std::make_pair(lastFilterFrame, m_outMaxQueueSize);
+        int reqFrames = m_outMaxQueueSize;
+        for (auto& f : m_vpFilters) {
+            reqFrames = std::max(reqFrames, f->requiredOutputFrames());
+        }
+        return std::make_pair(lastFilterFrame, reqFrames);
     };
 
     virtual void runFrameReleaseThread() {
@@ -3428,9 +3856,11 @@ public:
                 PrintMes(RGY_LOG_ERROR, _T("Invalid task surface.\n"));
                 return RGY_ERR_NULL_PTR;
             }
+            auto surfVppInCuvid = taskSurf->surf().cuvid();
+            const bool isCuvidInput = (surfVppInCuvid != nullptr);
             // cudaをマルチスレッドで使用しない場合(cudaMT=0)は、ここで待機する (cudaMTが1のときはこれはなにもしない)
             m_frameReleaseData.waitFrameSingleThread(0);
-            if (auto surfVppInCuvid = taskSurf->surf().cuvid(); surfVppInCuvid != nullptr) {
+            if (isCuvidInput) {
                 // cuvidでは、cuvidのmap/unmapが同時に多重にできないので、まず前のフレームを解放を待つ (cudaMTがtrueのとき)
                 m_frameReleaseData.waitUntilEmptyMultiThread();
                 PrintMes(RGY_LOG_TRACE, _T("filter_frame: map video frame: %d, %lld.\n"), surfVppInCuvid->dispInfo()->picture_index, surfVppInCuvid->dispInfo()->timestamp);
@@ -3462,17 +3892,75 @@ public:
                 PrintMes(RGY_LOG_ERROR, _T("Invalid task surface (not opencl or amf).\n"));
                 return RGY_ERR_NULL_PTR;
             }
+            //入力途中の解像度変更の検出。上流(reader/デコーダ)は既に新解像度で出力してきているので、ここでチェーンを組み替える。
+            //読み込み時にcrop済みの構成では入力サーフェスの解像度はcrop前(srcWidth/Height)のままなので、
+            //その差分(m_inputCropOffsetW/H)を引いてフィルタチェーンの入力解像度と比較する。
+            if (frame && !filterframes.empty() && !m_vpFilters.empty() && filterframes.front().first.ptr[0] != nullptr) {
+                auto inputFrame = filterframes.front().first;
+                inputFrame.width -= m_inputCropOffsetW;
+                inputFrame.height -= m_inputCropOffsetH;
+                const auto& expectedFrame = m_vpFilters.front()->GetFilterParam()->frameIn;
+                if (inputFrame.width != expectedFrame.width || inputFrame.height != expectedFrame.height) {
+                    PrintMes(RGY_LOG_DEBUG, _T("resolution change detected in CUDA filter input: %dx%d -> %dx%d.\n"),
+                        expectedFrame.width, expectedFrame.height, inputFrame.width, inputFrame.height);
+                    //チェーンを組み替える前に、フィルタ内部に溜まっている旧解像度のフレームをすべて吐き出させる。
+                    //nullフレームを渡すのがdrain要求で、RGY_ERR_MORE_DATAが返るまで繰り返す(=これ以上出るものがない)。
+                    //ここで得られた出力はm_outQeueueに積まれ、組み替え後のフレームより先に下流へ流れる。
+                    //回数上限を設けているのは、フィルタの不具合等でMORE_DATAが返らない場合に無限ループするのを防ぐため。
+                    const size_t queueSizeBefore = m_outQeueue.size();
+                    int drainLoops = 0;
+                    for (;;) {
+                        if (drainLoops >= 1024) {
+                            PrintMes(RGY_LOG_ERROR, _T("Failed to drain filter chain on resolution change: too many iterations.\n"));
+                            return RGY_ERR_UNKNOWN;
+                        }
+                        drainLoops++;
+                        std::unique_ptr<PipelineTaskOutput> nullFrame;
+                        const auto sts = sendFrame(nullFrame);
+                        if (sts == RGY_ERR_MORE_DATA) {
+                            break;
+                        }
+                        if (sts != RGY_ERR_NONE) {
+                            PrintMes(RGY_LOG_ERROR, _T("Failed to drain filter chain on resolution change: %s.\n"), get_err_mes(sts));
+                            return sts;
+                        }
+                    }
+                    PrintMes(RGY_LOG_DEBUG, _T("resolution change: filter chain drained (loops: %d, frames queued: %d).\n"),
+                        drainLoops, (int)(m_outQeueue.size() - queueSizeBefore));
+                    const auto sts = reconstructFilterChain(inputFrame);
+                    if (sts != RGY_ERR_NONE) {
+                        return sts;
+                    }
+                    PrintMes(RGY_LOG_DEBUG, _T("resolution change: resuming filter processing.\n"));
+                }
+            }
         }
         if (m_stopwatch) m_stopwatch->add(0, 0);
+        std::vector<std::unique_ptr<PipelineTaskOutputSurf>> outputSurfs;
+        // flush中に途中returnする場合もあるので、生成済み出力を失わないようqueue投入を共通化する。
+        auto queueOutputSurfs = [this, &outputSurfs]() {
+            m_outQeueue.insert(m_outQeueue.end(),
+                std::make_move_iterator(outputSurfs.begin()),
+                std::make_move_iterator(outputSurfs.end())
+            );
+            outputSurfs.clear();
+        };
         while (filterframes.size() > 0 || drain) {
+            if (filterframes.empty() && drain) {
+                // 前段filterが出し切った後も、後段の遅延filterをdrainするためnull markerを再投入する。
+                filterframes.push_back(std::make_pair(RGYFrameInfo(), 0u));
+            }
             if (m_stopwatch) m_stopwatch->set(0);
             //フィルタリングするならここ
+            bool filterFrameConsumed = false;
             for (uint32_t ifilter = filterframes.front().second; ifilter < m_vpFilters.size() - 1; ifilter++) {
                 // コピーを作ってそれをfilter関数に渡す
                 // vpp-rffなどoverwirteするフィルタのときに、filterframes.pop_front -> push がうまく動作しない
                 int nOutFrames = 0;
-                RGYFrameInfo *outInfo[16] = { 0 };
+                RGYFrameInfo *outInfo[NVEncFilter::MAX_OUTPUT_FRAMES] = { 0 };
                 RGYFrameInfo input = filterframes.front().first;
+                // ptr[0]==nullptr は通常フレームではなく、filter chainをflushするためのmarkerとして扱う。
+                const bool drainFrame = input.ptr[0] == nullptr;
                 {
                     NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
                     auto sts_filter = m_vpFilters[ifilter]->filter(&input, (RGYFrameInfo **)&outInfo, &nOutFrames, streamFilter);
@@ -3499,9 +3987,16 @@ public:
                     m_frameReleaseData.addFrame(frame, cudaEvent);
                 }
                 if (nOutFrames == 0) {
-                    if (drain) {
+                    if (drainFrame) {
+                        // このfilterからflush出力がなければ、同じmarkerを次のfilterへ進めて後段のpendingを確認する。
                         filterframes.front().second++;
                         continue;
+                    }
+                    if (drain || filterframes.size() > 1 || !outputSurfs.empty()) {
+                        // flush中やqueue済みフレームがある場合、遅延filterが入力だけ消費してもchain全体は継続する。
+                        filterframes.pop_front();
+                        filterFrameConsumed = true;
+                        break;
                     }
                     return RGY_ERR_NONE;
                 }
@@ -3520,15 +4015,29 @@ public:
                     }
                     streamFilter = m_streamFilter;
                 }
-                drain = false; //途中でフレームが出てきたら、drain完了していない
+                const auto nextFilter = ifilter + 1;
                 filterframes.pop_front();
+                if (drainFrame) {
+                    // flush markerから実フレームが出た場合でも、同じfilterのflush完了確認を続ける。
+                    filterframes.push_back(std::make_pair(RGYFrameInfo(), ifilter));
+                }
                 //最初に出てきたフレームは先頭に追加する
                 for (int jframe = nOutFrames - 1; jframe >= 0; jframe--) {
-                    filterframes.push_front(std::make_pair(*outInfo[jframe], ifilter + 1));
+                    filterframes.push_front(std::make_pair(*outInfo[jframe], nextFilter));
                 }
             }
             if (m_stopwatch) m_stopwatch->add(0, 1);
-            if (drain) {
+            if (filterFrameConsumed) {
+                // 出力surfaceをまだ取得していないので、そのまま残りのqueued frame / drain markerを処理する。
+                continue;
+            }
+            if (filterframes.front().first.ptr[0] == nullptr) {
+                if (!outputSurfs.empty()) {
+                    // 出力を返した後も、呼び出し元が再度flushして残りのpendingを取りに来る。
+                    queueOutputSurfs();
+                    if (m_stopwatch) m_stopwatch->add(0, 3);
+                    return RGY_ERR_NONE;
+                }
                 return RGY_ERR_MORE_DATA; //最後までdrain = trueなら、drain完了
             }
             struct CUFrameEncAutoDelete {
@@ -3552,7 +4061,7 @@ public:
                                 }
                             } else {
                                 // 出力スレッドが有効でない場合、ここで出力を行う
-                                if (auto err = m_encode->outputThreadFunc(PipelineTaskNVEncode::OutputThreadFuncMode::WaitOneFrame); err != RGY_ERR_NONE) {
+                                if (auto err = m_encode->outputThreadFunc(true); err != RGY_ERR_NONE) {
                                     return err;
                                 }
                             }
@@ -3576,6 +4085,19 @@ public:
 
             } else {
                 frameVppOut = m_workSurfs.getFreeSurf();
+                if (!frameVppOut) {
+                    // 1入力から複数枚出る場合、下流に渡すまで使用中の出力バッファは解放されない。
+                    // 不足分だけ追加し、以降の出力でも再利用する。
+                    const auto& frameInfo = m_vpFilters.back()->GetFilterParam()->frameOut;
+                    NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                    auto buffer = std::make_unique<CUFrameBuf>(frameInfo);
+                    const auto sts = (frameInfo.mem_type == RGY_MEM_TYPE_CPU) ? buffer->allocHost() : buffer->alloc();
+                    if (sts != RGY_ERR_NONE) {
+                        PrintMes(RGY_LOG_ERROR, _T("Failed to allocate work surface for raw output: %s.\n"), get_err_mes(sts));
+                        return sts;
+                    }
+                    frameVppOut = m_workSurfs.addSurface(std::move(buffer));
+                }
             }
             if (m_stopwatch) m_stopwatch->add(0, 2);
 
@@ -3659,6 +4181,14 @@ public:
                     PrintMes(RGY_LOG_ERROR, _T("Failed to record filter finish cuda event.\n"));
                     return err_to_rgy(err);
                 }
+                // 別ストリームへの出力転送が終わるまで、次のフィルター処理による共有バッファの上書きを防ぐ。
+                if (streamLastFilter != streamFilter) {
+                    err = cudaStreamWaitEvent(streamFilter, *cudaEvent, 0);
+                    if (err != cudaSuccess) {
+                        PrintMes(RGY_LOG_ERROR, _T("出力転送後のフィルターストリーム待機を設定できません。\n"));
+                        return err_to_rgy(err);
+                    }
+                }
             }
             if (frame) {
                 //ここでinput frameの参照を m_prevInputFrame で保持するようにして、CUDAによるフレームの処理が完了しているかを確認できるようにする
@@ -3680,10 +4210,23 @@ public:
             if (cudaEventFilterToDownload) {
                 outputSurf->addCUEvent(cudaEventFilterToDownload);
             }
-            m_outQeueue.push_back(std::move(outputSurf));
+            outputSurfs.push_back(std::move(outputSurf));
             encBuffer.release();
             if (m_stopwatch) m_stopwatch->add(0, 3);
+            if (drain) {
+                // Flush may receive several frames from one filter call (for example KFM VFR emits up to 4).
+                // Do not return while real frames are still queued locally, or they will be dropped.
+                const auto drainOutputLimit = std::max<size_t>(1, std::min<size_t>(
+                    4,
+                    std::max<size_t>(1, m_workSurfs.bufCount() / 2)));
+                if (outputSurfs.size() >= drainOutputLimit
+                    && (filterframes.empty() || filterframes.front().first.ptr[0] == nullptr)) {
+                    queueOutputSurfs();
+                    return RGY_ERR_NONE;
+                }
+            }
         }
+        queueOutputSurfs();
         return RGY_ERR_NONE;
     }
 };
@@ -3691,12 +4234,10 @@ public:
 class PipelineTaskOutputRaw : public PipelineTask {
     RGYOutput *m_writer;
     RGYTimecode *m_timecode;
-    rgy_rational<int> m_timebase;
+    rgy_rational<int> m_outputTimebase;
 public:
-    PipelineTaskOutputRaw(NVGPUInfo *dev, RGYOutput *writer, RGYTimecode *timecode,
-                          rgy_rational<int> timebase, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log) :
-        PipelineTask(PipelineTaskType::OUTPUTRAW, dev, outMaxQueueSize, false, threadParam, log),
-        m_writer(writer), m_timecode(timecode), m_timebase(timebase) {
+    PipelineTaskOutputRaw(NVGPUInfo *dev, RGYOutput *writer, RGYTimecode *timecode, rgy_rational<int> outputTimebase, int outMaxQueueSize, RGYParamThread threadParam, std::shared_ptr<RGYLog> log) :
+        PipelineTask(PipelineTaskType::OUTPUTRAW, dev, outMaxQueueSize, false, threadParam, log), m_writer(writer), m_timecode(timecode), m_outputTimebase(outputTimebase) {
     };
     virtual ~PipelineTaskOutputRaw() {
         if (m_writer) {
@@ -3711,10 +4252,14 @@ public:
         if (!frame) {
             return RGY_ERR_MORE_DATA;
         }
-        if (m_timecode) {
-            m_timecode->write(frame->timestamp(), m_timebase);
-        }
         m_inFrames++;
+        if (m_timecode) {
+            auto surf = dynamic_cast<PipelineTaskOutputSurf *>(frame.get());
+            if (surf == nullptr || surf->surf().frame() == nullptr) {
+                return RGY_ERR_INVALID_OPERATION;
+            }
+            m_timecode->write(surf->surf().frame()->timestamp(), m_outputTimebase);
+        }
         m_outQeueue.push_back(std::move(frame));
         return RGY_ERR_NONE;
     }

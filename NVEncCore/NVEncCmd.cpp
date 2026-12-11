@@ -27,6 +27,7 @@
 // ------------------------------------------------------------------------------------------
 
 #include <set>
+#include <cmath>
 #include <sstream>
 #include <numeric>
 #include <iomanip>
@@ -36,6 +37,7 @@
 #include "NVEncCmd.h"
 #include "NVEncFilterAfs.h"
 #include "rgy_osdep.h"
+#include "rgy_filesystem.h"
 #include "rgy_perf_monitor.h"
 #include "rgy_avutil.h"
 
@@ -79,6 +81,12 @@ typedef struct ListData {
     const CX_DESC *list;
     int default_index;
 } ListData;
+
+static void set_nvenc_target_quality(NVEncRCParam& rcPrm, const double quality) {
+    const auto value_int = (int)quality;
+    rcPrm.targetQuality = value_int;
+    rcPrm.targetQualityLSB = (uint8_t)clamp((int)((quality - value_int) * 256.0), 0, 255);
+}
 
 static tstring PrintMultipleListOptions(const TCHAR *option_name, const TCHAR *option_desc, const vector<ListData>& listDatas) {
     tstring str;
@@ -139,7 +147,7 @@ tstring encoder_help() {
         _T("Information Options: \n")
         _T("-h,-? --help                    print help\n")
         _T("-v,--version                    print version info\n")
-        _T("   --check-device               show DeviceId for GPUs available on system\n")
+        _T("   --check-device               show DeviceId and PCI Bus ID for GPUs available on system\n")
         _T("   --check-hw [<int>]           check NVEnc codecs for specified DeviceId\n")
         _T("                                  if unset, will check DeviceId #0\n")
         _T("   --check-features [<int>]     check for NVEnc Features for specified DeviceId\n")
@@ -189,7 +197,7 @@ tstring encoder_help() {
         _T("   --sar <int>:<int>            set Sample  Aspect Ratio\n")
         _T("   --dar <int>:<int>            set Display Aspect Ratio\n")
         _T("\n")
-        _T("   --qvbr <float>               set bitrate for QVBR mode (kbps)\n")
+        _T("   --qvbr <float>               target quality for QVBR mode (0-51, 0-63 for AV1, 0=auto)\n")
         _T("                                  same as \"--vbr 0 --vbr-quality <float>\"\n")
         _T("   --vbr <int>                  set bitrate for VBR mode (kbps)\n")
         _T("   --cbr <int>                  set bitrate for CBR mode (kbps)\n")
@@ -200,22 +208,24 @@ tstring encoder_help() {
         _T("-u,--preset <string>            set encoder preset\n")
         _T("                                  default, performance, quality\n")
         _T("\n")
-        _T("   --vbr-quality <float>        target quality for VBR mode (0-51, 0=auto)\n")
+        _T("   --vbr-quality <float>        target quality for VBR mode (0-51, 0-63 for AV1, 0=auto)\n")
         _T("   --multipass <string>         multipass mode for VBR, CBR mode\n")
         _T("                                  none, 2pass-quarter, 2pass-full\n")
         _T("   --max-bitrate <int>          set Max Bitrate (kbps)\n")
         _T("\n")
-        _T("   --dynamic-rc <int>:<int>,<param1>=<value>[,<param2>=<value>][...]\n")
-        _T("     change the rate control mode within the specified range of output frames\n")
+        _T("   --dynamic-rc <range>,<param1>=<value>[,<param2>=<value>][...]\n")
+        _T("     change the rate control mode within the specified input frame or timestamp range\n")
         _T("    params\n")
+        _T("      start=<int>,end=<int>            inclusive input frame range\n")
+        _T("      start-time=<float>,end-time=<float>  half-open timestamp range in seconds\n")
         _T("      cqp=<int> or <int>:<int>:<int>\n")
         _T("      vbr=<int>\n")
         _T("      vbrhq=<int>\n")
         _T("      cbr=<int>\n")
         _T("      cbrhq=<int>\n")
-        _T("      qvbr=<float>\n")
+        _T("      qvbr=<float> (0-51, 0-63 for AV1, 0=auto)\n")
         _T("      max-bitrate=<int>\n")
-        _T("      vbr-quality=<float>\n")
+        _T("      vbr-quality=<float> (0-51, 0-63 for AV1, 0=auto)\n")
         _T("\n")
         _T("   --qp-init <int> or           set initial QP\n")
         _T("             <int>:<int>:<int>    default: auto\n")
@@ -261,14 +271,15 @@ tstring encoder_help() {
         _T("                                  - disabled\n")
         _T("                                  - each\n")
         _T("                                  - middle\n")
+        _T("                                  - hierarchical (AV1, API 13.1+)\n")
         _T("   --tf-level <int>             set temporal filtering level (0 (default), 4)\n")
         _T("                                  requires bframes >= 4\n")
         _T("   --temporal-layers <int>      set number of temporal layers\n")
         _T("   --direct <string>            [H264] set B Direct mode\n")
         _T("                                  auto(default), none, spatial, temporal\n")
         _T("   --(no-)adapt-transform       [H264] set adaptive transform mode (default=auto)\n")
-        _T("   --hierarchial-p              [H264] enable hierarchial P frames\n")
-        _T("   --hierarchial-b              [H264] enable hierarchial B frames\n"),
+        _T("   --hierarchical-p             [H264] enable hierarchical P frames\n")
+        _T("   --hierarchical-b             [H264] enable hierarchical B frames\n"),
         DEFAUTL_QP_I, DEFAULT_QP_P, DEFAULT_QP_B,
         DEFAULT_AVG_BITRATE / 1000,
         DEFAULT_GOP_LENGTH, (DEFAULT_GOP_LENGTH == 0) ? _T(" (auto)") : _T(""),
@@ -320,42 +331,32 @@ tstring encoder_help() {
     str += gen_cmd_help_common();
     str += _T("\n");
 
-    str += strsprintf(_T("\n")
-        _T("   --vpp-deinterlace <string>   set deinterlace mode / default: none\n")
-        _T("                                  none, bob, adaptive (normal)\n")
-        _T("                                  available only with avhw reader\n"));
-    str += print_list_options(_T("--vpp-gauss <int>"),         list_nppi_gauss,  0);
+    str += _T("\nVPP Options:\n");
+    tstring vppHelp = _T("\n  [deinterlace] Deinterlace\n   --vpp-deinterlace <string> Hardware decoder deinterlacing; requires avhw input. (default: none)\n");
+    vppHelp += rgy_cmd_help_values(list_deinterlace);
+    vppHelp += _T("\n  [denoise] Denoise\n   --vpp-gauss <string> Gaussian smoothing mask. (default: disabled)\n");
+    vppHelp += rgy_cmd_help_values(list_nppi_gauss);
     if (ENABLE_NVVFX) {
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-denoise [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable nvvfx webcam denoise filter.\n")
-            _T("    params\n")
-            _T("      strength=<int>        0 ... conservative (default)\n")
-            _T("                            1 ... aggressive \n"));
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-artifact-reduction [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable nvvfx artifact reduction filter.\n")
-            _T("    params\n")
-            _T("      mode=<int>            0 ... conservative (default)\n")
-            _T("                            1 ... aggressive \n"));
-        str += strsprintf(_T("\n")
-            _T("   --vpp-nvvfx-model-dir <string> set directory which has nxxmfx models.\n"));
+        vppHelp += _T("\n  [denoise] Denoise\n   --vpp-nvvfx-denoise [<param1>=<value>][,<param2>=<value>][...]\n     NVIDIA VFX webcam denoising.\n    params\n");
+        vppHelp += _T("      strength=<float> Denoising strength; 0 is conservative and 1 is aggressive. (default: 0.0)\n");
+        vppHelp += _T("\n  [framerate] Frame rate and interpolation\n   --vpp-nvvfx-framegen [<param1>=<value>][,<param2>=<value>][...]\n     NVIDIA VFX frame generation; requires Ada GPUs or later.\n    params\n");
+        vppHelp += _T("      mode=<string> Frame generation mode. (default: medium)\n");
+        vppHelp += rgy_cmd_help_values(list_vpp_nvvfx_framegen_mode);
+        vppHelp += _T("      multiplier=<int> Output frame-rate multiplier; generates multiplier minus one frames per pair. (default: 2)\n");
+        vppHelp += _T("      autoshotchange=<bool> Automatic shot-change detection. (default: true)\n");
+        vppHelp += _T("\n  [other] Other settings\n   --vpp-nvvfx-model-dir <path> Directory containing NVIDIA VFX models.\n");
     }
     if (ENABLE_NVSDKNGX) {
-        str += strsprintf(_T("\n")
-            _T("   --vpp-ngx-truehdr [<param1>=<value>][,<param2>=<value>][...]\n")
-            _T("     enable ngx truehdr filter.\n")
-            _T("    params\n")
-            _T("      contrast=<int>     the difference between lights and darks (default %d, 0 - 200).\n")
-            _T("      saturation=<int>   color intensity (default %d, 0 - 200).\n")
-            _T("      middlegray=<int>   average brightness (default %d, 10 - 100).\n")
-            _T("      maxluminance=<int> peak brightness in nits (default %d, 400 - 2000).\n"),
+        vppHelp += strsprintf(_T("\n  [color] Color adjustment\n   --vpp-ngx-truehdr [<param1>=<value>][,<param2>=<value>][...]\n     Convert SDR to HDR with NVIDIA NGX.\n    params\n")
+            _T("      contrast=<int> Difference between dark and light areas. (default: %d)\n")
+            _T("      saturation=<int> Color intensity. (default: %d)\n")
+            _T("      middlegray=<int> Average brightness. (default: %d)\n")
+            _T("      maxluminance=<int> Peak brightness in nits. (default: %d)\n"),
             FILTER_DEFAULT_NGX_TRUEHDR_CONTRAST, FILTER_DEFAULT_NGX_TRUEHDR_SATURATION,
             FILTER_DEFAULT_NGX_TRUEHDR_MIDDLE_GRAY, FILTER_DEFAULT_NGX_TRUEHDR_MAX_LUMINANCE);
     }
-
-    str += _T("\n");
-    str += gen_cmd_help_vpp();
+    vppHelp += gen_cmd_help_vpp();
+    str += rgy_cmd_help_vpp_sections(vppHelp);
     str += _T("\n");
     str += strsprintf(_T("")
         _T("   --cuda-schedule <string>     set cuda schedule mode (default: sync).\n")
@@ -581,10 +582,11 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
             pParams->rcParam.targetQualityLSB = -1;
             pParams->rcParam.rc_mode = NV_ENC_PARAMS_RC_QVBR;
         } else if (1 == _stscanf_s(strInput[i], _T("%lf"), &value)) {
-            value = (std::max)(0.0, value);
-            int value_int = (int)value;
-            pParams->rcParam.targetQuality = (uint8_t)clamp(value_int, 0, 51);
-            pParams->rcParam.targetQualityLSB = (uint8_t)clamp((int)((value - value_int) * 256.0), 0, 255);
+            if (value < 0.0) {
+                print_cmd_error_invalid_value(option_name, strInput[i]);
+                return 1;
+            }
+            set_nvenc_target_quality(pParams->rcParam, value);
 
             pParams->rcParam.rc_mode = NV_ENC_PARAMS_RC_QVBR;
         } else {
@@ -600,10 +602,11 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
             pParams->rcParam.targetQuality = 0;
             pParams->rcParam.targetQualityLSB = 0;
         } else if (1 == _stscanf_s(strInput[i], _T("%lf"), &value)) {
-            value = (std::max)(0.0, value);
-            int value_int = (int)value;
-            pParams->rcParam.targetQuality = (uint8_t)clamp(value_int, 0, 51);
-            pParams->rcParam.targetQualityLSB = (uint8_t)clamp((int)((value - value_int) * 256.0), 0, 255);
+            if (value < 0.0) {
+                print_cmd_error_invalid_value(option_name, strInput[i]);
+                return 1;
+            }
+            set_nvenc_target_quality(pParams->rcParam, value);
         } else {
             print_cmd_error_invalid_value(option_name, strInput[i]);
             return 1;
@@ -627,7 +630,9 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
         }
         i++;
         bool rc_mode_defined = false;
-        auto paramList = std::vector<std::string>{ "start", "end", "cqp", "max-bitrate", "vbr-quality", "multipass" };
+        bool frame_range_defined = false;
+        bool time_range_defined = false;
+        auto paramList = std::vector<std::string>{ "start", "end", "start-time", "end-time", "cqp", "max-bitrate", "vbr-quality", "multipass" };
         for (int j = 0; list_nvenc_rc_method_en[j].desc; j++) {
             paramList.push_back(tolowercase(tchar_to_string(list_nvenc_rc_method_en[j].desc)));
         }
@@ -641,6 +646,7 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 if (param_arg == _T("start")) {
                     try {
                         rcPrm.start = std::stoi(param_val);
+                        frame_range_defined = true;
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -650,6 +656,21 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 if (param_arg == _T("end")) {
                     try {
                         rcPrm.end = std::stoi(param_val);
+                        frame_range_defined = true;
+                    } catch (...) {
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        return 1;
+                    }
+                    continue;
+                }
+                if (param_arg == _T("start-time") || param_arg == _T("end-time")) {
+                    try {
+                        const auto value = std::stod(param_val);
+                        if (!std::isfinite(value) || value < 0.0) {
+                            throw std::invalid_argument("time");
+                        }
+                        ((param_arg == _T("start-time")) ? rcPrm.startTime : rcPrm.endTime) = value;
+                        time_range_defined = true;
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -692,10 +713,12 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 }
                 if (param_arg == _T("qvbr")) {
                     try {
-                        auto value = (std::max)(0.0, std::stod(param_val));
-                        int value_int = (int)value;
-                        rcPrm.targetQuality = (uint8_t)clamp(value_int, 0, 51);
-                        rcPrm.targetQualityLSB = (uint8_t)clamp((int)((value - value_int) * 256.0), 0, 255);
+                        auto value = std::stod(param_val);
+                        if (value < 0.0) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        set_nvenc_target_quality(rcPrm, value);
                         rcPrm.avg_bitrate = 0;
                         rcPrm.rc_mode = NV_ENC_PARAMS_RC_VBR;
                         rc_mode_defined = true;
@@ -707,10 +730,12 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                 }
                 if (param_arg == _T("vbr-quality")) {
                     try {
-                        auto value = (std::max)(0.0, std::stod(param_val));
-                        int value_int = (int)value;
-                        rcPrm.targetQuality = (uint8_t)clamp(value_int, 0, 51);
-                        rcPrm.targetQualityLSB = (uint8_t)clamp((int)((value - value_int) * 256.0), 0, 255);
+                        auto value = std::stod(param_val);
+                        if (value < 0.0) {
+                            print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                            return 1;
+                        }
+                        set_nvenc_target_quality(rcPrm, value);
                     } catch (...) {
                         print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
                         return 1;
@@ -722,7 +747,7 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                     if (get_list_value(list_nvenc_multipass_mode, param_val.c_str(), &value)) {
                         pParams->multipass = (NV_ENC_MULTI_PASS)value;
                     } else {
-                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val);
+                        print_cmd_error_invalid_value(tstring(option_name) + _T(" ") + param_arg + _T("="), param_val, list_nvenc_multipass_mode);
                         return 1;
                     }
                     continue;
@@ -737,6 +762,7 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
                     try {
                         rcPrm.start = std::stoi(param_val0);
                         rcPrm.end   = std::stoi(param_val1);
+                        frame_range_defined = true;
                     } catch (...) {
                         print_cmd_error_invalid_value(option_name, param);
                         return 1;
@@ -751,8 +777,16 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
             print_cmd_error_invalid_value(option_name, strInput[i], _T("rate control mode unspecified!"));
             return 1;
         }
-        if (rcPrm.start < 0) {
+        if (frame_range_defined && time_range_defined) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("frame and time ranges cannot be specified together!"));
+            return 1;
+        }
+        if (!time_range_defined && rcPrm.start < 0) {
             print_cmd_error_invalid_value(option_name, strInput[i], _T("start frame ID unspecified!"));
+            return 1;
+        }
+        if (time_range_defined && rcPrm.startTime >= 0.0 && rcPrm.endTime >= 0.0 && rcPrm.startTime > rcPrm.endTime) {
+            print_cmd_error_invalid_value(option_name, strInput[i], _T("start time must be smaller than end time!"));
             return 1;
         }
         if (rcPrm.end > 0 && rcPrm.start > rcPrm.end) {
@@ -942,10 +976,21 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
         }
         return 0;
     }
-    if (IS_OPTION("adapt-transform")) { pParams->h264.adaptTrans = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE; return 0; }
+    if (IS_OPTION("adapt-transform")) {
+        // gen_cmd は値付きで出力するため、値の指定があればそちらを優先する
+        int value = 0;
+        if (i + 1 < nArgNum && strInput[i + 1][0] != _T('-') && get_list_value(list_adapt_transform, strInput[i + 1], &value)) {
+            i++;
+            pParams->h264.adaptTrans = (NV_ENC_H264_ADAPTIVE_TRANSFORM_MODE)value;
+        } else {
+            pParams->h264.adaptTrans = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
+        }
+        return 0;
+    }
     if (IS_OPTION("no-adapt-transform")) { pParams->h264.adaptTrans = NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE; return 0; }
-    if (IS_OPTION("hierarchial-p")) { pParams->h264.hierarchicalPFrames = 1; return 0; }
-    if (IS_OPTION("hierarchial-b")) { pParams->h264.hierarchicalBFrames = 1; return 0; }
+    // hierarchial は綴り誤りだが、従来のコマンドラインが動かなくなるのを避けるため受理を続ける
+    if (IS_OPTION("hierarchical-p") || IS_OPTION("hierarchial-p")) { pParams->h264.hierarchicalPFrames = 1; return 0; }
+    if (IS_OPTION("hierarchical-b") || IS_OPTION("hierarchial-b")) { pParams->h264.hierarchicalBFrames = 1; return 0; }
     if (IS_OPTION("tf-level")) {
         i++;
         int value = 0;
@@ -1323,14 +1368,12 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
     if (IS_OPTION("alpha-channel-mode")) {
         i++;
         int value = 0;
-        if (get_list_value(list_hevc_alpha_channel_mode, strInput[i], &value)) {
-            pParams->alphaChannelMode = value;
-        } else if (1 == _stscanf_s(strInput[i], _T("%d"), &value)) {
-            pParams->alphaChannelMode = value;
-        } else {
-            print_cmd_error_invalid_value(option_name, strInput[i]);
+        // 数値を直接受理するとリスト外の値でgen_cmdが復元できなくなるため、リストの値のみ受理する
+        if (!get_list_value(list_hevc_alpha_channel_mode, strInput[i], &value)) {
+            print_cmd_error_invalid_value(option_name, strInput[i], list_hevc_alpha_channel_mode);
             return 1;
         }
+        pParams->alphaChannelMode = value;
         return 0;
     }
     if (IS_OPTION("split-enc")) {
@@ -1422,7 +1465,7 @@ int parse_one_option(const TCHAR *option_name, const TCHAR* strInput[], int& i, 
     ret = parse_one_ctrl_option(option_name, strInput, i, nArgNum, &pParams->ctrl, argData);
     if (ret >= 0) return ret;
 
-    ret = parse_one_vppnv_option(option_name, strInput, i, nArgNum, &pParams->vppnv, argData, pParams->vpp.resize_algo);
+    ret = parse_one_vppnv_option(option_name, strInput, i, nArgNum, &pParams->vppnv, argData, pParams->vpp.resize_algo, pParams->vpp.resize_fsr1, pParams->vpp.resize_nis, pParams->vpp.resize_bicubic);
     if (ret >= 0) return ret;
 
     ret = parse_one_vpp_option(option_name, strInput, i, nArgNum, &pParams->vpp, argData);
@@ -1485,6 +1528,12 @@ int parse_cmd(InEncodeVideoParam *pParams, int nArgNum, const TCHAR **strInput, 
             return sts;
         }
     }
+
+#if ENABLE_VPP_FILTER_ONNX
+    if (pParams->vpp.onnxListModels) {
+        return handle_vpp_onnx_list_models(&pParams->vpp);
+    }
+#endif // ENABLE_VPP_FILTER_ONNX
 
     return 0;
 }
@@ -1589,7 +1638,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
     #pragma warning(push)
     #pragma warning(disable: 4063) //C4063: case '16' は '_NV_ENC_PARAMS_RC_MODE' の switch の値として正しくありません。
     if (save_disabled_prm) {
-        switch (pParams->rcParam.rc_mode) {
+        switch ((int)pParams->rcParam.rc_mode) {
         case NV_ENC_PARAMS_RC_CBR:
         case NV_ENC_PARAMS_RC_CBR_HQ:
         case NV_ENC_PARAMS_RC_VBR:
@@ -1609,7 +1658,7 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
         cmd << _T(" --vbr-quality ") << std::fixed << std::setprecision(2) << val;
     }
 
-    switch (pParams->rcParam.rc_mode) {
+    switch ((int)pParams->rcParam.rc_mode) {
     case NV_ENC_PARAMS_RC_CBR: {
         cmd << _T(" --cbr ") << pParams->rcParam.avg_bitrate / 1000;
     } break;
@@ -1638,6 +1687,36 @@ tstring gen_cmd(const InEncodeVideoParam *pParams, bool save_disabled_prm, RGYDi
     #pragma warning(pop)
 
     OPT_LST(_T("--multipass"), multipass, list_nvenc_multipass_mode);
+
+    // 動的レート制御は要素ごとに1つの --dynamic-rc として出力する
+    for (const auto& rc : pParams->dynamicRC) {
+        cmd << _T(" --dynamic-rc ");
+        if (rc.startTime >= 0.0 || rc.endTime >= 0.0) {
+            if (rc.startTime >= 0.0) {
+                cmd << _T("start-time=") << rc.startTime;
+            }
+            if (rc.endTime >= 0.0) {
+                if (rc.startTime >= 0.0) cmd << _T(",");
+                cmd << _T("end-time=") << rc.endTime;
+            }
+        } else {
+            cmd << _T("start=") << rc.start;
+            if (rc.end > 0) {
+                cmd << _T(",end=") << rc.end;
+            }
+        }
+        if (rc.rc_mode == NV_ENC_PARAMS_RC_CONSTQP) {
+            cmd << _T(",cqp=") << rc.qp.qpI << _T(":") << rc.qp.qpP << _T(":") << rc.qp.qpB;
+        } else {
+            cmd << _T(",") << tolowercase(tstring(get_chr_from_value(list_nvenc_rc_method_en, rc.rc_mode))) << _T("=") << rc.avg_bitrate / 1000;
+        }
+        if (rc.max_bitrate > 0) {
+            cmd << _T(",max-bitrate=") << rc.max_bitrate / 1000;
+        }
+        if (rc.targetQuality > 0 || rc.targetQualityLSB > 0) {
+            cmd << _T(",vbr-quality=") << std::fixed << std::setprecision(2) << (rc.targetQuality + rc.targetQualityLSB / 256.0f);
+        }
+    }
     if (pParams->rcParam.rc_mode != NV_ENC_PARAMS_RC_CONSTQP || save_disabled_prm) {
         OPT_NUM(_T("--vbv-bufsize"), vbvBufferSize / 1000);
         OPT_NUM(_T("--max-bitrate"), rcParam.max_bitrate / 1000);

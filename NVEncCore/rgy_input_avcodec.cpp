@@ -47,6 +47,36 @@
 
 #if ENABLE_AVSW_READER
 
+static AVPixelFormat get_hwaccel_format(AVCodecContext *codecCtx, const AVPixelFormat *formats) {
+    if (codecCtx->hw_device_ctx == nullptr || formats == nullptr) {
+        return formats ? formats[0] : AV_PIX_FMT_NONE;
+    }
+    const auto *deviceCtx = (const AVHWDeviceContext *)codecCtx->hw_device_ctx->data;
+    for (int i = 0; ; i++) {
+        const auto *config = avcodec_get_hw_config(codecCtx->codec, i);
+        if (config == nullptr) {
+            break;
+        }
+        if (config->device_type == deviceCtx->type
+            && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+            for (const auto *format = formats; *format != AV_PIX_FMT_NONE; format++) {
+                if (*format == config->pix_fmt) {
+                    return *format;
+                }
+            }
+            break;
+        }
+    }
+    // get_formatの候補に含まれるソフトウェア形式を選び、HW形式が使えない場合は復帰する。
+    for (const auto *format = formats; *format != AV_PIX_FMT_NONE; format++) {
+        const auto *desc = av_pix_fmt_desc_get(*format);
+        if (desc == nullptr || !(desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+            return *format;
+        }
+    }
+    return formats[0];
+}
+
 struct pixfmtInfo {
     AVPixelFormat pix_fmt;
     int bit_depth;
@@ -66,6 +96,8 @@ static inline void extend_array_size(VideoFrameData *dataset) {
 
 AVDemuxFormat::AVDemuxFormat() :
     formatCtx(nullptr),
+    programId(-1),
+    pmtVersion(-1),
     analyzeSec(0.0),
     isPipe(false),
     lowLatency(false),
@@ -127,9 +159,16 @@ AVDemuxVideo::AVDemuxVideo() :
     codecDecode(nullptr),
     codecCtxDecode(nullptr),
     frame(nullptr),
+    frameSW(nullptr),
+    hwPixelFormat(AV_PIX_FMT_NONE),
     index(-1),
+    pmtTrackPos(-1),
+    pmtNoSuccessorWarned(false),
+    waitKeyAfterSwitch(false),
+    pmtSwitchDropCount(0),
     streamFirstKeyPts(0),
     beforeSeekStreamFirstKeyPts(0),
+    seekTargetPts(AV_NOPTS_VALUE),
     firstPkt(nullptr),
     streamPtsInvalid(0),
     RFFEstimate(0),
@@ -206,6 +245,12 @@ void AVDemuxVideo::close(RGYLog *log) {
         CLOSE_LOG_DEBUG(_T("Freed video frame.\n"));
         frame = nullptr;
     }
+    if (frameSW) {
+        CLOSE_LOG_DEBUG(_T("Free software video frame...\n"));
+        av_frame_free(&frameSW);
+        CLOSE_LOG_DEBUG(_T("Freed software video frame.\n"));
+        frameSW = nullptr;
+    }
     if (firstPkt) {
         CLOSE_LOG_DEBUG(_T("Free first video packet...\n"));
         av_packet_free(&firstPkt);
@@ -265,7 +310,7 @@ RGYInputAvcodecPrm::RGYInputAvcodecPrm(RGYInputPrm base) :
     AVSyncMode(RGY_AVSYNC_AUTO),
     procSpeedLimit(0),
     seekRatio(0.0f),
-    seekSec(0.0f),
+    seekSec(0.0),
     seekToSec(0.0f),
     logFramePosList(),
     logCopyFrameData(),
@@ -275,6 +320,7 @@ RGYInputAvcodecPrm::RGYInputAvcodecPrm(RGYInputPrm base) :
     queueInfo(nullptr),
     HWDecCodecCsp(nullptr),
     videoDetectPulldown(false),
+    suppressPulldownMutation(false),
     parseHDRmetadata(false),
     hdr10plusMetadataCopy(false),
     doviRpuMetadataCopy(false),
@@ -286,6 +332,7 @@ RGYInputAvcodecPrm::RGYInputAvcodecPrm(RGYInputPrm base) :
     qpTableListRef(nullptr),
     inputOpt(),
     hevcbsf(RGYHEVCBsf::INTERNAL),
+    adaptResolution({ 0, 0 }),
     avswDecoder() {
 
 }
@@ -294,7 +341,12 @@ RGYInputAvcodec::RGYInputAvcodec() :
     m_Demux(),
     m_logFramePosList(),
     m_fpPacketList(),
-    m_hevcMp42AnnexbBuffer() {
+    m_hevcMp42AnnexbBuffer(),
+    m_maxSrcWidth(0),
+    m_maxSrcHeight(0),
+    m_suppressPulldownDetect(false),
+    m_pulldownDetected(false),
+    m_hwaccelActive(false), m_hwFramePassDisabled(false) {
     m_readerName = _T("av" DECODER_NAME "/avsw");
 }
 
@@ -350,6 +402,17 @@ void RGYInputAvcodec::Close() {
     AddMessage(RGY_LOG_DEBUG, _T("Closing...\n"));
     //リソースの解放
     CloseThread();
+    if (m_preview.report) {
+        // --preview-serverの窓をどう読んだかをDEBUGログへ出す。
+        // path: legacy=従来の--seekへ戻した、pending=キーフレーム未決定のまま終了、
+        //       short=開始時刻より前もフィルタへ渡した、long=開始時刻より前をフィルタへ渡さずに捨てた
+        // pre_s/dropped_pre_sは、開始時刻(start)より前に復号した枚数と、そのうち捨てた枚数。
+        const TCHAR *path = !m_preview.enabled ? _T("legacy") : m_preview.keyPts == INT64_MIN ? _T("pending") : m_preview.keepBeforeStart ? _T("short") : _T("long");
+        AddMessage(RGY_LOG_DEBUG, _T("preview window result: path=%s start=%lld key=%lld accepted=%lld limit=%lld pre_s=%lld dropped_pre_s=%lld after_limit=%lld\n"),
+            path, (long long)m_preview.start, (long long)m_preview.keyPts, (long long)m_preview.accepted.load(),
+            (long long)m_preview.limit, (long long)m_preview.beforeStart, (long long)m_preview.droppedBeforeStart, (long long)m_preview.afterLimit);
+        m_preview.report = false;
+    }
     m_Demux.qVideoPkt.close([](AVPacket **pkt) { av_packet_free(pkt); });
     for (uint32_t i = 0; i < m_Demux.qStreamPktL1.size(); i++) {
         av_packet_free(&m_Demux.qStreamPktL1[i]);
@@ -682,6 +745,11 @@ bool RGYInputAvcodec::isSelectedLangTrack(const std::string &lang, const AVStrea
     return rgy_lang_equal(lang, streamLang);
 }
 
+bool RGYInputAvcodec::isNotExcludedLangTrack(const std::string &langs, const AVStream *stream) {
+    const auto langList = split(langs, ",");
+    return std::none_of(langList.begin(), langList.end(), [&](const auto& lang) { return isSelectedLangTrack(lang, stream); });
+}
+
 bool RGYInputAvcodec::isSelectedCodecTrack(const std::string &selectCodec, const AVStream *stream) {
     const auto desc = avcodec_descriptor_get_by_name(selectCodec.c_str());
     if (desc == nullptr) return false;
@@ -813,6 +881,7 @@ RGY_ERR RGYInputAvcodec::getFirstFramePosAndFrameRate(const sTrim *pTrimList, in
     std::vector<int> frameDurationList;
     vector<std::pair<int, int>> durationHistgram;
     bool bPulldown = false;
+    m_pulldownDetected = false;
 
     // m_Demux.qVideoPktに入っているパケットがあれば、まずはそれを解析する
     auto qVideoPktCheckCount = (int)m_Demux.qVideoPkt.size();
@@ -943,6 +1012,7 @@ RGY_ERR RGYInputAvcodec::getFirstFramePosAndFrameRate(const sTrim *pTrimList, in
                 }
             }
             bPulldown = (bDetectpulldown && ((rff_frames + 1/*たまたま切り捨てられることのないように*/) / (double)nFramesToCheck > 0.45));
+            m_pulldownDetected = bPulldown;
 
             //durationのヒストグラムを作成
             std::for_each(frameDurationList.begin(), frameDurationList.end(), [&durationHistgram](const int& duration) {
@@ -1006,7 +1076,11 @@ RGY_ERR RGYInputAvcodec::getFirstFramePosAndFrameRate(const sTrim *pTrimList, in
             //std::accumulateの初期値に"(uint64_t)0"と与えることで、64bitによる計算を実行させ、桁あふれを防ぐ
             //大きすぎるtimebaseの時に必要
             double avgDuration = std::accumulate(frameDurationList.begin(), frameDurationList.end(), (uint64_t)0, [this](const uint64_t sum, const int& duration) { return sum + duration; }) / (double)(frameDurationList.size());
-            if (bPulldown) {
+            // Detection is separate from mutation. bPulldown was set above (line 937) so
+            // downstream diagnostics/logs still see the signal. Only the avgDuration
+            // rewrite is gated — --vpp-ivtc expand=on/auto suppresses it because the
+            // filter needs the real stream fps to drive its cycle auto-resolve.
+            if (bPulldown && !m_suppressPulldownDetect) {
                 avgDuration *= 1.25;
             }
             double avgFps = m_Demux.video.stream->time_base.den / (double)(avgDuration * m_Demux.video.stream->time_base.num);
@@ -1671,6 +1745,20 @@ RGY_ERR RGYInputAvcodec::initFormatCtx(const TCHAR *strFileName, const RGYInputA
 RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, const RGYInputPrm *prm) {
     const RGYInputAvcodecPrm *input_prm = dynamic_cast<const RGYInputAvcodecPrm*>(prm);
 
+    configurePreviewWindow(input_prm->readVideo ? inputInfo->frames : 0);
+    // --preview-serverの窓(RGYPreviewWindow)は、次の場合には使わず、従来の--seekの動作にする。
+    // - --timestamp-passthroughがない場合: 出力の時刻は、CheckPTSの補正で原点が変わるため、
+    //   入力の絶対時刻で表した窓の開始時刻やViewerの出力開始時刻と比べられない。
+    // - --trimや割合指定の--seekを明示した場合: フレーム番号や割合で指定した範囲の意味を変えない。
+    if (!input_prm->readVideo || !input_prm->timestampPassThrough || input_prm->nTrimCount > 0 || input_prm->seekRatio > 0.0f) m_preview.enabled = false;
+    if (!input_prm->readVideo) m_preview.report = false;
+    m_previewSeekPackets.clear();
+
+    // Propagate the "detect but do not rewrite avgDuration" flag into the class
+    // member before getFirstFramePosAndFrameRate runs. Consumed at rgy_input_avcodec.cpp
+    // bPulldown-mutation site. Set by --vpp-ivtc expand=on/auto.
+    m_suppressPulldownDetect = input_prm->suppressPulldownMutation;
+
     if (input_prm->readVideo) {
         if (inputInfo->type != RGY_INPUT_FMT_AVANY) {
             m_readerName = (inputInfo->type != RGY_INPUT_FMT_AVSW) ? _T("av" DECODER_NAME) : _T("avsw");
@@ -1678,12 +1766,15 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
     } else {
         m_readerName = _T("avsw");
     }
-    m_seek = std::pair<float, float>(0.0f, 0.0f);
+    m_seek = std::pair<double, double>(0.0, 0.0);
     m_Demux.video.readVideo = input_prm->readVideo;
     m_Demux.video.hevcbsf = input_prm->hevcbsf;
     m_Demux.thread.queueInfo = input_prm->queueInfo;
     if (input_prm->readVideo) {
         m_inputVideoInfo = *inputInfo;
+        // 窓では、--framesの枚数を開始時刻以降の入力フレームで数える(RGYInput::checkPreviewWindow)。
+        // 従来の--trimへの置き換えはseek位置から数えるので、ここでは使わない。
+        if (m_preview.enabled) m_inputVideoInfo.frames = 0;
     } else {
         m_inputVideoInfo = VideoInfo();
     }
@@ -1706,7 +1797,7 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
         }
         if (input_prm->ppAudioSelect[i]->encCodec.length() > 0
             && !avcodecIsCopy(input_prm->ppAudioSelect[i]->encCodec)) {
-            audioLog += strsprintf(_T("bitrate %d"), encbitrate_to_string(input_prm->ppAudioSelect[i]->encBitrate).c_str());
+            audioLog += strsprintf(_T("bitrate %s"), encbitrate_to_string(input_prm->ppAudioSelect[i]->encBitrate).c_str());
         }
         if (input_prm->ppAudioSelect[i]->extractFilename.length() > 0) {
             audioLog += tstring(_T("filename \"")) + input_prm->ppAudioSelect[i]->extractFilename + tstring(_T("\""));
@@ -1852,6 +1943,9 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                 for (int i = 0; !useStream && i < input_prm->nSubtitleSelectCount; i++) {
                     if ((input_prm->ppSubtitleSelect[i]->trackID == 0 && input_prm->ppSubtitleSelect[i]->encCodec.length() > 0) //特に指定なし = 全指定かどうか
                         || (input_prm->ppSubtitleSelect[i]->trackID == TRACK_SELECT_BY_LANG && isSelectedLangTrack(input_prm->ppSubtitleSelect[i]->lang, srcStream))
+                        || (input_prm->ppSubtitleSelect[i]->trackID == TRACK_SELECT_BY_LANG_EXCLUDE && isNotExcludedLangTrack(input_prm->ppSubtitleSelect[i]->lang, srcStream))
+                        || (input_prm->ppSubtitleSelect[i]->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE
+                            && std::find(input_prm->ppSubtitleSelect[i]->excludeTrackIDs.begin(), input_prm->ppSubtitleSelect[i]->excludeTrackIDs.end(), iTrack - m_Demux.format.audioTracks + 1) == input_prm->ppSubtitleSelect[i]->excludeTrackIDs.end())
                         || (input_prm->ppSubtitleSelect[i]->trackID == TRACK_SELECT_BY_CODEC && isSelectedCodecTrack(input_prm->ppSubtitleSelect[i]->selectCodec, srcStream))
                         || input_prm->ppSubtitleSelect[i]->trackID - 1 == (iTrack - m_Demux.format.audioTracks)) {
                         useStream = true;
@@ -1862,6 +1956,9 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                 for (int i = 0; !useStream && i < input_prm->nDataSelectCount; i++) {
                     if ((input_prm->ppDataSelect[i]->trackID == 0 && input_prm->ppDataSelect[i]->encCodec.length() > 0) //特に指定なし = 全指定かどうか
                         || (input_prm->ppDataSelect[i]->trackID == TRACK_SELECT_BY_LANG && isSelectedLangTrack(input_prm->ppDataSelect[i]->lang, srcStream))
+                        || (input_prm->ppDataSelect[i]->trackID == TRACK_SELECT_BY_LANG_EXCLUDE && isNotExcludedLangTrack(input_prm->ppDataSelect[i]->lang, srcStream))
+                        || (input_prm->ppDataSelect[i]->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE
+                            && std::find(input_prm->ppDataSelect[i]->excludeTrackIDs.begin(), input_prm->ppDataSelect[i]->excludeTrackIDs.end(), iTrack - m_Demux.format.audioTracks - m_Demux.format.subtitleTracks + 1) == input_prm->ppDataSelect[i]->excludeTrackIDs.end())
                         || (input_prm->ppDataSelect[i]->trackID == TRACK_SELECT_BY_CODEC && isSelectedCodecTrack(input_prm->ppDataSelect[i]->selectCodec, srcStream))
                         || input_prm->ppDataSelect[i]->trackID - 1 == (iTrack - m_Demux.format.audioTracks - m_Demux.format.subtitleTracks)) {
                         useStream = true;
@@ -1871,6 +1968,9 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                 //音声の場合
                 for (int i = 0; !useStream && i < input_prm->nAudioSelectCount; i++) {
                     if ((input_prm->ppAudioSelect[i]->trackID == TRACK_SELECT_BY_LANG && isSelectedLangTrack(input_prm->ppAudioSelect[i]->lang, srcStream))
+                        || (input_prm->ppAudioSelect[i]->trackID == TRACK_SELECT_BY_LANG_EXCLUDE && isNotExcludedLangTrack(input_prm->ppAudioSelect[i]->lang, srcStream))
+                        || (input_prm->ppAudioSelect[i]->trackID == TRACK_SELECT_BY_TRACK_EXCLUDE
+                            && std::find(input_prm->ppAudioSelect[i]->excludeTrackIDs.begin(), input_prm->ppAudioSelect[i]->excludeTrackIDs.end(), iTrack + 1) == input_prm->ppAudioSelect[i]->excludeTrackIDs.end())
                         || (input_prm->ppAudioSelect[i]->trackID == TRACK_SELECT_BY_CODEC && isSelectedCodecTrack(input_prm->ppAudioSelect[i]->selectCodec, srcStream))
                         || (input_prm->ppAudioSelect[i]->trackID - 1 == (iTrack))) {
                         useStream = true;
@@ -1953,6 +2053,14 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
         }
     }
 
+    //merge_pmt_versionsが明示指定されている場合、PMT変更追従は行わない (ユーザー指定を尊重する)
+    const bool mergePmtVersions = std::any_of(input_prm->inputOpt.begin(), input_prm->inputOpt.end(),
+        [](const auto& opt) { return tchar_to_string(opt.first) == "merge_pmt_versions" && tchar_to_string(opt.second) != "0"; });
+    const auto pmtFollowErr = initPmtFollow(mergePmtVersions);
+    if (pmtFollowErr != RGY_ERR_NONE) {
+        return pmtFollowErr;
+    }
+
     if (input_prm->readChapter) {
         m_Demux.chapter = make_vector((const AVChapter **)m_Demux.format.formatCtx->chapters, m_Demux.format.formatCtx->nb_chapters);
     }
@@ -2011,12 +2119,6 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
             AddMessage((m_inputVideoInfo.type == RGY_INPUT_FMT_AVHW) ? RGY_LOG_WARN : RGY_LOG_INFO, _T("--dhdr10-info copy is only supported with sw deocde in %s, switching to --avsw.\n"), _T(ENCODER_NAME));
             m_inputVideoInfo.type = RGY_INPUT_FMT_AVSW;
         }
-#if ENCODER_NVENC && (defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64__) || defined(__ARM_ARCH))
-        //armではhwデコーダを使用すると現状エラー終了するため、--avhwの指定がないときはavswを使用する
-        if (m_inputVideoInfo.type != RGY_INPUT_FMT_AVHW) {
-            m_inputVideoInfo.type = RGY_INPUT_FMT_AVSW;
-        }
-#endif
         m_Demux.video.HWDecodeDeviceId.clear();
         if (input_prm->tcfileIn.length() > 0) {
             if (input_prm->seekSec > 0.0f) {
@@ -2031,6 +2133,16 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                 AddMessage(RGY_LOG_INFO, _T("Using avsw reader as --tcfile-in is used.\n"));
             }
         }
+#if ENCODER_VCEENC
+        // 一部のAMD世代では、AMFのMPEG-2 HWデコーダがfield-pictureを含むストリームで
+        // 入力を受理し続けながら出力を停止する。入力方式が自動の場合はAVSWを選び、
+        // 明示的な--avhw指定はそのまま尊重する。
+        if (m_inputVideoInfo.type == RGY_INPUT_FMT_AVANY
+            && m_Demux.video.stream->codecpar->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
+            AddMessage(RGY_LOG_INFO, _T("MPEG-2 input defaults to software decoding in VCEEnc; use --avhw to force hardware decoding.\n"));
+            m_inputVideoInfo.type = RGY_INPUT_FMT_AVSW;
+        }
+#endif
         if (m_inputVideoInfo.type != RGY_INPUT_FMT_AVSW) {
             for (const auto& devCodecCsp : *input_prm->HWDecCodecCsp) {
                 //VC-1では、pixelFormatがAV_PIX_FMT_NONEとなっている場合があるので、その場合は試しにAV_PIX_FMT_YUV420Pとして処理してみる
@@ -2170,23 +2282,70 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                 seek_sec = seek_start_sec + (duration_fin_sec - seek_start_sec) * input_prm->seekRatio;
             }
             const auto seek_time = av_rescale_q(1, av_d2q(seek_sec, 1<<24), m_Demux.video.stream->time_base);
-            int seek_ret = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, firstpkt->pts + seek_time, 0);
+            // 基準は最初のキーフレームのpts (firstpktはヘッダ取得のために読んだパケットの後続である場合がある)
+            const auto seek_target = m_Demux.video.streamFirstKeyPts + seek_time;
+            if (m_preview.enabled) {
+                // 窓の開始時刻はseekの目標時刻。開始時刻以前で最後のキーフレームを探して、そこへ移動する。
+                m_preview.start = seek_target;
+                m_preview.timebase = to_rgy(m_Demux.video.stream->time_base);
+                const auto previewSeek = seekPreviewWindow(m_Demux.video.streamFirstKeyPts, seek_target);
+                if (previewSeek == RGY_ERR_MORE_DATA) {
+                    // キーフレームが見つからなかった場合だけ、従来の--seekへ戻す。
+                    // --framesの枚数も、従来どおりseek位置からの--trimで数える形に戻す。
+                    m_preview.enabled = false;
+                    m_preview.keepBeforeStart = false;
+                    m_preview.start = m_preview.keyPts = INT64_MIN;
+                    m_preview.timebase = {};
+                    m_previewSeekPackets.clear();
+                    m_inputVideoInfo.frames = inputInfo->frames;
+                } else if (previewSeek != RGY_ERR_NONE) {
+                    return previewSeek;
+                }
+            }
+            if (!m_preview.enabled) {
+            // mpegtsやmp4などはdtsでシークするため(mpegtsではキーフレームかどうかも考慮されない)、
+            // 目標時刻に直接シークすると目標のキーフレームを飛ばして次のキーフレームから開始してしまう。
+            // そこで、デコード遅延(pts-dts)より十分手前にシークし、目標時刻以降の最初のキーフレームまではgetSampleで読み捨てる。
+            static const double SEEK_MARGIN_SEC = 3.0;
+            const auto seek_margin = av_rescale_q(1, av_d2q(SEEK_MARGIN_SEC, 1<<24), m_Demux.video.stream->time_base);
+            const auto seek_pos = std::max(m_Demux.video.streamFirstKeyPts, seek_target - seek_margin);
+            int seek_ret = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, seek_pos, AVSEEK_FLAG_BACKWARD);
             if (0 > seek_ret) {
-                seek_ret = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, firstpkt->pts + seek_time, AVSEEK_FLAG_ANY);
+                seek_ret = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, seek_pos, 0);
+            }
+            if (0 > seek_ret) {
+                seek_ret = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, seek_pos, AVSEEK_FLAG_ANY);
             }
             if (0 > seek_ret) {
                 AddMessage(RGY_LOG_ERROR, _T("failed to seek %s.\n"), print_time(seek_sec).c_str());
                 return RGY_ERR_UNKNOWN;
+            }
             }
             AddMessage(RGY_LOG_DEBUG, _T("set seek %s.\n"), print_time(seek_sec).c_str());
             // ヘッダがextradataから取得できないとき実パケットから取得する場合があり、このときはqueueにデータがあるので、これを破棄する
             m_Demux.qVideoPkt.clear();
             //seekのために行ったgetSampleの結果は破棄する
             m_Demux.frames.clear();
-            m_seek.first = (float)seek_sec;
+            m_seek.first = seek_sec;
             m_Demux.video.gotFirstKeyframe = false;
+            // 窓では、開始時刻より前のフレームの扱いをcheckPreviewWindowで決めるので、ここでは捨てない。
+            m_Demux.video.seekTargetPts = m_preview.enabled ? AV_NOPTS_VALUE : seek_target;
             m_Demux.video.beforeSeekStreamFirstKeyPts = m_Demux.video.streamFirstKeyPts;
             m_Demux.video.streamFirstKeyPts = 0;
+        }
+
+        if (m_preview.enabled && m_preview.start == AV_NOPTS_VALUE) {
+            // --seekなしで先頭から読む窓。最初のキーフレームを開始時刻とし、そこから復号する。
+            m_preview.start = m_Demux.video.streamFirstKeyPts;
+            m_preview.keyPts = m_preview.start;
+            m_preview.keepBeforeStart = true;
+            m_preview.timebase = to_rgy(m_Demux.video.stream->time_base);
+        }
+
+        // getFirstFramePosAndFrameRateで読み込んだ音声等のパケットもseektoで判定されるよう、ここで設定しておく
+        m_seek.second = input_prm->seekToSec;
+        if (input_prm->seekToSec > 0.0f) {
+            AddMessage(RGY_LOG_DEBUG, _T("set seekto %s.\n"), print_time(input_prm->seekToSec).c_str());
         }
 
         //parserはseek後に初期化すること
@@ -2223,6 +2382,8 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
             && m_Demux.video.leadingFrames > 0
             && m_Demux.video.firstKeyIsFirstPkt
             && m_seek.first <= 0.0f
+            // SYNC-DECISION: not applied in upstream's new --preview-server windows, which start at an arbitrary keyframe.
+            && !m_preview.enabled
             && m_Demux.video.leadingMinPts != AV_NOPTS_VALUE
             && m_Demux.video.leadingMinPts < m_Demux.video.streamFirstKeyPts) {
             AddMessage(RGY_LOG_INFO, _T("keep %d open-GOP leading frame(s): first pts %lld (%s), keyframe pts %lld.\n"),
@@ -2235,10 +2396,17 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
             m_Demux.video.leadingFramesKept = true;
         }
 
-        if (m_inputVideoInfo.frames > 0) {
+        if (m_preview.enabled) {
+            // 窓の枚数はcheckPreviewWindowで数えるので、--framesを--trimへ置き換えない。
+            m_trimParam.list.clear();
+        } else if (m_inputVideoInfo.frames > 0) {
             // avsw/avhwでは、--framesは--trimに置き換えて実現する
+            if (input_prm->nTrimCount > 0 && input_prm->pTrimList == nullptr) {
+                AddMessage(RGY_LOG_ERROR, _T("trim list is not initialized.\n"));
+                return RGY_ERR_INVALID_PARAM;
+            }
             for (int itrim = 0; itrim < input_prm->nTrimCount; itrim++) {
-                const auto& t = m_trimParam.list[itrim];
+                const auto& t = input_prm->pTrimList[itrim];
                 if (t.start < m_inputVideoInfo.frames) {
                     m_trimParam.list.push_back({ t.start, std::min(t.fin, m_inputVideoInfo.frames - 1) });
                 }
@@ -2251,7 +2419,8 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
         }
         //キーフレームに到達するまでQSVではフレームが出てこない
         //そのぶんのずれを記録しておき、Trim値などに補正をかける
-        if (m_trimParam.offset) {
+        if (m_trimParam.offset && !m_preview.enabled) {
+            const bool trimSpecified = m_trimParam.list.size() > 0;
             for (int i = (int)m_trimParam.list.size() - 1; i >= 0; i--) {
                 if (m_trimParam.list[i].fin - m_trimParam.offset < 0) {
                     m_trimParam.list.erase(m_trimParam.list.begin() + i);
@@ -2262,17 +2431,18 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
                     }
                 }
             }
+            //指定された範囲がすべてデコードできないフレーム(最初のキーフレームより前)だった場合、
+            //下のダミーの全域指定で全フレームをエンコードしてしまわないよう、エラーとする
+            if (trimSpecified && m_trimParam.list.size() == 0) {
+                AddMessage(RGY_LOG_ERROR, _T("all frames in the trim range are before the first keyframe and cannot be decoded (offset %d).\n"), m_trimParam.offset);
+                return RGY_ERR_INVALID_PARAM;
+            }
             //ずれが存在し、範囲指定がない場合はダミーの全域指定を追加する
             //これにより、自動的に音声側との同期がとれるようになる
             if (m_trimParam.list.size() == 0) {
                 m_trimParam.list.push_back({ 0, TRIM_MAX });
             }
             AddMessage(RGY_LOG_DEBUG, _T("adjust trim by offset %d.\n"), m_trimParam.offset);
-        }
-
-        m_seek.second = input_prm->seekToSec;
-        if (input_prm->seekToSec > 0.0f) {
-            AddMessage(RGY_LOG_DEBUG, _T("set seekto %s.\n"), print_time(input_prm->seekSec).c_str());
         }
 
         m_Demux.video.simdCsp = input_prm->simdCsp;
@@ -2309,6 +2479,26 @@ RGY_ERR RGYInputAvcodec::Init(const TCHAR *strFileName, VideoInfo *inputInfo, co
         //情報を格納
         m_inputVideoInfo.srcWidth    = m_Demux.video.stream->codecpar->width;
         m_inputVideoInfo.srcHeight   = m_Demux.video.stream->codecpar->height;
+        // avcodec readerは--avswだけでなく、--avhwへ圧縮パケットを供給する経路でも使われる。
+        // ここではヘッダ解析後の実際の初期解像度を基準に、入力中に許可する物理上限を固定する。
+        // m_inputVideoInfo.srcWidth/Heightはフレームごとに変化する現在の論理解像度、m_maxSrcWidth/Heightは
+        // pipelineが先行確保したサーフェスと一致させる不変の上限で、両者を兼用してはいけない。
+        // 初期値より小さい指定は処理開始前に失敗させる。pipeline側でも同じ検査を行うのは、
+        // avcodec以外のreaderも共通パラメータを通るため。未指定時は初期解像度を上限とし、従来のメモリ使用量を保つ。
+        if (input_prm->adaptResolution.first > 0 && input_prm->adaptResolution.second > 0) {
+            if (input_prm->adaptResolution.first < m_inputVideoInfo.srcWidth
+                || input_prm->adaptResolution.second < m_inputVideoInfo.srcHeight) {
+                AddMessage(RGY_LOG_ERROR, _T("--adapt-resolution %dx%d is smaller than the initial input resolution %dx%d.\n"),
+                    input_prm->adaptResolution.first, input_prm->adaptResolution.second,
+                    m_inputVideoInfo.srcWidth, m_inputVideoInfo.srcHeight);
+                return RGY_ERR_INVALID_PARAM;
+            }
+            m_maxSrcWidth = input_prm->adaptResolution.first;
+            m_maxSrcHeight = input_prm->adaptResolution.second;
+        } else {
+            m_maxSrcWidth = m_inputVideoInfo.srcWidth;
+            m_maxSrcHeight = m_inputVideoInfo.srcHeight;
+        }
         m_inputVideoInfo.sar[0]      = (bAspectRatioUnknown) ? 0 : m_Demux.video.stream->codecpar->sample_aspect_ratio.num;
         m_inputVideoInfo.sar[1]      = (bAspectRatioUnknown) ? 0 : m_Demux.video.stream->codecpar->sample_aspect_ratio.den;
         m_inputVideoInfo.frames      = 0;
@@ -2490,10 +2680,13 @@ const pixfmtInfo *RGYInputAvcodec::getPixfmtInfo(const AVPixelFormat pix_fmt) {
     return pixfmtData;
 }
 
-RGY_ERR RGYInputAvcodec::initSWVideoDecoder(const tstring& avswDecoder) {
+RGY_ERR RGYInputAvcodec::initSWVideoDecoder(const tstring& avswDecoder, AVBufferRef *hwdevice, AVHWDeviceType hwdeviceType, int extraHWFrames) {
     m_inputVideoInfo.codec = RGY_CODEC_UNKNOWN; //hwデコードをオフにする
     const bool disableHWDecode = !m_Demux.video.HWDecodeDeviceId.empty();
     m_Demux.video.HWDecodeDeviceId.clear();
+    m_hwaccelActive = false;
+    m_hwFramePassDisabled = false;
+    m_Demux.video.hwPixelFormat = AV_PIX_FMT_NONE;
 
     //close bitstreamfilter
     //if (m_Demux.video.bsfcCtx) {
@@ -2542,8 +2735,32 @@ RGY_ERR RGYInputAvcodec::initSWVideoDecoder(const tstring& avswDecoder) {
         AddMessage(RGY_LOG_ERROR, _T("failed to set codec param to context for decoder: %s.\n"), qsv_av_err2str(ret).c_str());
         return RGY_ERR_UNKNOWN;
     }
+    if (hwdevice != nullptr && hwdeviceType != AV_HWDEVICE_TYPE_NONE) {
+        for (int i = 0; ; i++) {
+            const auto *config = avcodec_get_hw_config(m_Demux.video.codecDecode, i);
+            if (config == nullptr) {
+                break;
+            }
+            if (config->device_type == hwdeviceType
+                && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                m_Demux.video.codecCtxDecode->hw_device_ctx = av_buffer_ref(hwdevice);
+                if (m_Demux.video.codecCtxDecode->hw_device_ctx == nullptr) {
+                    AddMessage(RGY_LOG_ERROR, _T("Failed to reference hardware decode device.\n"));
+                    return RGY_ERR_NULL_PTR;
+                }
+                m_Demux.video.codecCtxDecode->get_format = get_hwaccel_format;
+                m_Demux.video.codecCtxDecode->extra_hw_frames = extraHWFrames;
+                m_Demux.video.hwPixelFormat = config->pix_fmt;
+                m_hwaccelActive = true;
+                AddMessage(RGY_LOG_DEBUG, _T("Using FFmpeg hwaccel %s with pixel format %s.\n"),
+                    char_to_tstring(av_hwdevice_get_type_name(hwdeviceType)).c_str(),
+                    char_to_tstring(av_get_pix_fmt_name(config->pix_fmt)).c_str());
+                break;
+            }
+        }
+    }
     cpu_info_t cpu_info;
-    if (get_cpu_info(&cpu_info)) {
+    if (get_cpu_info(&cpu_info) && !m_hwaccelActive) {
         AVDictionary *pDict = nullptr;
         av_dict_set_int(&pDict, "threads", std::min(cpu_info.logical_cores, 16), 0);
         if (0 > (ret = av_opt_set_dict(m_Demux.video.codecCtxDecode, &pDict))) {
@@ -2572,7 +2789,17 @@ RGY_ERR RGYInputAvcodec::initSWVideoDecoder(const tstring& avswDecoder) {
         AddMessage(RGY_LOG_ERROR, _T("Failed to open decoder for %s: %s\n"), char_to_tstring(avcodec_get_name(m_Demux.video.stream->codecpar->codec_id)).c_str(), qsv_av_err2str(ret).c_str());
         return RGY_ERR_UNSUPPORTED;
     }
-    const auto pixCspConv = csp_avpixfmt_to_rgy(m_Demux.video.codecCtxDecode->pix_fmt);
+    auto decoderOutputFormat = m_Demux.video.codecCtxDecode->pix_fmt;
+    if (m_hwaccelActive) {
+        if (m_Demux.video.codecCtxDecode->hw_frames_ctx != nullptr) {
+            const auto *framesCtx = (const AVHWFramesContext *)m_Demux.video.codecCtxDecode->hw_frames_ctx->data;
+            decoderOutputFormat = framesCtx->sw_format;
+        } else if (m_Demux.video.stream->codecpar->format != AV_PIX_FMT_NONE
+            && m_Demux.video.stream->codecpar->format != m_Demux.video.hwPixelFormat) {
+            decoderOutputFormat = (AVPixelFormat)m_Demux.video.stream->codecpar->format;
+        }
+    }
+    const auto pixCspConv = csp_avpixfmt_to_rgy(decoderOutputFormat);
     if (pixCspConv == RGY_CSP_NA) {
         AddMessage(RGY_LOG_ERROR, _T("invalid color format: %s\n"),
             char_to_tstring(av_get_pix_fmt_name(m_Demux.video.codecCtxDecode->pix_fmt)).c_str());
@@ -2619,7 +2846,19 @@ RGY_ERR RGYInputAvcodec::initSWVideoDecoder(const tstring& avswDecoder) {
         AddMessage(RGY_LOG_ERROR, _T("Failed to allocate frame for decoder.\n"));
         return RGY_ERR_NULL_PTR;
     }
+    if (m_hwaccelActive && nullptr == (m_Demux.video.frameSW = av_frame_alloc())) {
+        AddMessage(RGY_LOG_ERROR, _T("Failed to allocate software frame for hardware decoder output.\n"));
+        return RGY_ERR_NULL_PTR;
+    }
     m_readerName = _T("avsw");
+    if (m_hwaccelActive) {
+        if (hwdeviceType == AV_HWDEVICE_TYPE_VAAPI) {
+            m_readerName = _T("avhw (VA-API)");
+        } else {
+            const auto *typeName = av_hwdevice_get_type_name(hwdeviceType);
+            m_readerName = strsprintf(_T("avhw (%s)"), char_to_tstring(typeName ? typeName : "hwaccel").c_str());
+        }
+    }
     if (disableHWDecode) {
         setInputInfo(); // 表示を切り替え
     }
@@ -2694,10 +2933,15 @@ bool RGYInputAvcodec::checkTimeSeekTo(int64_t pts, rgy_rational<int> timebase, f
         || !m_Demux.video.gotFirstKeyframe) {
         return true;
     }
-    const float pts_sec = pts * timebase.qfloat();
     const AVRational vid_pkt_timebase = (m_Demux.video.stream) ? m_Demux.video.stream->time_base : av_inv_q(m_Demux.video.nAvgFramerate);
-    const float vid_first_pts_sec = m_Demux.video.beforeSeekStreamFirstKeyPts * vid_pkt_timebase.num / (float)vid_pkt_timebase.den;
-    return (pts_sec - vid_first_pts_sec) < m_seek.second + marginSec;
+    // seektoは動画の先頭(最初のキーフレーム)からの時刻、--seekしていない場合はstreamFirstKeyPtsが先頭
+    const int64_t vid_first_pts = (m_seek.first > 0.0f) ? m_Demux.video.beforeSeekStreamFirstKeyPts : m_Demux.video.streamFirstKeyPts;
+    // 映像の粗いtimebaseへ丸めると、25fpsのAVIではseekto=0.09が0.08秒になり、終端前のフレームまで落ちる。
+    // 終了時刻はdoubleで保持し、終端ちょうどのフレームを含めないよう各時刻をマイクロ秒の整数に揃える。
+    const int64_t seekto_pts = av_rescale_q(vid_first_pts, vid_pkt_timebase, AV_TIME_BASE_Q)
+        + av_rescale_q(1, av_d2q(m_seek.second, 1<<24), AV_TIME_BASE_Q)
+        + av_rescale_q(1, av_d2q(marginSec, 1<<24), AV_TIME_BASE_Q);
+    return av_rescale_q(pts, AVRational{ timebase.n(), timebase.d() }, AV_TIME_BASE_Q) < seekto_pts;
 }
 
 bool RGYInputAvcodec::checkTimeSeekTo(int64_t pts, AVRational timebase, float marginSec) {
@@ -2873,9 +3117,12 @@ bool RGYInputAvcodec::checkStreamPacketToAdd(AVPacket *pkt, AVDemuxStream *strea
                 stream->trimOffset += std::max<int64_t>(0, vid0_start - vid0_first);
             } else {
                 assert(frame_trim_block_index > 0);
-                const int last_valid_vid_frame = m_trimParam.list[frame_trim_block_index-1].start;
+                const int last_valid_vid_frame = clamp(m_trimParam.list[frame_trim_block_index-1].fin, 0, m_Demux.frames.frameNum() - 1 + lead);
                 assert(last_valid_vid_frame >= 0);
-                const int64_t vid0_fin = convertTimebaseVidToStream(outFramePts(last_valid_vid_frame), stream);
+                const auto vid0Idx = last_valid_vid_frame - lead; // < 0: a kept leading frame
+                const int64_t vid0_end = (vid0Idx < 0) ? outFramePts(last_valid_vid_frame + 1)
+                    : m_Demux.frames.list(vid0Idx).pts + m_Demux.frames.list(vid0Idx).duration;
+                const int64_t vid0_fin = convertTimebaseVidToStream(vid0_end, stream);
                 const int64_t vid1_start = convertTimebaseVidToStream(vidCurPts, stream);
                 const int64_t vid_start = (frame_is_in_range.first) ? vid1_start : vid2_start;
                 if (vid_start - vid0_fin > aud1_start - stream->aud0_fin) {
@@ -2894,7 +3141,352 @@ bool RGYInputAvcodec::checkStreamPacketToAdd(AVPacket *pkt, AVDemuxStream *strea
     return result;
 }
 
+//追従対象program内で、codec_typeが一致するnth番目のstream indexを返す (見つからなければ-1)
+//initPmtFollow()が記録したpmtTrackPos(=nth)を、いまのPMTでのstream indexに引き直すための関数。
+//PMT変更でPIDもstream indexも変わるため、program内の序数だけが切替前後をつなぐ手がかりになる
+int RGYInputAvcodec::findStreamInProgram(const AVProgram *prog, AVMediaType type, int nth) const {
+    if (prog == nullptr || nth < 0 || m_Demux.format.formatCtx == nullptr) {
+        return -1;
+    }
+    int count = 0;
+    for (uint32_t i = 0; i < prog->nb_stream_indexes; i++) {
+        const uint32_t streamIndex = prog->stream_index[i];
+        if (streamIndex >= m_Demux.format.formatCtx->nb_streams) {
+            continue;
+        }
+        const auto *stream = m_Demux.format.formatCtx->streams[streamIndex];
+        if (stream != nullptr && stream->codecpar != nullptr && stream->codecpar->codec_type == type) {
+            if (count == nth) {
+                return static_cast<int>(streamIndex);
+            }
+            count++;
+        }
+    }
+    return -1;
+}
+
+//追従対象のAVProgramを返す (追従しない場合や見つからない場合はnullptr)
+const AVProgram *RGYInputAvcodec::getFollowProgram() const {
+    if (m_Demux.format.programId < 0 || m_Demux.format.formatCtx == nullptr) {
+        return nullptr;
+    }
+    for (uint32_t i = 0; i < m_Demux.format.formatCtx->nb_programs; i++) {
+        const auto *program = m_Demux.format.formatCtx->programs[i];
+        if (program != nullptr && program->id == m_Demux.format.programId) {
+            return program;
+        }
+    }
+    return nullptr;
+}
+
+//PMT変更追従の初期化。オープン直後に一度だけ呼ぶ
+//
+//【何をするか】
+//  (1) 追従対象とするprogram(番組)を1つ決めて m_Demux.format.programId に記録する
+//  (2) 各トラックが「そのprogram内で同じcodec_typeの何番目か」を pmtTrackPos に記録する
+//  この2つ以外は何も変えない(挙動を変えるのは checkPmtChange() 側)。
+//
+//【なぜ「何番目か」を覚えるのか】
+//  TSのPMTが変更されると(サブチャンネル分割など)、PIDが変わり、libavformatは
+//  新しいAVStreamを追加する。このとき stream index も PID も別物になるので、
+//  それらでは切替前後のトラックを同一視できない。
+//  一方「このprogramのn番目の映像/音声」という位置はPMTをまたいでも保たれるため、
+//  これを唯一の手がかりとして後継ストリームを引き当てる。
+//
+//  disableFollow: merge_pmt_versionsが指定されている場合はtrue(追従しない)
+RGY_ERR RGYInputAvcodec::initPmtFollow(const bool disableFollow) {
+    //シーク時などに呼び直されても状態が残らないよう、まず全部リセットする
+    m_Demux.format.programId = -1;
+    m_Demux.format.pmtVersion = -1;
+    m_Demux.video.pmtTrackPos = -1;
+    m_Demux.video.pmtNoSuccessorWarned = false;
+    m_Demux.video.pmtSwitchDropCount = 0;
+    for (auto& stream : m_Demux.stream) {
+        stream.indexCurrent = stream.index;
+        stream.pmtTrackPos = -1;
+    }
+
+    //以下のいずれかならprogramId = -1のままにして追従を行わない
+    //(getFollowProgram()がnullptrを返すので checkPmtChange() は即returnする)
+    const auto *formatCtx = m_Demux.format.formatCtx;
+    if (formatCtx == nullptr || formatCtx->nb_programs == 0) {
+        return RGY_ERR_NONE; //programの概念がない入力(mp4等)。そもそもPMT変更は起きない
+    }
+    if (disableFollow) {
+        //merge_pmt_versionsはPMT変更後のストリームを既存AVStreamに合流させる指定なので、
+        //追従と併用すると二重に切り替わってしまう。ユーザー指定を優先して追従は行わない
+        AddMessage(RGY_LOG_INFO, _T("pmt follow: disabled by merge_pmt_versions.\n"));
+        return RGY_ERR_NONE;
+    }
+    if (m_Demux.video.stream == nullptr) {
+        return RGY_ERR_NONE; //映像なし。追従対象programを決める起点がない
+    }
+
+    //(1) 追従対象programを決める: 現在の映像ストリームが属するprogramを集める
+    std::vector<const AVProgram *> candidates;
+    for (uint32_t i = 0; i < formatCtx->nb_programs; i++) {
+        const auto *program = formatCtx->programs[i];
+        if (program == nullptr) {
+            continue;
+        }
+        for (uint32_t j = 0; j < program->nb_stream_indexes; j++) {
+            if (program->stream_index[j] == static_cast<uint32_t>(m_Demux.video.index)) {
+                candidates.push_back(program);
+                break;
+            }
+        }
+    }
+    if (candidates.empty()) {
+        AddMessage(RGY_LOG_DEBUG, _T("pmt follow: video stream %d does not belong to any program, disabled.\n"), m_Demux.video.index);
+        return RGY_ERR_NONE;
+    }
+
+    //分割前のマルチ編成TSでは、複数のprogramが同じ映像PIDを共有していることがあり、
+    //候補が複数になる。どちらを追うかは入力からは決められないので先頭を採用する
+    //(選択結果は候補が複数のときだけ後段でINFOに出す)
+    const auto *followProgram = candidates.front();
+    m_Demux.format.programId = followProgram->id;
+    //以降 checkPmtChange() はこの値との差分でPMT変更を検出する
+    m_Demux.format.pmtVersion = followProgram->pmt_version;
+    AddMessage(RGY_LOG_DEBUG, _T("pmt follow: program %d (pmt_version %d), video stream %d\n"),
+        m_Demux.format.programId, m_Demux.format.pmtVersion, m_Demux.video.index);
+
+    //(2-a) 映像: 採用programの映像ストリームを先頭から数えて、現在のストリームが何番目かを求める
+    //  input_prm->videoTrackは「ファイル全体の映像中の序数」でありprogram内の序数ではないため使えない
+    int videoTrackPos = 0;
+    for (uint32_t i = 0; i < followProgram->nb_stream_indexes; i++) {
+        const uint32_t streamIndex = followProgram->stream_index[i];
+        if (streamIndex >= formatCtx->nb_streams) {
+            continue;
+        }
+        const auto *programStream = formatCtx->streams[streamIndex];
+        if (programStream == nullptr || programStream->codecpar == nullptr
+            || programStream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+            continue;
+        }
+        if (streamIndex == static_cast<uint32_t>(m_Demux.video.index)) {
+            m_Demux.video.pmtTrackPos = videoTrackPos;
+            break;
+        }
+        videoTrackPos++;
+    }
+
+    if (candidates.size() > 1) {
+        tstring candidateIds;
+        for (const auto *program : candidates) {
+            if (!candidateIds.empty()) {
+                candidateIds += _T(", ");
+            }
+            candidateIds += strsprintf(_T("%d"), program->id);
+        }
+        AddMessage(RGY_LOG_INFO, _T("pmt follow: video stream %d belongs to multiple programs [%s], selected program %d.\n"),
+            m_Demux.video.index, candidateIds.c_str(), m_Demux.format.programId);
+    }
+
+    //(2-b) 音声・字幕など: 同じ要領で、採用program内の同じcodec_typeの中での序数を求める
+    //  採用programに属さないトラック(別番組の音声など)は pmtTrackPos = -1 のままとなり、追従対象外になる
+    for (auto& stream : m_Demux.stream) {
+        if (stream.stream == nullptr || stream.stream->codecpar == nullptr) {
+            continue;
+        }
+        int trackPos = 0;
+        for (uint32_t i = 0; i < followProgram->nb_stream_indexes; i++) {
+            const uint32_t streamIndex = followProgram->stream_index[i];
+            if (streamIndex >= formatCtx->nb_streams) {
+                continue;
+            }
+            const auto *programStream = formatCtx->streams[streamIndex];
+            if (programStream == nullptr || programStream->codecpar == nullptr
+                || programStream->codecpar->codec_type != stream.stream->codecpar->codec_type) {
+                continue;
+            }
+            if (streamIndex == static_cast<uint32_t>(stream.index)) {
+                stream.pmtTrackPos = trackPos;
+                break;
+            }
+            trackPos++;
+        }
+    }
+    return RGY_ERR_NONE;
+}
+
+//PMT変更を検出し、同じprogram内の後継ストリームへ追従する
+//av_read_frame()の直後に呼ぶこと
+//
+//【流れ】
+//  1. 追従対象programのpmt_versionが前回と違えば「PMTが変わった」とみなす
+//  2. initPmtFollow()で覚えたpmtTrackPos(program内の序数)を、いまのPMTで引き直す
+//  3. 引き直した結果が現在と違うストリームなら、そちらへ切り替える
+//
+//【切替時に何を書き換えるか】
+//  映像: m_Demux.video.index (パケットの振り分けにもav_seek_frameにも使われる生のindex)
+//  音声/字幕: stream.indexCurrent のみ。stream.index は変えない
+//    -> indexが下流(キュー・muxer)との突合に使う論理IDで、
+//       indexCurrentが「いまパケットが流れてくる生のindex」という二段構えになっている。
+//       パケットは振り分け後に stream_index を index へ書き戻すので、下流は変更に気づかない
+//
+//【AVStreamそのものは差し替えないこと】
+//  PMT変更で現れた新しいAVStreamは avformat_find_stream_info() を通っていないため、
+//  信用できるのは codec_id (PMTのstream_type由来)と time_base (mpegtsが1/90000固定)だけ。
+//  width/height/sample_rate/ch_layout/extradata は 0 または未設定のままなので、
+//  m_Demux.video.stream / stream.stream を差し替えると下流が壊れる。
+//  同じ理由で、適用前チェックも「新旧どちらも有効な値を持つとき」しか比較していない
+//
+//【性能】
+//  パケット1個ごとに呼ばれる。変化がない場合は getFollowProgram() の線形探索とint比較だけで抜ける
+void RGYInputAvcodec::checkPmtChange() {
+    const AVProgram *program = getFollowProgram();
+    if (program == nullptr) {
+        return; //追従無効(initPmtFollow()参照)、またはprogramが消えた
+    }
+    //pmt_versionは5bitの巡回カウンタで、23->16のように減ることもあるため!=で判定する
+    if (program->pmt_version == m_Demux.format.pmtVersion) {
+        return;
+    }
+    m_Demux.format.pmtVersion = program->pmt_version;
+    //ここから先はPMTが変わったときだけ通る。
+    //ただしPIDが変わらない更新でも版数は上がる(実測で先頭6700packet中8回)ので、
+    //以降の再解決が現在と同じ結果になる空振りは頻繁に起きる。空振り時は何もログを出さない
+
+    auto *formatCtx = m_Demux.format.formatCtx;
+    //--- 映像の追従 ---
+    if (m_Demux.video.stream != nullptr && m_Demux.video.pmtTrackPos >= 0) {
+        const int newIndex = findStreamInProgram(program, AVMEDIA_TYPE_VIDEO, m_Demux.video.pmtTrackPos);
+        if (newIndex < 0) {
+            //後継が見つからない。映像はindexを-1にできない(av_seek_frameの引数やstreams[]の添字に使うため)ので、
+            //従来どおり現在のindexのまま読み続ける。専用フラグで同一状態の重複WARNだけ抑制する
+            if (!m_Demux.video.pmtNoSuccessorWarned) {
+                AddMessage(RGY_LOG_WARN, _T("pmt follow: video stream %d has no successor in program %d.\n"),
+                    m_Demux.video.index, m_Demux.format.programId);
+                m_Demux.video.pmtNoSuccessorWarned = true;
+            }
+        } else {
+            m_Demux.video.pmtNoSuccessorWarned = false; //後継が復活したので、次に消えたらまた警告する
+            if (newIndex != m_Demux.video.index) {
+                //別ストリームに移った。ただし中身が別物になっていないか確認してから適用する
+                const auto *newStream = formatCtx->streams[newIndex];
+                const auto *oldCodec = m_Demux.video.stream->codecpar;
+                const auto *newCodec = newStream->codecpar;
+                if (newCodec->codec_id != oldCodec->codec_id) {
+                    AddMessage(RGY_LOG_WARN, _T("pmt follow: video stream %d -> %d rejected because codec changed from %s to %s.\n"),
+                        m_Demux.video.index, newIndex,
+                        char_to_tstring(avcodec_get_name(oldCodec->codec_id)).c_str(),
+                        char_to_tstring(avcodec_get_name(newCodec->codec_id)).c_str());
+                } else if (newStream->time_base.num != m_Demux.video.stream->time_base.num
+                    || newStream->time_base.den != m_Demux.video.stream->time_base.den) {
+                    AddMessage(RGY_LOG_WARN, _T("pmt follow: video stream %d -> %d rejected because time base changed from %d/%d to %d/%d.\n"),
+                        m_Demux.video.index, newIndex,
+                        m_Demux.video.stream->time_base.num, m_Demux.video.stream->time_base.den,
+                        newStream->time_base.num, newStream->time_base.den);
+                } else {
+                    //新しいAVStreamはextradataが未解析で空のことがあるため、
+                    //両方に中身があるときだけ比較する(空は「不明」であって「変化した」ではない)
+                    const bool extradataDiffers = oldCodec->extradata_size > 0 && newCodec->extradata_size > 0
+                        && oldCodec->extradata != nullptr && newCodec->extradata != nullptr
+                        && (oldCodec->extradata_size != newCodec->extradata_size
+                            || memcmp(oldCodec->extradata, newCodec->extradata, oldCodec->extradata_size) != 0);
+                    if (extradataDiffers) {
+                        AddMessage(RGY_LOG_WARN, _T("pmt follow: video extradata differs between stream %d and %d.\n"),
+                            m_Demux.video.index, newIndex);
+                    }
+                    const auto *oldCurrentStream = formatCtx->streams[m_Demux.video.index];
+                    AddMessage(RGY_LOG_INFO, _T("pmt follow: video stream %d (pid 0x%x) -> %d (pid 0x%x).\n"),
+                        m_Demux.video.index, oldCurrentStream->id, newIndex, newStream->id);
+                    m_Demux.video.index = newIndex;
+                    //新ストリームの途中から読み始めることになるため、先頭がIピクチャとは限らない。
+                    //次のキーフレームが来るまでパケットを捨てる(実際の破棄は getSample() 側)
+                    m_Demux.video.waitKeyAfterSwitch = true;
+                    m_Demux.video.pmtSwitchDropCount = 0;
+                }
+            }
+        }
+    }
+
+    //--- 音声・字幕などの追従 ---
+    for (auto& stream : m_Demux.stream) {
+        if (stream.pmtTrackPos < 0 || stream.stream == nullptr || stream.stream->codecpar == nullptr) {
+            continue; //追従対象program外のトラック
+        }
+        const auto mediaType = stream.stream->codecpar->codec_type;
+        const int newIndex = findStreamInProgram(program, mediaType, stream.pmtTrackPos);
+        if (newIndex < 0) {
+            //後継が見つからない = このトラックは消えた。従来動作と同じくここで終端させる。
+            //映像と違いindexCurrentは-1にできるので、それを重複WARN抑制も兼ねたフラグとして使う
+            if (stream.indexCurrent >= 0) {
+                AddMessage(RGY_LOG_WARN, _T("pmt follow: %s stream %d has no successor in program %d.\n"),
+                    char_to_tstring(av_get_media_type_string(mediaType)).c_str(), stream.indexCurrent, m_Demux.format.programId);
+                stream.indexCurrent = -1;
+            }
+            continue;
+        }
+        if (newIndex == stream.indexCurrent) {
+            continue; //PID据え置きのPMT更新。空振り
+        }
+
+        //映像と同様、適用前に中身が別物になっていないか確認する。
+        //弾いた場合はindexCurrentを据え置くので、従来どおり古いストリームを読み続ける
+        const auto *newStream = formatCtx->streams[newIndex];
+        const auto *oldCodec = stream.stream->codecpar;
+        const auto *newCodec = newStream->codecpar;
+        const auto mediaTypeName = char_to_tstring(av_get_media_type_string(mediaType));
+        if (newCodec->codec_id != oldCodec->codec_id) {
+            AddMessage(RGY_LOG_WARN, _T("pmt follow: %s stream %d -> %d rejected because codec changed from %s to %s.\n"),
+                mediaTypeName.c_str(), stream.indexCurrent, newIndex,
+                char_to_tstring(avcodec_get_name(oldCodec->codec_id)).c_str(),
+                char_to_tstring(avcodec_get_name(newCodec->codec_id)).c_str());
+            continue;
+        }
+        if (newStream->time_base.num != stream.stream->time_base.num
+            || newStream->time_base.den != stream.stream->time_base.den) {
+            AddMessage(RGY_LOG_WARN, _T("pmt follow: %s stream %d -> %d rejected because time base changed from %d/%d to %d/%d.\n"),
+                mediaTypeName.c_str(), stream.indexCurrent, newIndex,
+                stream.stream->time_base.num, stream.stream->time_base.den,
+                newStream->time_base.num, newStream->time_base.den);
+            continue;
+        }
+        if (mediaType == AVMEDIA_TYPE_AUDIO) {
+            //新しいAVStreamはavformat_find_stream_info()を通っていないため、
+            //PMTから判別できないsample_rate/ch_layoutは0/未設定のことがある。
+            //これらは「不明」であって「変化した」ではないので、両方が有効なときだけ比較する
+            if (newCodec->sample_rate > 0 && oldCodec->sample_rate > 0
+                && newCodec->sample_rate != oldCodec->sample_rate) {
+                AddMessage(RGY_LOG_WARN, _T("pmt follow: audio stream %d -> %d rejected because sample rate changed from %d to %d.\n"),
+                    stream.indexCurrent, newIndex, oldCodec->sample_rate, newCodec->sample_rate);
+                continue;
+            }
+            if (newCodec->ch_layout.nb_channels > 0 && oldCodec->ch_layout.nb_channels > 0
+                && av_channel_layout_compare(&newCodec->ch_layout, &oldCodec->ch_layout) != 0) {
+                AddMessage(RGY_LOG_WARN, _T("pmt follow: audio stream %d -> %d rejected because channel layout changed.\n"),
+                    stream.indexCurrent, newIndex);
+                continue;
+            }
+        }
+
+        //oldIndexは上の「後継なし」分岐で-1になっている場合がある(トラックが一度消えて復活したケース)ため、
+        //ログ用のstreams[]参照は範囲チェックしてから行う
+        const int oldIndex = stream.indexCurrent;
+        const auto *oldCurrentStream = (oldIndex >= 0 && oldIndex < static_cast<int>(formatCtx->nb_streams))
+            ? formatCtx->streams[oldIndex] : nullptr;
+        AddMessage(RGY_LOG_INFO, _T("pmt follow: %s stream %d (pid 0x%x) -> %d (pid 0x%x).\n"),
+            mediaTypeName.c_str(), oldIndex, (oldCurrentStream != nullptr) ? oldCurrentStream->id : -1,
+            newIndex, newStream->id);
+        stream.indexCurrent = newIndex;
+    }
+}
+
+//demux直後の生パケット用: 現在パケットが流れてきているstream indexで突合する
 AVDemuxStream *RGYInputAvcodec::getPacketStreamData(const AVPacket *pkt) {
+    int streamIndex = pkt->stream_index;
+    for (int i = 0; i < (int)m_Demux.stream.size(); i++) {
+        if (m_Demux.stream[i].indexCurrent == streamIndex) {
+            return &m_Demux.stream[i];
+        }
+    }
+    return nullptr;
+}
+
+//キューに積んだ後のパケット用: stream_indexは既に論理index(オープン時のindex)に書き戻されている
+AVDemuxStream *RGYInputAvcodec::getStreamDataByLogicalIndex(const AVPacket *pkt) {
     int streamIndex = pkt->stream_index;
     for (int i = 0; i < (int)m_Demux.stream.size(); i++) {
         if (m_Demux.stream[i].index == streamIndex) {
@@ -2907,36 +3499,42 @@ AVDemuxStream *RGYInputAvcodec::getPacketStreamData(const AVPacket *pkt) {
 //subPacketTemporalBufferにたまっている字幕パケットをソートして送出する
 void RGYInputAvcodec::sortAndPushSubtitlePacket() {
     for (auto& st : m_Demux.stream) {
-        std::vector<int64_t> ptsList; // オリジナルのptsを保存しておく
-        ptsList.reserve(st.subPacketTemporalBuffer.size());
-        for (const auto& pkt : st.subPacketTemporalBuffer) {
-            ptsList.push_back(pkt->pts);
-        }
-        std::sort(st.subPacketTemporalBuffer.begin(), st.subPacketTemporalBuffer.end(), [](const auto pkt1, const auto pkt2) {
-            return pkt1->pts < pkt2->pts;
-        });
-        int ptsMismatchStart = -1;
-        int ptsMismatchFin = -1;
-        for (int i = 0; i < (int)ptsList.size(); ++i) {
-            if (ptsList[i] != st.subPacketTemporalBuffer[i]->pts) {
-                if (ptsMismatchStart < 0) ptsMismatchStart = i;
-                ptsMismatchFin = i;
+        // ビットマップ字幕(PGS, DVB等)はDisplay Set内のセグメントが意図的に異なるPTSを持つ
+        // (PDS/ODSはプリロード用に早いPTS、PCSは表示タイミングのPTS)
+        // PTSソートするとDisplay Setの順序が壊れるためスキップ
+        const auto *desc = avcodec_descriptor_get(st.stream->codecpar->codec_id);
+        const bool isTextSub = desc && (desc->props & AV_CODEC_PROP_TEXT_SUB);
+        if (st.stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && isTextSub) {
+            std::vector<int64_t> ptsList;
+            ptsList.reserve(st.subPacketTemporalBuffer.size());
+            for (const auto& pkt : st.subPacketTemporalBuffer) {
+                ptsList.push_back(pkt->pts);
+            }
+            std::sort(st.subPacketTemporalBuffer.begin(), st.subPacketTemporalBuffer.end(), [](const auto pkt1, const auto pkt2) {
+                return pkt1->pts < pkt2->pts;
+            });
+            int ptsMismatchStart = -1;
+            int ptsMismatchFin = -1;
+            for (int i = 0; i < (int)ptsList.size(); ++i) {
+                if (ptsList[i] != st.subPacketTemporalBuffer[i]->pts) {
+                    if (ptsMismatchStart < 0) ptsMismatchStart = i;
+                    ptsMismatchFin = i;
+                }
+            }
+            if (ptsMismatchStart >= 0) {
+                tstring sortMes;
+                sortMes += strsprintf(_T("subtitle packet pts sorted for track #%d\nsubtitle input  pts :"), st.index);
+                for (int i = ptsMismatchStart; i <= ptsMismatchFin; ++i) {
+                    sortMes += strsprintf(_T("%lld "), (long long int)ptsList[i]);
+                }
+                sortMes += strsprintf(_T("\nsubtitle sorted pts :"));
+                for (int i = ptsMismatchStart; i <= ptsMismatchFin; ++i) {
+                    sortMes += strsprintf(_T("%lld "), (long long int)st.subPacketTemporalBuffer[i]->pts);
+                }
+                sortMes += _T("\n");
+                AddMessage(RGY_LOG_DEBUG, sortMes);
             }
         }
-        if (ptsMismatchStart >= 0) {
-            tstring sortMes;
-            sortMes += strsprintf(_T("subtitle packet pts sorted for track #%d\nsubtitle input  pts :"), st.index);
-            for (int i = ptsMismatchStart; i <= ptsMismatchFin; ++i) {
-                sortMes += strsprintf(_T("%lld "), (long long int)ptsList[i]);
-            }
-            sortMes += strsprintf(_T("\nsubtitle sorted pts :"));
-            for (int i = ptsMismatchStart; i <= ptsMismatchFin; ++i) {
-                sortMes += strsprintf(_T("%lld "), (long long int)st.subPacketTemporalBuffer[i]->pts);
-            }
-            sortMes += _T("\n");
-            AddMessage(RGY_LOG_DEBUG, sortMes);
-        }
-        
         for (auto& pkt : st.subPacketTemporalBuffer) {
             m_Demux.qStreamPktL1.push_back(pkt);
         }
@@ -2980,20 +3578,140 @@ static uint8_t h264ReferenceStatus(const AVPacket& packet, const AVCodecParamete
     return status;
 }
 
+// seekPreviewWindow()がキーフレームの探索中に読んで保持したパケットを先に返し、
+// 使い切ったら通常どおりファイルから読む。
+int RGYInputAvcodec::readPreviewPacket(AVPacket *packet) {
+    if (m_previewSeekPackets.empty()) return av_read_frame(m_Demux.format.formatCtx, packet);
+    av_packet_move_ref(packet, m_previewSeekPackets.front().get());
+    m_previewSeekPackets.pop_front();
+    return 0;
+}
+
+// --preview-serverの窓で、開始時刻(target)以前で最後のキーフレームを探し、そこから読める状態にする。
+//
+// 背景: TSなどでは、av_seek_frame()がDTSやパケット位置で着地し、キーフレームかどうかも考慮しないため、
+// 着地した位置を信用すると、目標より後ろのキーフレームから復号してしまうことがある。
+// そこで、目標より少し手前へseekしてからパケットを読み進め、パケットのptsとキーフレームの印を見て、
+// 目標以前で最後のキーフレームを自分で探す。見つけたキーフレーム以降のパケットは、もう一度seekせずに
+// そのまま保持し(m_previewSeekPackets)、readPreviewPacket()で先に返す。再度のseekの着地も信用できないため。
+//
+// 手前へ戻る幅は、最初はPREVIEW_SEEK_INITIAL_BACK_SECとし、キーフレームが見つからなければ倍に広げて、
+// PREVIEW_SEEK_MAX_BACK_SECまで試す。ファイルの先頭(origin)まで戻っても見つからなければ諦める。
+// 各試行の読み進めは、目標よりPREVIEW_SEEK_REORDER_SECだけ先までで止める。キーフレームのない長いGOPで、
+// ファイルの最後まで読まないためで、この幅は、B-frameの並べ替えでptsが前後する分を見込んだもの。
+//
+// 戻り値: RGY_ERR_NONE=キーフレームを決めた、RGY_ERR_MORE_DATA=見つからない(呼び出し側で従来の--seekへ戻す)、
+//         RGY_ERR_ABORTED=Viewerの取消、それ以外=読み込みのエラーや保持量の上限超過。
+RGY_ERR RGYInputAvcodec::seekPreviewWindow(int64_t origin, int64_t target) {
+    // 最初に手前へ戻る幅。通常の--seekのSEEK_MARGIN_SECと同じ。
+    static const double PREVIEW_SEEK_INITIAL_BACK_SEC = 3.0;
+    // 戻る幅の上限。これより長い間隔でしかキーフレームがない入力は、従来の--seekで扱う。
+    static const double PREVIEW_SEEK_MAX_BACK_SEC = 96.0;
+    // 先頭から探すとき、originよりさらに手前を指定する幅。TSではDTSで着地するため、
+    // originちょうどを指定すると最初のキーフレームを飛ばして次から読むことがある。
+    static const int PREVIEW_SEEK_BEFORE_ORIGIN_SEC = 3;
+    // 目標より先をどこまで読むか。B-frameの並べ替えでptsが前後しても、目標以前のキーフレームを見落とさない幅。
+    static const int PREVIEW_SEEK_REORDER_SEC = 1;
+    // キーフレームから開始時刻までがこの秒数以内なら、開始時刻より前のフレームもフィルタへ渡す
+    // (RGYInput::checkPreviewWindowを参照)。それより遠ければ、フィルタへ渡さずに捨てる。
+    static const int PREVIEW_KEEP_BEFORE_START_MAX_SEC = 3;
+    // 保持するパケットの上限。極端に長いGOPでも、メモリを無制限には使わない。
+    static constexpr size_t PREVIEW_SEEK_MAX_BUFFER_BYTES = 256ull * 1024 * 1024;
+
+    const auto timebase = m_Demux.video.stream->time_base;
+    double backSec = PREVIEW_SEEK_INITIAL_BACK_SEC;
+    size_t scannedPackets = 0;
+    for (;;) {
+        if (previewAbortRequested()) return RGY_ERR_ABORTED;
+        m_previewSeekPackets.clear();
+        const int64_t back = av_rescale_q(1, av_d2q(backSec, 1 << 24), timebase);
+        const bool atStart = target - back <= origin;
+        const int64_t position = atStart ? origin - av_rescale_q(PREVIEW_SEEK_BEFORE_ORIGIN_SEC, AVRational{ 1, 1 }, timebase) : target - back;
+        int result = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, position, AVSEEK_FLAG_BACKWARD);
+        if (result < 0) result = av_seek_frame(m_Demux.format.formatCtx, m_Demux.video.index, position, 0);
+        if (result < 0) return RGY_ERR_INVALID_PARAM;
+        int64_t chosen = AV_NOPTS_VALUE; // これまでに見つけた、目標以前で最後のキーフレームのpts
+        size_t bufferedBytes = 0;
+        size_t attemptPackets = 0;
+        int64_t lastVideoPts = AV_NOPTS_VALUE;
+        // キーフレーム以降のパケットを保持する。上限を超えたらエラーにする。
+        auto retain = [&](std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>& packet) {
+            size_t bytes = sizeof(AVPacket) + (size_t)std::max(0, packet->size);
+            for (int i = 0; i < packet->side_data_elems; i++) bytes += sizeof(AVPacketSideData) + packet->side_data[i].size;
+            if (bytes > PREVIEW_SEEK_MAX_BUFFER_BYTES || bufferedBytes > PREVIEW_SEEK_MAX_BUFFER_BYTES - bytes) {
+                AddMessage(RGY_LOG_ERROR, _T("preview window keyframe buffer exceeds %zu MiB.\n"), PREVIEW_SEEK_MAX_BUFFER_BYTES >> 20);
+                return false;
+            }
+            bufferedBytes += bytes;
+            m_previewSeekPackets.push_back(std::move(packet));
+            return true;
+        };
+        for (;;) {
+            if (previewAbortRequested()) return RGY_ERR_ABORTED;
+            auto packet = m_poolPkt->getFree();
+            result = av_read_frame(m_Demux.format.formatCtx, packet.get());
+            if (result == AVERROR(EAGAIN)) continue;
+            if (result == AVERROR_EOF) break;
+            if (result < 0) return RGY_ERR_UNKNOWN;
+            scannedPackets++;
+            attemptPackets++;
+            const bool video = packet->stream_index == m_Demux.video.index;
+            if (video && packet->pts != AV_NOPTS_VALUE) lastVideoPts = packet->pts;
+            const bool beyondTarget = video && packet->pts != AV_NOPTS_VALUE
+                && av_compare_ts(packet->pts - target, timebase, PREVIEW_SEEK_REORDER_SEC, AVRational{ 1, 1 }) > 0;
+            const bool key = video && (packet->flags & AV_PKT_FLAG_KEY) != 0;
+            if (key && packet->pts != AV_NOPTS_VALUE) {
+                if (packet->pts <= target && (chosen == AV_NOPTS_VALUE || packet->pts >= chosen)) {
+                    // 目標以前で、より後ろのキーフレーム。ここから読み直すので、それまでの保持は捨てる。
+                    chosen = packet->pts;
+                    m_previewSeekPackets.clear();
+                    bufferedBytes = 0;
+                } else if (packet->pts > target) {
+                    // 目標より後ろのキーフレームが来たら、それ以降に目標以前のキーフレームはない。
+                    if (chosen != AV_NOPTS_VALUE && !retain(packet)) return RGY_ERR_MEMORY_ALLOC;
+                    break;
+                }
+            }
+            if (chosen != AV_NOPTS_VALUE && !retain(packet)) return RGY_ERR_MEMORY_ALLOC;
+            if (beyondTarget) break;
+        }
+        AddMessage(RGY_LOG_DEBUG, _T("preview window search: margin=%.0f packets=%zu last=%lld target=%lld key=%lld\n"),
+            backSec, attemptPackets, (long long)lastVideoPts, (long long)target, (long long)chosen);
+        if (chosen != AV_NOPTS_VALUE) {
+            m_preview.keyPts = chosen;
+            m_preview.keepBeforeStart = av_compare_ts(target - chosen, timebase, PREVIEW_KEEP_BEFORE_START_MAX_SEC, AVRational{ 1, 1 }) <= 0;
+            AddMessage(RGY_LOG_DEBUG, _T("preview window: target %lld, key %lld, search %.3f sec, buffered %zu packets.\n"),
+                (long long)target, (long long)chosen, backSec, m_previewSeekPackets.size());
+            return RGY_ERR_NONE;
+        }
+        if (atStart || backSec >= PREVIEW_SEEK_MAX_BACK_SEC) {
+            // キーフレームが見つからない場合だけ、呼び出し側で従来の--seekへ戻す。
+            // 保持量の上限を超えた場合は、上でエラーとして返しており、黙って従来の動作へは戻さない。
+            AddMessage(RGY_LOG_WARN, _T("preview window keyframe not found within %.0f seconds; falling back to legacy seek (scanned %zu packets).\n"), backSec, scannedPackets);
+            return RGY_ERR_MORE_DATA;
+        }
+        backSec *= 2.0;
+    }
+}
+
 std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcodec::getSample(bool bTreatFirstPacketAsKeyframe) {
     int i_samples = 0;
     int ret_read_frame = 0;
+    if (previewAbortRequested()) return { AVERROR_EXIT, nullptr };
+    if (previewWindowFinished()) return { AVERROR_EOF, nullptr };
 
     auto pkt = m_poolPkt->getFree();
-    for (; ((ret_read_frame = av_read_frame(m_Demux.format.formatCtx, pkt.get())) >= 0 || (ret_read_frame == AVERROR(EAGAIN))) // camera等で、av_read_frameがAVERROR(EAGAIN)を返す場合がある
+    for (; ((ret_read_frame = readPreviewPacket(pkt.get())) >= 0 || (ret_read_frame == AVERROR(EAGAIN))) // camera等で、av_read_frameがAVERROR(EAGAIN)を返す場合がある
         //trimからわかるフレーム数の上限値よりfixedNumがある程度の量の処理を進めたら読み込みを打ち切る
         && m_Demux.frames.fixedNum() - TRIM_OVERREAD_FRAMES < getVideoTrimMaxFramIdx()
         && checkTimeSeekTo(pkt->pts, m_Demux.format.formatCtx->streams[pkt->stream_index]->time_base, 10.0f);
         pkt = m_poolPkt->getFree()) {
+        if (previewAbortRequested()) return { AVERROR_EXIT, nullptr };
         if (ret_read_frame == AVERROR(EAGAIN)) { // camera等で、av_read_frameがAVERROR(EAGAIN)を返す場合がある
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
+        checkPmtChange(); //PMT変更があれば追従先のstream indexを更新する
         if (m_fpPacketList) {
             fprintf(m_fpPacketList.get(), "stream %2d, %12s, %s, %s,%5lld,%2d, %12lld\n",
                 pkt->stream_index, avcodec_get_name(m_Demux.format.formatCtx->streams[pkt->stream_index]->codecpar->codec_id),
@@ -3015,6 +3733,23 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
             }
         }
         if (pkt->stream_index == m_Demux.video.index) {
+            //PMT変更で切り替えた直後は、新ストリームの先頭がIピクチャとは限らないため、
+            //次のキーフレームが来るまでパケットを捨てる
+            if (m_Demux.video.waitKeyAfterSwitch) {
+                if ((pkt->flags & AV_PKT_FLAG_KEY) == 0) {
+                    m_Demux.video.pmtSwitchDropCount++;
+                    //キーフレームがいつまでも来ない場合、映像が出ないまま終わってしまうため痕跡を残す
+                    if (m_Demux.video.pmtSwitchDropCount == 600) {
+                        AddMessage(RGY_LOG_WARN, _T("pmt follow: no keyframe found in video stream %d after %d packets.\n"),
+                            m_Demux.video.index, m_Demux.video.pmtSwitchDropCount);
+                    }
+                    pkt.reset();
+                    continue;
+                }
+                AddMessage(RGY_LOG_DEBUG, _T("pmt follow: video resumed at keyframe (dropped %d packets).\n"),
+                    m_Demux.video.pmtSwitchDropCount);
+                m_Demux.video.waitKeyAfterSwitch = false;
+            }
             if (pkt->flags & AV_PKT_FLAG_CORRUPT) {
                 const auto timestamp = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 AddMessage(RGY_LOG_WARN, _T("corrupt packet in video: %lld (%s)\n"), (long long int)timestamp, getTimestampString(timestamp, m_Demux.video.stream->time_base).c_str());
@@ -3085,6 +3820,16 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
             //mkv入りのVC-1をカットしたものなど、動画によってはpkt->flagsにフラグがセットされていないことがある
             //parserの情報も活用してキーフレームかどうかを判定する
             const bool keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0 || pos.pict_type == AV_PICTURE_TYPE_I;
+            //--seekでは目標時刻より手前にシークしているので、目標時刻以降の最初のキーフレームまで読み捨てる
+            //これはシーク位置の調整であり、trimのずれ(m_trimParam.offset)には含めない
+            if (!m_Demux.video.gotFirstKeyframe && m_Demux.video.seekTargetPts != AV_NOPTS_VALUE) {
+                const auto timestamp = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
+                if (!keyframe || (timestamp != AV_NOPTS_VALUE && timestamp < m_Demux.video.seekTargetPts)) {
+                    av_packet_unref(pkt.get());
+                    continue;
+                }
+                m_Demux.video.seekTargetPts = AV_NOPTS_VALUE;
+            }
             //最初のキーフレームを取得するまではスキップする
             //スキップした枚数はi_samplesでカウントし、trim時に同期を適切にとるため、m_trimParam.offsetに格納する
             //  ただし、bTreatFirstPacketAsKeyframeが指定されている場合には、キーフレームでなくてもframePosListへの追加を許可する
@@ -3147,6 +3892,8 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
                 const auto timestamp = (pkt->pts == AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
                 AddMessage(RGY_LOG_WARN, _T("corrupt packet in stream %d: %lld (%s)\n"), pkt->stream_index, (long long int)timestamp, getTimestampString(timestamp, stream->stream->time_base).c_str());
             }
+            //PMT変更で追従した場合、以降(キュー処理・muxer)はオープン時のstream_indexで突合するため書き戻す
+            pkt->stream_index = stream->index;
             if (stream->stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
                 // 字幕パケットの場合、パケットのタイムスタンプの順序が入れ替わっている場合がある
                 // これを修正するため、いったんバッファにためておき、一定期間すぎたらソートして出力するようにする
@@ -3203,6 +3950,7 @@ std::tuple<int, std::unique_ptr<AVPacket, RGYAVDeleter<AVPacket>>> RGYInputAvcod
 
 //動画ストリームの1フレーム分のデータをbitstreamに追加する (リーダー側のデータは消す)
 RGY_ERR RGYInputAvcodec::GetNextBitstream(RGYBitstream *pBitstream) {
+    if (previewWindowFinished()) return RGY_ERR_MORE_BITSTREAM;
     if (!m_Demux.thread.thInput.joinable() //入力スレッドがなければ、自分で読み込む
         && m_Demux.qVideoPkt.get_keep_length() > 0) { //keep_length == 0なら読み込みは終了していて、これ以上読み込む必要はない
         auto [ret, pkt] = getSample();
@@ -3293,7 +4041,7 @@ void RGYInputAvcodec::GetAudioDataPacketsWhenNoVideoRead(int inputFrame) {
     auto move_pkt = [this](double vidEstDurationSec) {
         while (!m_Demux.qStreamPktL1.empty()) {
             auto pkt2 = m_Demux.qStreamPktL1.front();
-            AVDemuxStream *pStream2 = getPacketStreamData(pkt2);
+            AVDemuxStream *pStream2 = getStreamDataByLogicalIndex(pkt2);
             // 比較する時は、最初のptsを引いて比較する (pkt自体のptsは出力側で調整するのでここでは変更しない)
             const auto firstPts = pStream2->pktSample->pts;
             const double pkt2timeSec = (pkt2->pts - firstPts) * (double)pStream2->stream->time_base.num / (double)pStream2->stream->time_base.den;
@@ -3310,11 +4058,19 @@ void RGYInputAvcodec::GetAudioDataPacketsWhenNoVideoRead(int inputFrame) {
     //およそ1フレーム分のパケットを取得する
     auto pkt = m_poolPkt->getFree();
     for (; av_read_frame(m_Demux.format.formatCtx, pkt.get()) >= 0; pkt = m_poolPkt->getFree()) {
+        checkPmtChange(); //PMT変更があれば追従先のstream indexを更新する
         const auto codec_type = m_Demux.format.formatCtx->streams[pkt->stream_index]->codecpar->codec_type;
         if (codec_type != AVMEDIA_TYPE_AUDIO && codec_type != AVMEDIA_TYPE_SUBTITLE) {
             pkt.reset();
         } else {
             AVDemuxStream *pStream = getPacketStreamData(pkt.get());
+            if (pStream == nullptr) {
+                //選択されていないtrack(音声/字幕)のパケットは破棄する
+                pkt.reset();
+                continue;
+            }
+            //PMT変更で追従した場合、以降(キュー処理・muxer)はオープン時のstream_indexで突合するため書き戻す
+            pkt->stream_index = pStream->index;
             const auto delay_ts = (int64_t)(pStream->addDelayMs * 0.001 / av_q2d(pStream->timebase) + 0.5);
             if (pkt->pts != AV_NOPTS_VALUE) pkt->pts += delay_ts;
             if (pkt->dts != AV_NOPTS_VALUE) pkt->dts += delay_ts;
@@ -3412,7 +4168,7 @@ void RGYInputAvcodec::CheckAndMoveStreamPacketList() {
     //出力するパケットを選択する
     while (!m_Demux.qStreamPktL1.empty()) {
         auto pkt = m_Demux.qStreamPktL1.front();
-        AVDemuxStream *pStream = getPacketStreamData(pkt);
+        AVDemuxStream *pStream = getStreamDataByLogicalIndex(pkt);
         const auto delay_ts = (int64_t)(pStream->addDelayMs * 0.001 / av_q2d(pStream->timebase) + 0.5);
         if (!m_Demux.frames.isEof() // 最後まで読み込んでいたらすべて転送するようにする
             && 0 < av_compare_ts(pkt->pts + delay_ts, pStream->timebase, m_Demux.frames.getMaxPts() + audioReadOffsetPTS, vid_pkt_timebase)) { //音声のptsが映像の終わりのptsを行きすぎたらやめる
@@ -3576,6 +4332,8 @@ RGY_ERR RGYInputAvcodec::GetHeader(RGYBitstream *pBitstream) {
 #pragma warning(push)
 #pragma warning(disable:4100)
 RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
+    if (previewWindowFinished()) return RGY_ERR_MORE_DATA;
+    auto *hwFrameOutput = dynamic_cast<RGYFrameHWAVFrame *>(pSurface);
     if (m_Demux.video.codecCtxDecode) {
         //動画のデコードを行う
         int got_frame = 0;
@@ -3627,6 +4385,40 @@ RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
             }
             got_frame = TRUE;
         }
+        const auto *decodedFramesCtx = m_Demux.video.frame->hw_frames_ctx
+            ? (const AVHWFramesContext *)m_Demux.video.frame->hw_frames_ctx->data : nullptr;
+        const bool passHWFrame = hwFrameOutput && !m_hwFramePassDisabled && m_hwaccelActive
+            && m_Demux.video.frame->format == m_Demux.video.hwPixelFormat && decodedFramesCtx
+            && csp_avpixfmt_to_rgy(decodedFramesCtx->sw_format) == m_inputVideoInfo.csp
+            && m_Demux.video.frame->width == m_inputVideoInfo.srcWidth
+            && m_Demux.video.frame->height == m_inputVideoInfo.srcHeight;
+        if (hwFrameOutput && (m_Demux.video.frame->width != m_inputVideoInfo.srcWidth
+            || m_Demux.video.frame->height != m_inputVideoInfo.srcHeight)) {
+            // 解像度が変わった後は、常設CspCropによる正規化に画素が必要なのでDLへ切り替える。
+            m_hwFramePassDisabled = true;
+        }
+        if (hwFrameOutput && !passHWFrame) {
+            av_frame_unref(hwFrameOutput->avframe());
+            if (hwFrameOutput->RGYSysFrame::isempty()) {
+                auto frameInfo = hwFrameOutput->frameInfo();
+                if (hwFrameOutput->allocate(frameInfo) != RGY_ERR_NONE) return RGY_ERR_MEMORY_ALLOC;
+            }
+        }
+        if (m_hwaccelActive && m_Demux.video.frame->format == m_Demux.video.hwPixelFormat && !passHWFrame) {
+            av_frame_unref(m_Demux.video.frameSW);
+            int transferRet = av_hwframe_transfer_data(m_Demux.video.frameSW, m_Demux.video.frame, 0);
+            if (transferRet < 0) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to transfer hardware decoded frame to system memory: %s.\n"), qsv_av_err2str(transferRet).c_str());
+                return RGY_ERR_UNSUPPORTED;
+            }
+            transferRet = av_frame_copy_props(m_Demux.video.frameSW, m_Demux.video.frame);
+            if (transferRet < 0) {
+                AddMessage(RGY_LOG_ERROR, _T("Failed to copy hardware decoded frame properties: %s.\n"), qsv_av_err2str(transferRet).c_str());
+                return RGY_ERR_UNKNOWN;
+            }
+            av_frame_unref(m_Demux.video.frame);
+            av_frame_move_ref(m_Demux.video.frame, m_Demux.video.frameSW);
+        }
         auto flags = RGY_FRAME_FLAG_NONE;
         const auto findPos = m_Demux.frames.findpts(m_Demux.video.frame->pts, &m_Demux.video.findPosLastIdx);
         if (findPos.poc != FRAMEPOS_POC_INVALID) {
@@ -3658,8 +4450,9 @@ RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
             #pragma warning(pop)
             if (qp_table != nullptr) {
                 auto table = m_Demux.video.qpTableListRef->get();
-                const int qpw = (qp_stride) ? qp_stride : (pSurface->width() + 15) / 16;
-                const int qph = (qp_stride) ? (pSurface->height() + 15) / 16 : 1;
+                //qpテーブルのサイズはデコード結果のフレームから求める。解像度変更後はpSurfaceが確保時(=初期)解像度のままのことがあり、pSurfaceからでは大きさが合わない
+                const int qpw = (qp_stride) ? qp_stride : (m_Demux.video.frame->width + 15) / 16;
+                const int qph = (qp_stride) ? (m_Demux.video.frame->height + 15) / 16 : 1;
                 table->setQPTable(qp_table, qpw, qph, qp_stride, qscale_type, m_Demux.video.frame->pict_type, m_Demux.video.frame->pts);
                 pSurface->dataList().push_back(table);
             }
@@ -3678,21 +4471,65 @@ RGY_ERR RGYInputAvcodec::LoadNextFrameInternal(RGYFrame *pSurface) {
             }
         }
 
-        //実際には初期化時と異なるcspの場合があるので、ここで再度チェック
-        m_inputCsp = csp_avpixfmt_to_rgy((AVPixelFormat)m_Demux.video.frame->format);
-        if (m_convert->getFunc(m_inputCsp, m_inputVideoInfo.csp, m_Demux.video.simdCsp) == nullptr) {
-            AddMessage(RGY_LOG_ERROR, _T("color conversion not supported: %s -> %s.\n"),
-                RGY_CSP_NAMES[m_inputCsp], RGY_CSP_NAMES[m_inputVideoInfo.csp]);
-            return RGY_ERR_INVALID_COLOR_FORMAT;
+        //入力ファイル途中での解像度変更の検出 (--avsw / avhwのsw decode時)
+        //ARIBのマルチ編成TSなどでHD(1440x1080)とSD(720x480)が切り替わる場合にここに来る。
+        //追従する場合はm_inputVideoInfo.srcWidth/Heightを更新して継続し、以降のフレームは新解像度でサーフェスへ書き込まれる。
+        //解像度変更を下流へ伝播させない処理(正規化resizeの挿入)はPipelineTaskOpenCL側で行う。
+        if (   m_Demux.video.frame->width  != m_inputVideoInfo.srcWidth
+            || m_Demux.video.frame->height != m_inputVideoInfo.srcHeight) {
+            const int newWidth = m_Demux.video.frame->width;
+            const int newHeight = m_Demux.video.frame->height;
+            // この判定は、現在解像度を更新したりフレームをサーフェスへコピーしたりする前に行う。
+            // 下流の入力プールはこの上限で先行確保され、途中での再確保は行わない。上限超過を通すと
+            // LoadNextFrameのコピーが確保範囲を超えるため、安全に継続できない。通過後に更新するのは
+            // m_inputVideoInfoの論理解像度だけで、後続のMFX/OpenCL VPPが変更を検出して初期出力解像度へ正規化する。
+            if (newWidth > m_maxSrcWidth || newHeight > m_maxSrcHeight) {
+                AddMessage(RGY_LOG_ERROR, _T("input resolution changed from %dx%d to %dx%d, exceeding the configured resolution limit %dx%d, which is not supported.\n"),
+                    m_inputVideoInfo.srcWidth, m_inputVideoInfo.srcHeight, newWidth, newHeight,
+                    m_maxSrcWidth, m_maxSrcHeight);
+                AddMessage(RGY_LOG_ERROR, _T("  Please split the input file at the resolution change point.\n"));
+                return RGY_ERR_UNSUPPORTED;
+            }
+            if (m_inputVideoInfo.crop.e.left + m_inputVideoInfo.crop.e.right >= newWidth
+                || m_inputVideoInfo.crop.e.up + m_inputVideoInfo.crop.e.bottom >= newHeight) {
+                AddMessage(RGY_LOG_ERROR, _T("input crop is too large for the changed resolution %dx%d.\n"), newWidth, newHeight);
+                return RGY_ERR_INVALID_PARAM;
+            }
+            AddMessage(RGY_LOG_DEBUG, _T("input resolution changed from %dx%d to %dx%d; updating software decoder output.\n"),
+                m_inputVideoInfo.srcWidth, m_inputVideoInfo.srcHeight, newWidth, newHeight);
+            m_inputVideoInfo.srcWidth = newWidth;
+            m_inputVideoInfo.srcHeight = newHeight;
         }
 
-        //フレームデータをコピー
-        void *dst_array[RGY_MAX_PLANES];
-        pSurface->ptrArray(dst_array);
-        m_convert->run(rgy_avframe_interlaced(m_Demux.video.frame),
-            dst_array, (const void **)m_Demux.video.frame->data,
-            m_inputVideoInfo.srcWidth, m_Demux.video.frame->linesize[0], m_Demux.video.frame->linesize[1], pSurface->pitch(), pSurface->pitch(RGY_PLANE_C),
-            m_inputVideoInfo.srcHeight, m_inputVideoInfo.srcHeight, m_inputVideoInfo.crop.c);
+        if (passHWFrame) {
+            if (hwFrameOutput->setAVFrame(m_Demux.video.frame) < 0) return RGY_ERR_NULL_PTR;
+        } else {
+            //実際には初期化時と異なるcspの場合があるので、ここで再度チェック
+            m_inputCsp = csp_avpixfmt_to_rgy((AVPixelFormat)m_Demux.video.frame->format);
+            if (m_convert->getFunc(m_inputCsp, m_inputVideoInfo.csp, m_Demux.video.simdCsp) == nullptr) {
+                AddMessage(RGY_LOG_ERROR, _T("color conversion not supported: %s -> %s.\n"),
+                    RGY_CSP_NAMES[m_inputCsp], RGY_CSP_NAMES[m_inputVideoInfo.csp]);
+                return RGY_ERR_INVALID_COLOR_FORMAT;
+            }
+
+            //フレームデータをコピー
+            //pSurface->ptrArray()は使えない。pSurfaceは確保時(=初期)解像度のままのことがあり、
+            //その場合planarでは各プレーンの先頭オフセットが確保時解像度基準となり、新解像度でのプレーン配置とずれてしまうため、
+            //新解像度で作り直したdstFrameInfoからプレーンのポインタとpitchを求める。
+            void *dst_array[RGY_MAX_PLANES];
+            auto dstFrameInfo = pSurface->frameInfo();
+            dstFrameInfo.width = m_inputVideoInfo.srcWidth;
+            dstFrameInfo.height = m_inputVideoInfo.srcHeight;
+            for (int i = 0; i < RGY_MAX_PLANES; i++) {
+                dst_array[i] = (void *)getPlane(&dstFrameInfo, (RGY_PLANE)i).ptr[0];
+            }
+            const auto dstPlaneY = getPlane(&dstFrameInfo, RGY_PLANE_Y);
+            const auto dstPlaneC = getPlane(&dstFrameInfo, RGY_PLANE_C);
+            m_convert->run(rgy_avframe_interlaced(m_Demux.video.frame),
+                dst_array, (const void **)m_Demux.video.frame->data,
+                m_Demux.video.frame->width, m_Demux.video.frame->linesize[0], m_Demux.video.frame->linesize[1], dstPlaneY.pitch[0], dstPlaneC.pitch[0],
+                m_Demux.video.frame->height, m_inputVideoInfo.srcHeight, m_inputVideoInfo.crop.c);
+        }
         if (got_frame) {
             av_frame_unref(m_Demux.video.frame);
         }

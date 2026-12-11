@@ -56,6 +56,8 @@ class NVEncFilterCurves : public NVEncFilter {
 public:
     NVEncFilterCurves();
     virtual ~NVEncFilterCurves();
+    // 固定の曲線テーブルを現在フレームへ適用する。
+    virtual bool dependsOnHistory(const RGYParamVpp&) const override { return false; }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
@@ -66,16 +68,16 @@ protected:
 
     std::vector<std::pair<double, double>> parsePoints(const tstring& str);
     template<typename Type>
-    std::vector<Type> createLUT(const std::vector<std::pair<double, double>>& vec, const int scale);
+    std::vector<Type> createLUT(const std::vector<std::pair<double, double>>& vec, const int scale, const VppCurvesInterp interpMode);
 
     template<typename Type>
-    RGY_ERR createLUTFromParam(std::vector<Type>& lut, const tstring& str, const RGY_CSP csp, const std::vector<Type> *master);
+    RGY_ERR createLUTFromParam(std::vector<Type>& lut, const tstring& str, const RGY_CSP csp, const std::vector<Type> *master, const VppCurvesInterp interpMode);
 
     template<typename Type>
     RGY_ERR sendLUTToGPU(std::unique_ptr<CUMemBuf>& mem, const std::vector<Type>& lut);
 
     template<typename Type>
-    RGY_ERR createLUT(const VppCurveParams& prm, const RGY_CSP csp);
+    RGY_ERR createLUT(const VppCurveParams& prm, const RGY_CSP csp, const VppCurvesInterp interpMode);
 
     RGY_ERR createLUT(const NVEncFilterParamCurves *prm);
 

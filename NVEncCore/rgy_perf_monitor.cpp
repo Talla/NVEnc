@@ -36,6 +36,7 @@
 #include <string>
 #include "rgy_status.h"
 #include "rgy_perf_monitor.h"
+#include "rgy_output.h"
 #include "rgy_resource.h"
 #include "cpu_info.h"
 #include "rgy_osdep.h"
@@ -52,82 +53,6 @@
 #include <sys/resource.h>
 
 #endif //#if defined(_WIN32) || defined(_WIN64)
-
-#if ENABLE_METRIC_FRAMEWORK
-#pragma comment(lib, "gmframework.lib")
-#pragma comment(lib, "building_blocks.lib")
-
-static const char *METRIC_NAMES[] = {
-    "com.intel.media.mfx_usage",
-    "com.intel.media.eu_usage",
-    //"com.intel.gpu.avg_gpu_core_frequency_mhz",
-};
-
-void CQSVConsumer::SetValue(const std::string& metricName, double value) {
-    if (metricName == METRIC_NAMES[0]) {
-        m_QSVInfo.dMFXLoad = value;
-    } else if (metricName == METRIC_NAMES[1]) {
-        m_QSVInfo.dEULoad = value;
-    } else if (metricName == METRIC_NAMES[2]) {
-        m_QSVInfo.dGPUFreq = value;
-    }
-}
-
-#pragma warning(push)
-#pragma warning(disable: 4100)
-void CQSVConsumer::OnMetricUpdated(uint32_t count, MetricHandle * metrics, const uint64_t * types, const void ** buffers, uint64_t * sizes) {
-    m_bInfoValid = true;
-    for (uint32_t i = 0; i < count; i++) {
-        const auto& metricName = m_MetricsUsed[metrics[i]];
-        switch (types[i]) {
-        case DM_OPCODE_TIME_STAMPED_DOUBLE:
-        {
-            DM_UINT64 tsc;
-            DM_DOUBLE value;
-            if (Decode_TIME_STAMPED_DOUBLE(&buffers[i], &tsc, &value)) {
-                SetValue(metricName, value);
-            }
-        }
-        break;
-        case DM_OPCODE_TIME_STAMPED_FLOAT:
-        {
-            DM_UINT64 tsc;
-            DM_FLOAT value;
-            if (Decode_TIME_STAMPED_FLOAT(&buffers[i], &tsc, &value)) {
-                SetValue(metricName, value);
-            }
-        }
-        break;
-        case DM_OPCODE_TIME_STAMPED_UINT64:
-        {
-            DM_UINT64 tsc;
-            DM_UINT64 value;
-            if (Decode_TIME_STAMPED_UINT64(&buffers[i], &tsc, &value)) {
-                SetValue(metricName, (double)value);
-            }
-        }
-        break;
-        case DM_OPCODE_TIME_STAMPED_UINT32:
-        {
-            DM_UINT64 tsc;
-            DM_UINT32 value;
-            if (Decode_TIME_STAMPED_UINT32(&buffers[i], &tsc, &value)) {
-                SetValue(metricName, value);
-            }
-        }
-        break;
-        default:
-            break;
-        }
-    }
-};
-#pragma warning(pop)
-
-void CQSVConsumer::AddMetrics(const std::map<MetricHandle, std::string>& metrics) {
-    m_MetricsUsed.insert(metrics.cbegin(), metrics.cend());
-}
-
-#endif //#if ENABLE_METRIC_FRAMEWORK
 
 #if ENCODER_NVENC
 #if ENABLE_NVML
@@ -158,6 +83,15 @@ const TCHAR *nvmlErrStr(nvmlReturn_t ret) {
     }
 }
 
+static std::string nvmlLoaderError() {
+#if defined(_WIN32) || defined(_WIN64)
+    return std::string();
+#else
+    const auto error = dlerror();
+    return (error != nullptr) ? error : std::string();
+#endif
+}
+
 
 nvmlReturn_t NVMLMonitor::LoadDll() {
     if (m_hDll) {
@@ -165,24 +99,60 @@ nvmlReturn_t NVMLMonitor::LoadDll() {
     }
     m_hDll = RGY_LOAD_LIBRARY(NVML_DLL_PATH);
     if (m_hDll == NULL) {
-#if defined(_WIN32) || defined(_WIN64)
-        m_hDll = RGY_LOAD_LIBRARY(_T("nvml.dll"));
-#endif //#if defined(_WIN32) || defined(_WIN64)
-        if (m_hDll == NULL) {
-            return NVML_ERROR_NOT_FOUND;
+        const auto primaryLoadError = nvmlLoaderError();
+        if (m_log) {
+            if (primaryLoadError.length() > 0) {
+                m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: failed to load \"%s\": %s; trying \"%s\".\n"),
+                    NVML_DLL_PATH, char_to_tstring(primaryLoadError).c_str(), NVML_DLL_PATH_FALLBACK);
+            } else {
+                m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: failed to load \"%s\", trying \"%s\".\n"), NVML_DLL_PATH, NVML_DLL_PATH_FALLBACK);
+            }
         }
+        m_hDll = RGY_LOAD_LIBRARY(NVML_DLL_PATH_FALLBACK);
+        if (m_hDll == NULL) {
+            const auto fallbackLoadError = nvmlLoaderError();
+            m_lastErrorFunction = "LoadLibrary(" + tchar_to_string(NVML_DLL_PATH) + ", " + tchar_to_string(NVML_DLL_PATH_FALLBACK) + ")";
+            m_lastErrorDetail = primaryLoadError;
+            if (m_lastErrorDetail.length() > 0 && fallbackLoadError.length() > 0) {
+                m_lastErrorDetail += "; ";
+            }
+            m_lastErrorDetail += fallbackLoadError;
+            return NVML_ERROR_LIBRARY_NOT_FOUND;
+        }
+        if (m_log) {
+            m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: loaded \"%s\".\n"), NVML_DLL_PATH_FALLBACK);
+        }
+    } else if (m_log) {
+        m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: loaded \"%s\".\n"), NVML_DLL_PATH);
     }
 #define LOAD_NVML_FUNC(x) { \
     if ( NULL == (m_func.f_ ## x = (pf ## x)RGY_GET_PROC_ADDRESS(m_hDll, #x )) ) { \
         memset(&m_func, 0, sizeof(m_func)); \
-        return NVML_ERROR_NOT_FOUND; \
+        m_lastErrorFunction = #x; \
+        m_lastErrorDetail = nvmlLoaderError(); \
+        return NVML_ERROR_FUNCTION_NOT_FOUND; \
     } \
 }
-    LOAD_NVML_FUNC(nvmlInit);
+#define LOAD_NVML_FUNC_VERSIONED(x, versioned_name) { \
+    m_func.f_ ## x = (pf ## x)RGY_GET_PROC_ADDRESS(m_hDll, versioned_name); \
+    /* バージョン付きエントリポイントを持たない旧ドライバとの互換性を維持する。 */ \
+    if (m_func.f_ ## x == NULL) { \
+        m_func.f_ ## x = (pf ## x)RGY_GET_PROC_ADDRESS(m_hDll, #x); \
+    } \
+    if (m_func.f_ ## x == NULL) { \
+        memset(&m_func, 0, sizeof(m_func)); \
+        m_lastErrorFunction = versioned_name; \
+        m_lastErrorDetail = nvmlLoaderError(); \
+        return NVML_ERROR_FUNCTION_NOT_FOUND; \
+    } \
+}
+    // nvml.hではこれらのAPIは_v2に置換されるが、LOAD_NVML_FUNC内で文字列化すると
+    // マクロ展開が抑止され、旧APIをロードしてしまう。
+    LOAD_NVML_FUNC_VERSIONED(nvmlInit, "nvmlInit_v2");
     LOAD_NVML_FUNC(nvmlShutdown);
     LOAD_NVML_FUNC(nvmlErrorString);
-    LOAD_NVML_FUNC(nvmlDeviceGetCount);
-    LOAD_NVML_FUNC(nvmlDeviceGetHandleByPciBusId);
+    LOAD_NVML_FUNC_VERSIONED(nvmlDeviceGetCount, "nvmlDeviceGetCount_v2");
+    LOAD_NVML_FUNC_VERSIONED(nvmlDeviceGetHandleByPciBusId, "nvmlDeviceGetHandleByPciBusId_v2");
     LOAD_NVML_FUNC(nvmlDeviceGetUtilizationRates);
     LOAD_NVML_FUNC(nvmlDeviceGetEncoderUtilization);
     LOAD_NVML_FUNC(nvmlDeviceGetDecoderUtilization);
@@ -195,24 +165,38 @@ nvmlReturn_t NVMLMonitor::LoadDll() {
     LOAD_NVML_FUNC(nvmlDeviceGetMaxPcieLinkWidth);
     LOAD_NVML_FUNC(nvmlSystemGetDriverVersion);
     LOAD_NVML_FUNC(nvmlSystemGetNVMLVersion);
+    if (m_log) {
+        m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: loaded API functions.\n"));
+    }
 
     return NVML_SUCCESS;
 
 #undef LOAD_NVML_FUNC
+#undef LOAD_NVML_FUNC_VERSIONED
 }
 
 nvmlReturn_t NVMLMonitor::Init(const std::string& pciBusId) {
+    m_lastErrorFunction.clear();
+    m_lastErrorDetail.clear();
     auto ret = LoadDll();
     if (ret != NVML_SUCCESS) {
         return ret;
     }
     ret = m_func.f_nvmlInit();
     if (ret != NVML_SUCCESS) {
+        m_lastErrorFunction = "nvmlInit_v2";
         return ret;
+    }
+    if (m_log) {
+        m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: nvmlInit: success.\n"));
     }
     ret = m_func.f_nvmlDeviceGetHandleByPciBusId(pciBusId.c_str(), &m_device);
     if (ret != NVML_SUCCESS) {
+        m_lastErrorFunction = "nvmlDeviceGetHandleByPciBusId_v2";
         return ret;
+    }
+    if (m_log) {
+        m_log->write(RGY_LOG_DEBUG, m_logType, _T("NVML: nvmlDeviceGetHandleByPciBusId(\"%s\"): success.\n"), char_to_tstring(pciBusId).c_str());
     }
     return NVML_SUCCESS;
 }
@@ -471,11 +455,6 @@ CPerfMonitor::CPerfMonitor() :
     m_nSelectOutputPlot(0),
     m_QueueInfo(),
     m_pRGYLog(),
-#if ENABLE_METRIC_FRAMEWORK
-    m_pLoader(nullptr),
-    m_pManager(),
-    m_Consumer(),
-#endif //#if ENABLE_METRIC_FRAMEWORK
 #if ENABLE_NVML
     m_nvmlMonitor(),
     m_nvmlInfo(),
@@ -491,9 +470,6 @@ CPerfMonitor::CPerfMonitor() :
 {
     memset(m_info, 0, sizeof(m_info));
     memset(&m_QueueInfo, 0, sizeof(m_QueueInfo));
-#if ENABLE_METRIC_FRAMEWORK
-    m_pManager = nullptr;
-#endif //#if ENABLE_METRIC_FRAMEWORK
 #if ENABLE_GPUZ_INFO
     memset(&m_GPUZInfo, 0, sizeof(m_GPUZInfo));
 #endif //#if ENABLE_GPUZ_INFO
@@ -518,15 +494,6 @@ void CPerfMonitor::clear() {
 #endif //#if ENABLE_PERF_COUNTER
     memset(m_info, 0, sizeof(m_info));
     memset(&m_QueueInfo, 0, sizeof(m_QueueInfo));
-#if ENABLE_METRIC_FRAMEWORK
-    if (m_pManager) {
-        const auto metricsUsed = m_Consumer.getMetricUsed();
-        for (auto metric = metricsUsed.cbegin(); metric != metricsUsed.cend(); metric++) {
-            m_pManager->UnsubscribeMetric(m_Consumer, metric->first);
-        }
-    }
-    m_pManager.reset();
-#endif //#if ENABLE_METRIC_FRAMEWORK
 #if ENABLE_NVML
     m_nvmlMonitor.reset();
 #endif //#if ENABLE_NVML
@@ -615,9 +582,6 @@ std::string CPerfMonitor::write_header(int nSelect) {
     if (nSelect & PERF_MONITOR_GPU_CLOCK) {
         str += ",gpu clock (MHz)";
     }
-    if (nSelect & PERF_MONITOR_MFX_LOAD) {
-        str += ",mfx load (%)";
-    }
     if (nSelect & PERF_MONITOR_VEE_LOAD) {
         str += ",video encoder load (%)";
     }
@@ -678,6 +642,10 @@ std::string CPerfMonitor::write_header(int nSelect) {
 
 #if ENABLE_PERF_COUNTER
 void CPerfMonitor::runCounterThread() {
+#if ENCODER_QSV
+    // Init前とmonitor初期化内の両入口を止め、常駐でWMIthreadを生成しない。
+    if (rgy_output_is_preview_server_mode()) return;
+#endif
     if (!m_perfCounter) {
         OSVERSIONINFOEXW osver;
         getOSVersion(&osver);
@@ -702,7 +670,15 @@ int CPerfMonitor::init(tstring filename, const TCHAR *pPythonPath,
     m_luid = prm->luid;
     m_pid = GetCurrentProcessId();
 
+#if defined(_WIN32) || defined(_WIN64)
     m_nCreateTime100ns = (int64_t)(clock() * (1e7 / CLOCKS_PER_SEC) + 0.5);
+#else
+    // 実時間基準として CLOCK_MONOTONIC を 100ns 単位で保持する。
+    // 従来は clock() (＝プロセスCPU時間) を使っており、CPU使用率・fps_avg・IO速度が実時間基準になっていなかった。
+    struct timespec ts_create = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts_create);
+    m_nCreateTime100ns = (int64_t)ts_create.tv_sec * 10000000ll + (int64_t)ts_create.tv_nsec / 100ll;
+#endif
     m_sMonitorFilename = filename;
     m_nInterval = interval;
     m_nSelectOutputPlot = nSelectOutputPlot;
@@ -720,77 +696,22 @@ int CPerfMonitor::init(tstring filename, const TCHAR *pPythonPath,
             return 1;
         }
     }
-#if ENABLE_METRIC_FRAMEWORK
-    //LoadAllを使用する場合、下記のように使わないモジュールを書くことで取得するモジュールを制限できる
-    //putenv("GM_EXTENSION_LIB_SKIP_LIST=SEPPublisher,PVRPublisher,CPUInfoPublisher,RenderPerfPublisher");
-    m_pLoader = ExtensionLoader::Create();
-    //m_pLoader->AddSearchPath(loadPath.c_str());
-    if (m_pLoader->Load("DefaultManager") == 0) {
-        AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load DefaultManager\n"));
-    } else if (m_pLoader->CommitExtensions() == 0) {
-    //} else if (m_pLoader->Load("LogPublisher") == 0) {
-        //AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load LogPublisher\n"));
-    //下記のようにLoadAllでもよいが非常に重い
-    //} else if (m_pLoader->LoadAll() == 0) {
-        //AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load Metric dlls\n"));
-    //mfxの使用率をとるには下記の2つが必要
-    } else if (m_pLoader->Load("MediaPerfPublisher") == 0) {
-        AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load MediaPerfPublisher\n"));
-    } else if (m_pLoader->Load("RenderPerfPublisher") == 0) {
-        AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load RenderPerfPublisher\n"));
-    //以下でGPU平均使用率などがとれるはずだが・・・
-    //} else if (m_pLoader->Load("GfxDrvSampledPublisher") == 0) {
-        //AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to load GfxDrvSampledPublisher\n"));
-    } else if (m_pLoader->CommitExtensions() == 0) {
-        //AddMessage(RGY_LOG_DEBUG, _T("PerfMonitor: Failed to CommitExtensions\n"));
-    } else {
-        //定義した情報の受け取り口を登録
-        m_pLoader->AddExtension("CQSVConsumer", &m_Consumer);
-        m_pManager.reset(GM_GET_DEFAULT_CLIENT_MANAGER(m_pLoader));
-        if (m_pManager == nullptr) {
-            AddMessage(RGY_LOG_WARN, _T("No default Client Manager available\n"));
-        } else {
-            RegistrySearcher regsearcher(m_pManager.get(), RESOURCE_TYPE_METRIC, PAYLOAD_TYPE_ANY, 0);
-            std::map<MetricHandle, std::string> validMetrics;
-            for (int i = 0; i < _countof(METRIC_NAMES); i++) {
-                PathHandle h = regsearcher[METRIC_NAMES[i]];
-                if (h != 0) {
-                    validMetrics[h] = METRIC_NAMES[i];
-                }
-            }
-            std::map<MetricHandle, std::string> subscribedMetrics;
-            for (auto metric = validMetrics.cbegin(); metric != validMetrics.cend(); metric++) {
-                GM_STATUS status = m_pManager->SubscribeMetric(m_Consumer.GetHandle(), metric->first);
-                if (GM_STATUS_SUCCESS != status) {
-                    AddMessage(RGY_LOG_WARN, _T("Failure to subscribe %s metric: %d.\n"), char_to_tstring(metric->second).c_str(), status);
-                } else {
-                    AddMessage(RGY_LOG_DEBUG, _T("subscribed %s metric\n"), char_to_tstring(metric->second).c_str());
-                    subscribedMetrics[metric->first] = metric->second;
-                }
-            }
-            m_Consumer.AddMetrics(subscribedMetrics);
-            if (subscribedMetrics.size() != _countof(METRIC_NAMES)) {
-                AddMessage(RGY_LOG_DEBUG, _T("metrics was not fully load, disable metric framework features.\n"));
-                if (m_pManager) {
-                    const auto metricsUsed = m_Consumer.getMetricUsed();
-                    for (auto metric = metricsUsed.cbegin(); metric != metricsUsed.cend(); metric++) {
-                        m_pManager->UnsubscribeMetric(m_Consumer, metric->first);
-                    }
-                }
-                m_pManager.reset();
-            }
-        }
-    }
-#endif //#if ENABLE_METRIC_FRAMEWORK
 #if ENABLE_NVML
     if (prm->pciBusId.length() > 0) {
-        m_nvmlMonitor = std::make_unique<NVMLMonitor>();
+        m_nvmlMonitor = std::make_unique<NVMLMonitor>(m_pRGYLog, RGY_LOGT_PERF_MONITOR);
         auto nvml_ret = m_nvmlMonitor->Init(prm->pciBusId);
         if (nvml_ret != NVML_SUCCESS) {
-            AddMessage(RGY_LOG_INFO, _T("Failed to start NVML Monitoring for \"%s\": %s.\n"), char_to_tstring(prm->pciBusId).c_str(), nvmlErrStr(nvml_ret));
+            if (m_nvmlMonitor->lastErrorDetail().length() > 0) {
+                AddMessage(RGY_LOG_INFO, _T("Failed to start NVML Monitoring for \"%s\" at %s: %s (%s).\n"),
+                    char_to_tstring(prm->pciBusId).c_str(), char_to_tstring(m_nvmlMonitor->lastErrorFunction()).c_str(), nvmlErrStr(nvml_ret),
+                    char_to_tstring(m_nvmlMonitor->lastErrorDetail()).c_str());
+            } else {
+                AddMessage(RGY_LOG_INFO, _T("Failed to start NVML Monitoring for \"%s\" at %s: %s.\n"),
+                    char_to_tstring(prm->pciBusId).c_str(), char_to_tstring(m_nvmlMonitor->lastErrorFunction()).c_str(), nvmlErrStr(nvml_ret));
+            }
             m_nvmlMonitor.reset();
         } else {
-            AddMessage(RGY_LOG_DEBUG, _T("Eanble NVML Monitoring\n"));
+            AddMessage(RGY_LOG_DEBUG, _T("Enabled NVML Monitoring\n"));
         }
     }
 #else
@@ -863,16 +784,12 @@ int CPerfMonitor::init(tstring filename, const TCHAR *pPythonPath,
     m_nSelectCheck &= (~PERF_MONITOR_THREAD_IN);
     m_nSelectCheck &= (~PERF_MONITOR_GPU_CLOCK);
     m_nSelectCheck &= (~PERF_MONITOR_GPU_LOAD);
-    m_nSelectCheck &= (~PERF_MONITOR_MFX_LOAD);
 #endif //#if defined(_WIN32) || defined(_WIN64)
 
 #if ENCODER_QSV
     m_nSelectCheck &= (~PERF_MONITOR_VED_LOAD);
     m_nSelectCheck &= (~PERF_MONITOR_VEE_LOAD);
     m_nSelectCheck &= (~PERF_MONITOR_VE_CLOCK);
-#endif
-#if ENCODER_NVENC
-    m_nSelectCheck &= (~PERF_MONITOR_MFX_LOAD);
 #endif
 
     m_nSelectOutputLog &= m_nSelectCheck;
@@ -944,20 +861,8 @@ void CPerfMonitor::check() {
     const double time_diff_inv = 1.0 / (pInfoNew->time_us - pInfoOld->time_us);
 #endif //#if defined(_WIN32) || defined(_WIN64)
     //GPU情報
-    bool qsv_metric = false;
     m_bGPUZInfoValid = false;
     pInfoNew->gpu_info_valid = FALSE;
-#if ENABLE_METRIC_FRAMEWORK
-    QSVGPUInfo qsvinfo = { 0 };
-    if (m_Consumer.getMFXLoad(&qsvinfo)) {
-        qsv_metric = true;
-        pInfoNew->gpu_info_valid = TRUE;
-        pInfoNew->mfx_load_percent = qsvinfo.dMFXLoad;
-        pInfoNew->gpu_load_percent = qsvinfo.dEULoad;
-        pInfoNew->gpu_clock = qsvinfo.dGPUFreq;
-    } else {
-#endif //#if ENABLE_METRIC_FRAMEWORK
-    pInfoNew->gpu_info_valid   = FALSE;
     pInfoNew->gpu_clock = 0.0;
     pInfoNew->gpu_load_percent = 0.0;
     pInfoNew->ve_clock = 0.0;
@@ -1002,14 +907,12 @@ void CPerfMonitor::check() {
             pInfoNew->gpu_clock = gpu_core_clock(&m_GPUZInfo);
         }
 #endif //#if ENABLE_GPUZ_INFO
-#if ENABLE_METRIC_FRAMEWORK || ENABLE_NVML
+#if ENABLE_NVML
     }
-#endif //#if ENABLE_METRIC_FRAMEWORK || ENABLE_NVML
+#endif //#if ENABLE_NVML
 #if ENABLE_PERF_COUNTER
     if (m_perfCounter) {
-        if (!qsv_metric) { //QSVではMETRIC_FRAMEWORKの値を優先する
-            pInfoNew->vee_load_percent = 0.0;
-        }
+        pInfoNew->vee_load_percent = 0.0;
         pInfoNew->gpu_load_percent = 0.0;
         pInfoNew->ved_load_percent = 0.0;
         std::vector<CounterEntry> counters;
@@ -1019,11 +922,9 @@ void CPerfMonitor::check() {
         }
         if (counters.size() > 0) {
             pInfoNew->gpu_info_valid = TRUE;
-            if (!qsv_metric) { //QSVではMETRIC_FRAMEWORKの値を優先する
-                pInfoNew->vee_load_percent = std::max(
-                    RGYGPUCounterWinEntries(counters).filter_type(L"encode").max(),
-                    RGYGPUCounterWinEntries(counters).filter_type(L"codec").max()); //vce rx5xxx
-            }
+            pInfoNew->vee_load_percent = std::max(
+                RGYGPUCounterWinEntries(counters).filter_type(L"encode").max(),
+                RGYGPUCounterWinEntries(counters).filter_type(L"codec").max()); //vce rx5xxx
             pInfoNew->gpu_load_percent = std::max(std::max(std::max(
                 RGYGPUCounterWinEntries(counters).filter_type(L"cuda").max(), //nvenc
                 RGYGPUCounterWinEntries(counters).filter_type(L"compute").max()), //vce-opencl
@@ -1039,11 +940,13 @@ void CPerfMonitor::check() {
     getrusage(RUSAGE_SELF, &usage);
 
     //現在時間
-    uint64_t current_time = clock() * (1e7 / CLOCKS_PER_SEC);
+    struct timespec ts_now = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &ts_now);
+    uint64_t current_time = (uint64_t)ts_now.tv_sec * 10000000ull + (uint64_t)ts_now.tv_nsec / 100ull;
 
     std::string proc_dir = strsprintf("/proc/%d/", (int)getpid());
     //メモリ情報
-    FILE *fp_mem = popen((std::string("cat ") + proc_dir + std::string("status")).c_str(), "r");
+    FILE *fp_mem = fopen((proc_dir + "status").c_str(), "r");
     if (fp_mem) {
         char buffer[2048] = { 0 };
         while (NULL != fgets(buffer, _countof(buffer), fp_mem)) {
@@ -1059,10 +962,10 @@ void CPerfMonitor::check() {
                 }
             }
         }
-        pclose(fp_mem);
+        fclose(fp_mem);
     }
-    //IO情報
-    FILE *fp_io = popen((std::string("cat ") + proc_dir + std::string("io")).c_str(), "r");
+    //IO情報。カーネル設定などにより存在しない場合は、前回の値を維持する。
+    FILE *fp_io = fopen((proc_dir + "io").c_str(), "r");
     if (fp_io) {
         char buffer[2048] = { 0 };
         while (NULL != fgets(buffer, _countof(buffer), fp_io)) {
@@ -1078,7 +981,7 @@ void CPerfMonitor::check() {
                 }
             }
         }
-        pclose(fp_io);
+        fclose(fp_io);
     }
 
     //CPU情報
@@ -1240,9 +1143,6 @@ std::string CPerfMonitor::write(int nSelect) {
     if (nSelect & PERF_MONITOR_GPU_CLOCK) {
         str += strsprintf(",%lf", pInfo->gpu_clock);
     }
-    if (nSelect & PERF_MONITOR_MFX_LOAD) {
-        str += strsprintf(",%lf", pInfo->mfx_load_percent);
-    }
     if (nSelect & PERF_MONITOR_VEE_LOAD) {
         str += strsprintf(",%lf", pInfo->vee_load_percent);
     }
@@ -1254,8 +1154,8 @@ std::string CPerfMonitor::write(int nSelect) {
     }
     if (nSelect & PERF_MONITOR_PCIE_LOAD) {
         str += strsprintf(",PCIe %dx%d", pInfo->pcie_gen, pInfo->pcie_link);
-        str += strsprintf(",%lf", pInfo->pcie_throughput_tx_per_sec);
-        str += strsprintf(",%lf", pInfo->pcie_throughput_rx_per_sec);
+        str += strsprintf(",%lf", (double)pInfo->pcie_throughput_tx_per_sec);
+        str += strsprintf(",%lf", (double)pInfo->pcie_throughput_rx_per_sec);
     }
     if (nSelect & PERF_MONITOR_QUEUE_VID_IN) {
         str += strsprintf(",%d", (int)m_QueueInfo.usage_vid_in);

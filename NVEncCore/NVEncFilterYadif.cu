@@ -179,8 +179,8 @@ cudaError_t setTexFieldYadif(cudaTextureObject_t& texSrc, const RGYFrameInfo *pF
 
     cudaTextureDesc texDescSrc;
     memset(&texDescSrc, 0, sizeof(texDescSrc));
-    texDescSrc.addressMode[0]   = cudaAddressModeWrap;
-    texDescSrc.addressMode[1]   = cudaAddressModeWrap;
+    texDescSrc.addressMode[0]   = cudaAddressModeClamp;
+    texDescSrc.addressMode[1]   = cudaAddressModeClamp;
     texDescSrc.filterMode       = cudaFilterModePoint;
     texDescSrc.readMode         = cudaReadModeElementType;
     texDescSrc.normalizedCoords = 0;
@@ -295,7 +295,7 @@ RGY_ERR NVEncFilterYadifSource::add(const RGYFrameInfo *pInputFrame, cudaStream_
     auto pDstFrame = get(iframe);
     auto sts = copyFrameAsync(&pDstFrame->frame, pInputFrame, stream);
     if (sts != RGY_ERR_NONE) {
-        return RGY_ERR_NONE;
+        return sts;
     }
     copyFrameProp(&pDstFrame->frame, pInputFrame);
     return RGY_ERR_NONE;

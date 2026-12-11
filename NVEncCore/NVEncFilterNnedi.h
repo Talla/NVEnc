@@ -1,10 +1,10 @@
 ﻿// -----------------------------------------------------------------------------------------
-// NVEnc by rigaya
+// QSVEnc/NVEnc/VCEEnc by rigaya
 // -----------------------------------------------------------------------------------------
 //
 // The MIT License
 //
-// Copyright (c) 2014-2016 rigaya
+// Copyright (c) 2026 rigaya
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -29,51 +29,97 @@
 #pragma once
 
 #include "NVEncFilter.h"
-#include "rgy_prm.h"
+#include "rgy_filter_nnedi_field.h"
+#include "rgy_filter_nnedi_weights.h"
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
 
-enum NnediTargetField {
-    NNEDI_GEN_FIELD_UNKNOWN = -1,
-    NNEDI_GEN_FIELD_TOP = 0,
-    NNEDI_GEN_FIELD_BOTTOM
+struct RGYNnediParam {
+    static constexpr uint32_t WEIGHTS_FILE_SIZE = 13574928u;
+
+    bool enable;
+    std::array<bool, 4> processPlane;
+    VppNnediField field;
+    VppNnediNSize nsize;
+    int nns;
+    VppNnediQuality quality;
+    int prescreen;
+    VppNnediErrorType errortype;
+    int clamp;
+    bool doubleHeight;
+    tstring weightfile;
+
+    RGYNnediParam();
+    bool operator==(const RGYNnediParam& x) const;
+    bool operator!=(const RGYNnediParam& x) const;
+    tstring print() const;
 };
+
+struct RGYNnediNSizeDesc {
+    int xdia;
+    int ydia;
+};
+
+const RGYNnediNSizeDesc& rgy_nnedi_nsize_desc(int nsize);
+int rgy_nnedi_nns_value(int nns);
+int rgy_nnedi_nns_index(int nns);
 
 class NVEncFilterParamNnedi : public NVEncFilterParam {
 public:
-    VppNnedi nnedi;
+    RGYNnediParam nnedi;
     std::pair<int, int> compute_capability;
     HMODULE hModule;
     rgy_rational<int> timebase;
+    bool skipUnprocessedChromaCopy;
 
-    NVEncFilterParamNnedi() : nnedi(), compute_capability(std::make_pair(0, 0)), hModule(NULL), timebase() {};
+    NVEncFilterParamNnedi();
     virtual ~NVEncFilterParamNnedi() {};
-    virtual tstring print() const override;
+    virtual tstring print() const override { return nnedi.print(); };
 };
 
 class NVEncFilterNnedi : public NVEncFilter {
 public:
-    static const int weight_loop_1;
-    static const int sizeNX[];
-    static const int sizeNY[];
-    static const int sizeNN[];
-    static const int maxVal = 65535 >> 8;
-public:
     NVEncFilterNnedi();
     virtual ~NVEncFilterNnedi();
+    // 単一フィールド補間は現在フレーム内で完結するが、bob系は出力レートを変える。
+    virtual bool dependsOnHistory(const RGYParamVpp& prm) const override {
+        switch (prm.nnedi.field) {
+        case VPP_NNEDI_FIELD_AUTO:
+        case VPP_NNEDI_FIELD_TOP:
+        case VPP_NNEDI_FIELD_BOTTOM:
+            return false;
+        default:
+            return true;
+        }
+    }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
+
+    RGY_ERR validateParam(const RGYNnediParam& prm);
+    std::shared_ptr<const std::vector<uint8_t>> readWeights(const tstring& weightFile, HMODULE hModule);
+
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
     virtual void close() override;
-    virtual RGY_ERR checkParam(const std::shared_ptr<NVEncFilterParamNnedi> pParam);
-    virtual RGY_ERR initParams(const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam);
-    void setBobTimestamp(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames);
 
-    template<typename TypeWeight>
-    void setWeight0(TypeWeight *ptrDst, const float *ptrW, const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam);
+    RGY_ERR initParams(const std::shared_ptr<NVEncFilterParamNnedi> prm);
+    bool getInputTff(const RGYFrameInfo *frame) const;
+    void setDoubleRateTimestamp(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames) const;
+    RGY_ERR prepareFieldReference(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
+    RGY_ERR classifyPixelsAndSeedOutput(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
+    RGY_ERR resolveClassifiedPixels(const RGYFrameInfo *pInputFrame, int outputSlot, const RGYNnediFrameMap& frameMap, cudaStream_t stream);
 
-    template<typename TypeWeight>
-    void setWeight1(TypeWeight *ptrDst, const float *ptrW, const std::shared_ptr<NVEncFilterParamNnedi> pNnediParam);
-    virtual shared_ptr<const float> readWeights(const tstring& weightFile, HMODULE hModule);
-
-    CUMemBuf m_weight0;
-    std::array<CUMemBuf, 2> m_weight1;
+    std::shared_ptr<const std::vector<uint8_t>> m_weights;
+    RGYFilterNnediTransformedWeights m_transformedWeights;
+    std::vector<std::unique_ptr<CUFrameBuf>> m_refBuf;
+    std::unique_ptr<CUMemBuf> m_prescreenerWeightBuf;
+    std::unique_ptr<CUMemBuf> m_predictorWeightBuf;
+    std::vector<std::unique_ptr<CUMemBuf>> m_workNNBuf;
+    std::vector<std::unique_ptr<CUMemBuf>> m_numBlocksBuf;
+    int m_tileGroupsX;
+    int m_tileRows;
+    int m_predLocalX;
+    int m_predLocalY;
+    bool m_defaultTff;
 };

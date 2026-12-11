@@ -36,10 +36,14 @@
 #include "rgy_env.h"
 #include "NVEncDevice.h"
 #include "NVEncUtil.h"
+#include "NVEncProbe.h"
 #include "rgy_device_info_cache_nvenc.h"
 #include "rgy_perf_monitor.h"
 #include <chrono>
 #include <mutex>
+#if ENABLE_D3D11
+#include <cuda_d3d11_interop.h>
+#endif
 
 #define INIT_CONFIG_EX
 
@@ -47,8 +51,14 @@ bool check_if_nvcuda_dll_available() {
 #if defined(_WIN32) || defined(_WIN64)
     //check for nvcuda.dll
     HMODULE hModule = LoadLibrary(_T("nvcuda.dll"));
-    if (hModule == NULL)
+    if (hModule == NULL) {
+#if ENABLE_PROBE_BUILD
+        const auto error = GetLastError();
+        // ERROR_MOD_NOT_FOUNDでは間接依存の欠落も報告される。
+        rgy_probe::remember_failure(rgy_probe::failure("library_load_failed", "LoadLibrary", error, nullptr, "nvcuda.dll"));
+#endif
         return false;
+    }
     FreeLibrary(hModule);
 #endif //#if defined(_WIN32) || defined(_WIN64)
     return true;
@@ -70,10 +80,11 @@ bool check_if_nvcuda_dll_available() {
 
 //前提とするAPIバージョンのチェック
 static_assert(NVENCAPI_MAJOR_VERSION == 13);
-static_assert(NVENCAPI_MINOR_VERSION == 0);
+static_assert(NVENCAPI_MINOR_VERSION == 1);
 //対応するAPIバージョンの管理
 static constexpr auto API_VER_LIST = make_array<uint32_t>(
     nvenc_api_ver(NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION),
+    nvenc_api_ver(13, 0),
     nvenc_api_ver(12, 2),
     nvenc_api_ver(12, 1),
     nvenc_api_ver(12, 0),
@@ -85,6 +96,15 @@ static constexpr auto API_VER_LIST = make_array<uint32_t>(
 );
 
 namespace {
+
+#if ENABLE_PROBE_BUILD
+void record_nvenc_failure(const char *reason, const char *api, NVENCSTATUS status) {
+    if (status == NV_ENC_ERR_INVALID_VERSION) {
+        reason = "driver_api_mismatch";
+    }
+    rgy_probe::remember_failure(rgy_probe::failure(reason, api, static_cast<int>(status), _nvencGetErrorEnum(status)));
+}
+#endif
 
 std::mutex g_nvencFeatureCacheMutex;
 std::map<std::string, std::vector<NVEncCodecFeature>> g_nvencFeatureCache;
@@ -130,7 +150,7 @@ void NVEncoder::setStructVer(NV_ENC_INITIALIZE_PARAMS& obj) const {
         //API 12.1までは6
         obj.version = NVENC_STRUCT_VER1(6, m_apiVer);
     } else {
-        //API 12.0までは7
+        //API 12.0までは5
         obj.version = NVENC_STRUCT_VER1(5, m_apiVer);
     }
 }
@@ -164,7 +184,7 @@ void NVEncoder::setStructVer(NV_ENC_PIC_PARAMS& obj) const {
         //API 12.1までは6
         obj.version = NVENC_STRUCT_VER1(6, m_apiVer);
     } else {
-        //API 11.1までは7
+        //API 11.1までは4
         obj.version = NVENC_STRUCT_VER1(4, m_apiVer);
     }
 }
@@ -446,6 +466,7 @@ NVENCSTATUS NVEncoder::NvEncDestroyBitstreamBuffer(NV_ENC_OUTPUT_PTR bitstreamBu
 NVENCSTATUS NVEncoder::NvEncLockBitstream(NV_ENC_LOCK_BITSTREAM *lockBitstreamBufferParams) {
     NVENCSTATUS nvStatus = m_pEncodeAPI->nvEncLockBitstream(m_hEncoder, lockBitstreamBufferParams);
     if (nvStatus != NV_ENC_SUCCESS) {
+        RGY_PROBE(record_nvenc_failure("encode_failed", "nvEncLockBitstream", nvStatus));
         NVPrintFuncError(_T("nvEncLockBitstream"), nvStatus);
         return nvStatus;
     }
@@ -499,6 +520,7 @@ NVENCSTATUS NVEncoder::NvEncReconfigureEncoder(NV_ENC_RECONFIGURE_PARAMS *reconf
 NVENCSTATUS NVEncoder::NvEncEncodePicture(NV_ENC_PIC_PARAMS *picParams) {
     NVENCSTATUS nvStatus = m_pEncodeAPI->nvEncEncodePicture(m_hEncoder, picParams);
     if (nvStatus != NV_ENC_SUCCESS && nvStatus != NV_ENC_ERR_NEED_MORE_INPUT) {
+        RGY_PROBE(record_nvenc_failure("encode_failed", "nvEncEncodePicture", nvStatus));
         NVPrintFuncError(_T("NvEncEncodePicture"), nvStatus);
         return nvStatus;
     }
@@ -655,8 +677,10 @@ NVENCSTATUS NVEncoder::NvEncFlushEncoderQueue(void *hEOSEvent) {
     encPicParams.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
     encPicParams.completionEvent = hEOSEvent;
 
+    RGY_PROBE(rgy_probe::event("drain"));
     NVENCSTATUS nvStatus = m_pEncodeAPI->nvEncEncodePicture(m_hEncoder, &encPicParams);
     if (nvStatus != NV_ENC_SUCCESS) {
+        RGY_PROBE(record_nvenc_failure("encode_failed", "nvEncEncodePicture", nvStatus));
         NVPrintFuncError(_T("nvEncEncodePicture"), nvStatus);
         return nvStatus;
     }
@@ -665,8 +689,20 @@ NVENCSTATUS NVEncoder::NvEncFlushEncoderQueue(void *hEOSEvent) {
 
 NVENCSTATUS NVEncoder::NvEncOpenEncodeSessionEx(void *device, NV_ENC_DEVICE_TYPE deviceType, const int sessionRetry) {
 
+    RGY_PROBE(rgy_probe::event("session_open"));
     MYPROC nvEncodeAPICreateInstance; // function pointer to create instance in nvEncodeAPI
     if (NULL == (nvEncodeAPICreateInstance = (MYPROC)RGY_GET_PROC_ADDRESS(m_hinstLib, "NvEncodeAPICreateInstance"))) {
+#if ENABLE_PROBE_BUILD
+#if defined(_WIN32)
+        const auto error = GetLastError();
+        rgy_probe::remember_failure(rgy_probe::failure("symbol_missing", "GetProcAddress", error, nullptr,
+            rgy_probe::utf8(NVENCODE_API_DLL), "NvEncodeAPICreateInstance"));
+#else
+        const char *error = dlerror();
+        rgy_probe::remember_failure(rgy_probe::failure("symbol_missing", "dlsym", nullptr, error ? rgy_probe::Json(error) : rgy_probe::Json(nullptr),
+            nullptr, "NvEncodeAPICreateInstance"));
+#endif
+#endif
         PrintMes(RGY_LOG_ERROR, _T("Failed to load address of NvEncodeAPICreateInstance from %s.\n"), NVENCODE_API_DLL);
         return NV_ENC_ERR_OUT_OF_MEMORY;
     }
@@ -685,22 +721,26 @@ NVENCSTATUS NVEncoder::NvEncOpenEncodeSessionEx(void *device, NV_ENC_DEVICE_TYPE
     openSessionExParams.reserved = NULL;
 
     NVENCSTATUS nvStatus = NV_ENC_SUCCESS;
+    RGY_PROBE(const char *lastApi = nullptr);
     for (const auto apiver : API_VER_LIST) {
         INIT_STRUCT_BY_APIVER((*m_pEncodeAPI), apiver);
+        RGY_PROBE(lastApi = "NvEncodeAPICreateInstance");
 
         nvStatus = nvEncodeAPICreateInstance(m_pEncodeAPI.get());
         if (nvStatus != NV_ENC_SUCCESS) {
             if (nvStatus == NV_ENC_ERR_INVALID_VERSION) {
-                PrintMes(RGY_LOG_ERROR, _T("Failed to create instance of nvEncodeAPI(ver=0x%x: %d.%d), please consider updating your GPU driver.\n"), apiver, nvenc_api_ver_major(apiver), nvenc_api_ver_minor(apiver));
-            } else {
-                NVPrintFuncError(_T("nvEncodeAPICreateInstance"), nvStatus);
+                PrintMes(RGY_LOG_DEBUG, _T("Failed to create instance of nvEncodeAPI(ver=0x%x: %d.%d), trying an older API version.\n"), apiver, nvenc_api_ver_major(apiver), nvenc_api_ver_minor(apiver));
+                continue;
             }
+            RGY_PROBE(record_nvenc_failure("session_open_failed", lastApi, nvStatus));
+            NVPrintFuncError(_T("nvEncodeAPICreateInstance"), nvStatus);
             return nvStatus;
         }
         PrintMes(RGY_LOG_DEBUG, _T("nvEncodeAPICreateInstance(APIVer=0x%x: %d.%d): Success.\n"), apiver, nvenc_api_ver_major(apiver), nvenc_api_ver_minor(apiver));
 
         openSessionExParams.apiVersion = apiver;
         setStructVer(openSessionExParams, apiver);
+        RGY_PROBE(lastApi = "nvEncOpenEncodeSessionEx");
         nvStatus = m_pEncodeAPI->nvEncOpenEncodeSessionEx(&openSessionExParams, &m_hEncoder);
         if (nvStatus != NV_ENC_ERR_INVALID_VERSION) {
             break;
@@ -739,6 +779,7 @@ NVENCSTATUS NVEncoder::NvEncOpenEncodeSessionEx(void *device, NV_ENC_DEVICE_TYPE
         m_apiVer = openSessionExParams.apiVersion;
         PrintMes(RGY_LOG_DEBUG, _T("Opened Encode Session (API ver %d.%d)\n"), nvenc_api_ver_major(m_apiVer), nvenc_api_ver_minor(m_apiVer));
     } else {
+        RGY_PROBE(record_nvenc_failure("session_open_failed", lastApi, nvStatus));
         NVPrintFuncError(_T("nvEncOpenEncodeSessionEx"), nvStatus);
     }
     return nvStatus;
@@ -746,11 +787,26 @@ NVENCSTATUS NVEncoder::NvEncOpenEncodeSessionEx(void *device, NV_ENC_DEVICE_TYPE
 
 NVENCSTATUS NVEncoder::loadNVEncAPIDLL() {
     if (m_hinstLib == nullptr) {
+        RGY_PROBE(rgy_probe::event("load_library"));
         m_hinstLib = RGY_LOAD_LIBRARY(NVENCODE_API_DLL);
         if (m_hinstLib == nullptr && NVENCODE_API_DLL2 != nullptr) {
             m_hinstLib = RGY_LOAD_LIBRARY(NVENCODE_API_DLL2);
         }
         if (m_hinstLib == nullptr) {
+#if ENABLE_PROBE_BUILD
+#if defined(_WIN32)
+            const auto error = GetLastError();
+            rgy_probe::remember_failure(rgy_probe::failure("library_load_failed", "LoadLibrary", error, nullptr,
+                rgy_probe::utf8(NVENCODE_API_DLL)));
+#else
+            const char *error = dlerror();
+            const std::string diagnostic = error ? error : "";
+            const std::string module = NVENCODE_API_DLL2 ? NVENCODE_API_DLL2 : NVENCODE_API_DLL;
+            const bool missing = diagnostic.find(module + ": cannot open shared object file: No such file or directory") == 0;
+            rgy_probe::remember_failure(rgy_probe::failure(missing ? "library_missing" : "library_load_failed",
+                "dlopen", nullptr, error ? rgy_probe::Json(error) : rgy_probe::Json(nullptr), module));
+#endif
+#endif
             PrintMes(RGY_LOG_ERROR, _T("%s does not exists in your system.\n"), NVENCODE_API_DLL);
             PrintMes(RGY_LOG_ERROR, _T("Please check if the GPU driver is propery installed."));
             return NV_ENC_ERR_OUT_OF_MEMORY;
@@ -786,6 +842,7 @@ NVENCSTATUS NVEncoder::InitSession() {
 NVENCSTATUS NVEncoder::CreateEncoder(NV_ENC_INITIALIZE_PARAMS *initParams) {
     NVENCSTATUS nvStatus;
     if (NV_ENC_SUCCESS != (nvStatus = m_pEncodeAPI->nvEncInitializeEncoder(m_hEncoder, initParams))) {
+        RGY_PROBE(record_nvenc_failure("encoder_init_failed", "nvEncInitializeEncoder", nvStatus));
         NVPrintFuncError(_T("nvEncInitializeEncoder"), nvStatus);
         return nvStatus;
     }
@@ -798,19 +855,23 @@ NVENCSTATUS NVEncoder::SetEncodeCodecList() {
     NVENCSTATUS nvStatus = NV_ENC_SUCCESS;
     uint32_t dwEncodeGUIDCount = 0;
     if (NV_ENC_SUCCESS != (nvStatus = m_pEncodeAPI->nvEncGetEncodeGUIDCount(m_hEncoder, &dwEncodeGUIDCount))) {
+        RGY_PROBE(record_nvenc_failure("encoder_init_failed", "nvEncGetEncodeGUIDCount", nvStatus));
         NVPrintFuncError(_T("nvEncGetEncodeGUIDCount"), nvStatus);
         return nvStatus;
     }
     PrintMes(RGY_LOG_DEBUG, _T("m_pEncodeAPI->nvEncGetEncodeGUIDCount: %d.\n"), dwEncodeGUIDCount);
+    if (dwEncodeGUIDCount == 0) {
+        return NV_ENC_SUCCESS;
+    }
 
     uint32_t uArraysize = 0;
-    GUID guid_init = { 0 };
-    std::vector<GUID> list_codecs;
-    list_codecs.resize(dwEncodeGUIDCount, guid_init);
-    if (NV_ENC_SUCCESS != (nvStatus = m_pEncodeAPI->nvEncGetEncodeGUIDs(m_hEncoder, &list_codecs[0], dwEncodeGUIDCount, &uArraysize))) {
+    std::vector<GUID> list_codecs(dwEncodeGUIDCount);
+    if (NV_ENC_SUCCESS != (nvStatus = m_pEncodeAPI->nvEncGetEncodeGUIDs(m_hEncoder, list_codecs.data(), dwEncodeGUIDCount, &uArraysize))) {
+        RGY_PROBE(record_nvenc_failure("encoder_init_failed", "nvEncGetEncodeGUIDs", nvStatus));
         NVPrintFuncError(_T("nvEncGetEncodeGUIDs"), nvStatus);
         return nvStatus;
     }
+    list_codecs.resize((std::min)(dwEncodeGUIDCount, uArraysize));
     for (const auto& codec : list_codecs) {
         PrintMes(RGY_LOG_DEBUG, _T("Found codec %s.\n"), get_name_from_guid(codec, list_nvenc_codecs));
         m_EncodeFeatures.push_back(NVEncCodecFeature(codec));
@@ -1017,8 +1078,8 @@ NVENCSTATUS NVEncoder::createDeviceCodecList() {
 NVENCSTATUS NVEncoder::createDeviceFeatureList(bool getPresetConfig) {
     NVENCSTATUS nvStatus = NV_ENC_SUCCESS;
     //m_EncodeFeaturesが作成されていなければ、自動的に作成
-    if (m_EncodeFeatures.size() == 0) {
-        SetEncodeCodecList();
+    if (m_EncodeFeatures.empty()) {
+        nvStatus = SetEncodeCodecList();
     }
 
     if (NV_ENC_SUCCESS == nvStatus) {
@@ -1052,7 +1113,7 @@ const NVEncCodecFeature *NVEncoder::getCodecFeature(const GUID &codec) {
     return nullptr;
 }
 
-RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_fail, [[maybe_unused]] bool initDX11, [[maybe_unused]] RGYParamInitVulkan initVulkan, bool skipHWDecodeCheck, bool disableNVML, const NVEncDeviceInfoCache *deviceInfoCache) {
+RGY_ERR NVGPUInfo::initDevice(int cudaDeviceID, CUctx_flags ctxFlags, bool error_if_fail, [[maybe_unused]] bool initDX11, [[maybe_unused]] RGYParamInitVulkan initVulkan, bool skipHWDecodeCheck, bool disableNVML, const NVEncDeviceInfoCache *deviceInfoCache) {
     const auto initStart = std::chrono::steady_clock::now();
     auto elapsed_ms = [](const std::chrono::steady_clock::time_point& start) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
@@ -1073,30 +1134,51 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
     CUdevice cuDevice = 0;
     CUresult cuResult = CUDA_SUCCESS;
     const auto error_level = (error_if_fail) ? RGY_LOG_ERROR : RGY_LOG_DEBUG;
+
+    writeLog(RGY_LOG_DEBUG, _T("checking for CUDA device #%d.\n"), cudaDeviceID);
+    RGY_PROBE(rgy_probe::event("open_device"));
+    if ((cuResult = cuDeviceGet(&cuDevice, cudaDeviceID)) != CUDA_SUCCESS) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuDeviceGet", cuResult)));
+        writeLog(error_level, _T("  Error: cuDeviceGet(%d): %s\n"), cudaDeviceID, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
+        return RGY_ERR_DEVICE_NOT_FOUND;
+    }
+    writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGet(%d): success\n"), cudaDeviceID);
+
 #if ENABLE_D3D11
     if (initDX11) {
-        writeLog(RGY_LOG_DEBUG, _T("checking for DX11 device #%d.\n"), deviceID);
-        m_dx11 = std::make_unique<DeviceDX11>();
-        auto err = m_dx11->Init(deviceID, m_log);
-        if (err != RGY_ERR_NONE) {
-            writeLog(RGY_LOG_DEBUG, _T("Failed to init DX11 device #%d: %s\n"), deviceID, get_err_mes(err));
-            return err;
+        const int dx11DeviceCount = DX11AdapterManager::getInstance(m_log.get())->adapterCount();
+        for (int dx11DeviceID = 0; dx11DeviceID < dx11DeviceCount; dx11DeviceID++) {
+            writeLog(RGY_LOG_DEBUG, _T("checking for DX11 device #%d for CUDA device #%d.\n"), dx11DeviceID, cudaDeviceID);
+            auto dx11 = std::make_unique<DeviceDX11>();
+            const auto err = dx11->Init(dx11DeviceID, m_log);
+            if (err != RGY_ERR_NONE) {
+                writeLog(RGY_LOG_DEBUG, _T("Failed to init DX11 device #%d: %s\n"), dx11DeviceID, get_err_mes(err));
+                continue;
+            }
+
+            int mappedCudaDeviceID = -1;
+            const auto cudaErr = cudaD3D11GetDevice(&mappedCudaDeviceID, dx11->GetAdaptor());
+            if (cudaErr != cudaSuccess) {
+                writeLog(RGY_LOG_DEBUG, _T("Failed to get CUDA device from DX11 device #%d: %s\n"), dx11DeviceID, char_to_tstring(cudaGetErrorString(cudaErr)).c_str());
+                continue;
+            }
+            writeLog(RGY_LOG_DEBUG, _T("  cudaD3D11GetDevice: DX11 device #%d -> CUDA device #%d\n"), dx11DeviceID, mappedCudaDeviceID);
+            if (mappedCudaDeviceID == cudaDeviceID) {
+                writeLog(RGY_LOG_DEBUG, _T("Init DX11 device #%d for CUDA device #%d: %s.\n"), dx11DeviceID, cudaDeviceID, wstring_to_tstring(dx11->GetDisplayDeviceName()).c_str());
+                m_dx11 = std::move(dx11);
+                break;
+            }
         }
-        writeLog(RGY_LOG_DEBUG, _T("Init DX11 device %d.\n"), wstring_to_tstring(m_dx11->GetDisplayDeviceName()).c_str());
-        //DX11デバイスの初期化に成功したら、そのデバイスのCUDAをcudaD3D11GetDeviceを使って初期化
-        cuResult = cuD3D11GetDevice(&cuDevice, m_dx11->GetAdaptor());
-        if (cuResult != CUDA_SUCCESS) {
-            writeLog(RGY_LOG_WARN, _T("Failed to init CUDA device #%d from DX11 device.\n"), deviceID);
-            m_dx11.reset();
-        } else {
-            writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGet:DX11(%d): success: %d\n"), deviceID, cuDevice);
+        if (!m_dx11) {
+            writeLog(RGY_LOG_DEBUG, _T("Failed to find DX11 device for CUDA device #%d.\n"), cudaDeviceID);
         }
     }
-    if (!m_dx11)
 #endif // #if ENABLE_D3D11
 #if ENABLE_VULKAN
+#if ENABLE_D3D11
+    if (!m_dx11)
+#endif
     if (initVulkan != RGYParamInitVulkan::Disable) {
-        m_vulkan = std::make_unique<DeviceVulkan>();
         std::vector<const char *> extInstance;
         extInstance.push_back(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
         extInstance.push_back(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME);
@@ -1121,63 +1203,39 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
             return str;
         };
 
-        auto err = m_vulkan->Init(deviceID, extInstance, extDevice, m_log, !error_if_fail);
-        if (err != RGY_ERR_NONE) {
-            writeLog(RGY_LOG_WARN, _T("Failed to init Vulkan device #%d: %s\n"), deviceID, get_err_mes(err));
-            m_vulkan.reset();
+        CUuuid cuuuid;
+        if ((cuResult = cuDeviceGetUuid(&cuuuid, cuDevice)) != CUDA_SUCCESS) {
+            writeLog(error_level, _T("  Error: cuDeviceGetUuid(%d): %s\n"), cudaDeviceID, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         } else {
-            writeLog(RGY_LOG_DEBUG, _T("Init Vulkan device %d, name %s, uuid %s.\n"), deviceID, char_to_tstring(m_vulkan->GetDisplayDeviceName()).c_str(), hexString(m_vulkan->GetUUID()).c_str());
-
-            int deviceCount = 0;
-            cuResult = cuDeviceGetCount(&deviceCount);
-            if (cuResult != CUDA_SUCCESS) {
-                writeLog(error_level, _T("  Error: cuDeviceGetCount(): %s\n"), char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-                m_vulkan.reset();
-            } else {
-                bool deviceFound = false;
-                for (int idev = 0; idev < deviceCount; idev++) {
-                    cuResult = cuDeviceGet(&cuDevice, idev);
-                    if (cuResult != CUDA_SUCCESS) {
-                        writeLog(error_level, _T("  Error: cuDeviceGet(%d): %s\n"), idev, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-                        break;
-                    }
-                    CUuuid cuuuid;
-                    cuResult = cuDeviceGetUuid(&cuuuid, cuDevice);
-                    if (cuResult != CUDA_SUCCESS) {
-                        writeLog(error_level, _T("  Error: cuDeviceGetUuid(%d): %s\n"), idev, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-                        break;
-                    }
-                    writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGetUuid(%d): success: %s\n"), idev, hexString(cuuuid.bytes).c_str());
-                    if (memcmp(m_vulkan->GetUUID(), cuuuid.bytes, VK_UUID_SIZE) == 0) {
-                        deviceFound = true;
-                        break;
-                    }
-                    cuDevice = 0;
+            writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGetUuid(%d): success: %s\n"), cudaDeviceID, hexString(cuuuid.bytes).c_str());
+            DeviceVulkan vulkanDeviceList;
+            const int vulkanDeviceCount = vulkanDeviceList.adapterCount();
+            for (int vulkanDeviceID = 0; vulkanDeviceID < vulkanDeviceCount; vulkanDeviceID++) {
+                auto vulkan = std::make_unique<DeviceVulkan>();
+                const auto err = vulkan->Init(vulkanDeviceID, extInstance, extDevice, m_log, true);
+                if (err != RGY_ERR_NONE) {
+                    writeLog(RGY_LOG_DEBUG, _T("Failed to init Vulkan device #%d: %s\n"), vulkanDeviceID, get_err_mes(err));
+                    continue;
                 }
-                if (!deviceFound) {
-                    writeLog(error_level, _T("Failed to init CUDA device #%d from Vulkan device.\n"), deviceID);
-                    m_vulkan.reset();
+                writeLog(RGY_LOG_DEBUG, _T("Init Vulkan device #%d, name %s, uuid %s.\n"), vulkanDeviceID, char_to_tstring(vulkan->GetDisplayDeviceName()).c_str(), hexString(vulkan->GetUUID()).c_str());
+                if (memcmp(vulkan->GetUUID(), cuuuid.bytes, VK_UUID_SIZE) == 0) {
+                    m_vulkan = std::move(vulkan);
+                    break;
                 }
+            }
+            if (!m_vulkan) {
+                writeLog(RGY_LOG_DEBUG, _T("Failed to find Vulkan device for CUDA device #%d.\n"), cudaDeviceID);
             }
         }
     }
-    if (!m_vulkan)
 #endif // #if ENABLE_VULKAN
-    {
-        writeLog(RGY_LOG_DEBUG, _T("checking for CUDA device #%d.\n"), deviceID);
-        cuResult = cuDeviceGet(&cuDevice, deviceID);
-        if (cuResult != CUDA_SUCCESS) {
-            writeLog(error_level, _T("  Error: cuDeviceGet(%d): %s\n"), deviceID, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-            return RGY_ERR_DEVICE_NOT_FOUND;
-        }
-        writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGet(%d): success\n"), deviceID);
-    }
 
     if ((cuResult = cuDeviceGetName(dev_name, _countof(dev_name), cuDevice)) != CUDA_SUCCESS) {
-        writeLog(error_level, _T("  Error: cuDeviceGetName(%d): %s\n"), deviceID, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuDeviceGetName", cuResult)));
+        writeLog(error_level, _T("  Error: cuDeviceGetName(%d): %s\n"), cudaDeviceID, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         return RGY_ERR_DEVICE_NOT_AVAILABLE;
     }
-    writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGetName(%d): %s\n"), deviceID, char_to_tstring(dev_name).c_str());
+    writeLog(RGY_LOG_DEBUG, _T("  cuDeviceGetName(%d): %s\n"), cudaDeviceID, char_to_tstring(dev_name).c_str());
     int cudaDevMajor = 0, cudaDevMinor = 0;
     GETATTRIB_CHECK(cudaDevMajor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevice);
     GETATTRIB_CHECK(cudaDevMinor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevice);
@@ -1201,7 +1259,7 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
     GETATTRIB_CHECK(clockRate, CU_DEVICE_ATTRIBUTE_CLOCK_RATE, cuDevice);
     GETATTRIB_CHECK(multiProcessorCount, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, cuDevice);
 
-    m_id = deviceID;
+    m_id = cudaDeviceID;
     m_cudevice = cuDevice;
     m_pciBusId = pci_bus_name;
     m_name = char_to_tstring(dev_name);
@@ -1215,7 +1273,7 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
 #if ENABLE_NVML
     if (m_pciBusId.length() > 0) {
         int version = 0, pcie_gen = 0, pcie_link = 0;
-        NVMLMonitor nvml_monitor;
+        NVMLMonitor nvml_monitor(m_log, RGY_LOGT_DEV);
         if (NVML_SUCCESS == nvml_monitor.Init(m_pciBusId)
             && NVML_SUCCESS == nvml_monitor.getDriverVersionx1000(version)
             && NVML_SUCCESS == nvml_monitor.getMaxPCIeLink(pcie_gen, pcie_link)) {
@@ -1228,6 +1286,12 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
 #endif //#if ENABLE_NVML
     if (m_nv_driver_version != std::numeric_limits<int>::max()) {
         if (0 < m_nv_driver_version && m_nv_driver_version < NV_DRIVER_VER_MIN) {
+#if ENABLE_PROBE_BUILD
+            auto message = strsprintf("Required NVIDIA driver %d.%02d, installed %d.%02d",
+                NV_DRIVER_VER_MIN / 1000, (NV_DRIVER_VER_MIN % 1000) / 10,
+                m_nv_driver_version / 1000, (m_nv_driver_version % 1000) / 10);
+            rgy_probe::remember_failure(rgy_probe::failure("driver_api_mismatch", nullptr, nullptr, std::move(message)));
+#endif
             writeLog(RGY_LOG_ERROR, _T("Insufficient NVIDIA driver version, Required %d.%02d, Installed %d.%02d\n"),
                 NV_DRIVER_VER_MIN / 1000, (NV_DRIVER_VER_MIN % 1000) / 10,
                 m_nv_driver_version / 1000, (m_nv_driver_version % 1000) / 10);
@@ -1246,28 +1310,37 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
     CUcontext cuCtxCreated;
 #if CUDA_VERSION >= 13000
     CUctxCreateParams ctxCreateParams = {};
-    if (CUDA_SUCCESS != (cuResult = cuCtxCreate(&cuCtxCreated, &ctxCreateParams, ctxFlags, cuDevice))) {
+    cuResult = cuCtxCreate(&cuCtxCreated, &ctxCreateParams, ctxFlags, cuDevice);
 #else
-    if (CUDA_SUCCESS != (cuResult = cuCtxCreate(&cuCtxCreated, ctxFlags, cuDevice))) {
+    cuResult = cuCtxCreate(&cuCtxCreated, ctxFlags, cuDevice);
 #endif
-        if (ctxFlags != 0) {
-            writeLog(RGY_LOG_WARN, _T("cuCtxCreate error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-            writeLog(RGY_LOG_WARN, _T("retry cuCtxCreate with auto scheduling mode.\n"));
+    if (cuResult != CUDA_SUCCESS && ctxFlags != 0) {
+        writeLog(RGY_LOG_WARN, _T("cuCtxCreate error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
+        writeLog(RGY_LOG_WARN, _T("retry cuCtxCreate with auto scheduling mode.\n"));
 #if CUDA_VERSION >= 13000
-            CUctxCreateParams ctxCreateParamsRetry = {};
-            if (CUDA_SUCCESS != (cuResult = cuCtxCreate(&cuCtxCreated, &ctxCreateParams, 0, cuDevice))) {
+        cuResult = cuCtxCreate(&cuCtxCreated, &ctxCreateParams, 0, cuDevice);
 #else
-            if (CUDA_SUCCESS != (cuResult = cuCtxCreate(&cuCtxCreated, 0, cuDevice))) {
+        cuResult = cuCtxCreate(&cuCtxCreated, 0, cuDevice);
 #endif
-                writeLog(RGY_LOG_ERROR, _T("cuCtxCreate error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-            }
-            return RGY_ERR_CUDA;
+#if !ENABLE_PROBE_BUILD
+        if (cuResult != CUDA_SUCCESS) {
+            writeLog(RGY_LOG_ERROR, _T("cuCtxCreate error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         }
+        return RGY_ERR_CUDA;
+#endif
     }
+#if ENABLE_PROBE_BUILD
+    if (cuResult != CUDA_SUCCESS) {
+        writeLog(RGY_LOG_ERROR, _T("cuCtxCreate error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
+        rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuCtxCreate", cuResult));
+        return RGY_ERR_CUDA;
+    }
+#endif
     writeLog(RGY_LOG_DEBUG, _T("cuCtxCreate: Success.\n"));
 
     CUcontext cuCtxTemp;
     if (CUDA_SUCCESS != (cuResult = cuCtxPopCurrent(&cuCtxTemp))) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuCtxPopCurrent", cuResult)));
         writeLog(RGY_LOG_ERROR, _T("cuCtxPopCurrent error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         return RGY_ERR_CUDA;
     }
@@ -1276,6 +1349,7 @@ RGY_ERR NVGPUInfo::initDevice(int deviceID, CUctx_flags ctxFlags, bool error_if_
 
     CUvideoctxlock vidCtxLockTmp;
     if (CUDA_SUCCESS != (cuResult = cuvidCtxLockCreate(&vidCtxLockTmp, m_cuCtx.get()))) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuvidCtxLockCreate", cuResult)));
         writeLog(RGY_LOG_ERROR, _T("Failed cuvidCtxLockCreate: 0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         return RGY_ERR_CUDA;
     }
@@ -1508,13 +1582,16 @@ RGY_ERR NVEncCtrl::InitCuda() {
     cudaerr = cudaGetLastError();
 
     CUresult cuResult;
+    RGY_PROBE(rgy_probe::event("enumerate"));
     if (CUDA_SUCCESS != (cuResult = cuInit(0))) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuInit", cuResult)));
         PrintMes(RGY_LOG_ERROR, _T("cuInit error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         return err_to_rgy(cuResult);
     }
     PrintMes(RGY_LOG_DEBUG, _T("cuInit: Success.\n"));
 
     if (CUDA_SUCCESS != (cuResult = cuvidInit(0))) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuvidInit", cuResult)));
         PrintMes(RGY_LOG_ERROR, _T("cuvidInit error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
         return err_to_rgy(cuResult);
     }
@@ -1522,10 +1599,22 @@ RGY_ERR NVEncCtrl::InitCuda() {
     return RGY_ERR_NONE;
 }
 
+RGY_ERR NVEncCtrl::GetDeviceList(std::vector<std::unique_ptr<NVGPUInfo>>& gpuList, const int cudaSchedule, const bool skipHWDecodeCheck
+#if ENABLE_PROBE_BUILD
+    , const ProbeDeviceFailure& onProbeFailure
+#endif
+) {
+    return InitDeviceList(gpuList, cudaSchedule, true, RGYParamInitVulkan::TargetVendor, skipHWDecodeCheck, false, nullptr
+#if ENABLE_PROBE_BUILD
+        , onProbeFailure
+#endif
+    );
+}
+
 RGY_ERR NVEncCtrl::ShowDeviceList(const int cudaSchedule, const bool skipHWDecodeCheck) {
     RGY_ERR sts = RGY_ERR_NONE;
     std::vector<std::unique_ptr<NVGPUInfo>> gpuList;
-    if (RGY_ERR_NONE != (sts = InitDeviceList(gpuList, cudaSchedule, true, RGYParamInitVulkan::TargetVendor, skipHWDecodeCheck, false))) {
+    if (RGY_ERR_NONE != (sts = GetDeviceList(gpuList, cudaSchedule, skipHWDecodeCheck))) {
         PrintMes(RGY_LOG_ERROR, FOR_AUO ? _T("Cudaの初期化に失敗しました。\n") : _T("Failed to initialize CUDA.\n"));
         return sts;
     }
@@ -1536,7 +1625,7 @@ RGY_ERR NVEncCtrl::ShowDeviceList(const int cudaSchedule, const bool skipHWDecod
     }
 
     for (const auto &gpu : gpuList) {
-        _ftprintf(stdout, _T("DeviceId #%d: %s\n"), gpu->id(), gpu->name().c_str());
+        _ftprintf(stdout, _T("DeviceId #%d: %s (PCI Bus ID: %s)\n"), gpu->id(), gpu->name().c_str(), char_to_tstring(gpu->pciBusId()).c_str());
     }
     return RGY_ERR_NONE;
 }
@@ -1544,7 +1633,7 @@ RGY_ERR NVEncCtrl::ShowDeviceList(const int cudaSchedule, const bool skipHWDecod
 RGY_ERR NVEncCtrl::ShowCodecSupport(const int cudaSchedule, const bool skipHWDecodeCheck) {
     RGY_ERR sts = RGY_ERR_NONE;
     std::vector<std::unique_ptr<NVGPUInfo>> gpuList;
-    if (RGY_ERR_NONE != (sts = InitDeviceList(gpuList, cudaSchedule, true, RGYParamInitVulkan::TargetVendor, skipHWDecodeCheck, false))) {
+    if (RGY_ERR_NONE != (sts = GetDeviceList(gpuList, cudaSchedule, skipHWDecodeCheck))) {
         PrintMes(RGY_LOG_ERROR, FOR_AUO ? _T("Cudaの初期化に失敗しました。\n") : _T("Failed to initialize CUDA.\n"));
         return sts;
     }
@@ -1977,68 +2066,72 @@ RGY_ERR NVEncCtrl::ShowNVEncPresetTuneParams(const int cudaSchedule, const bool 
     return RGY_ERR_NONE;
 }
 
-RGY_ERR NVEncCtrl::InitDeviceList(std::vector<std::unique_ptr<NVGPUInfo>>& gpuList, const int cudaSchedule, bool initDX11, RGYParamInitVulkan initVulkan, const bool skipHWDecodeCheck, const int disableNVML, const NVEncDeviceInfoCache *deviceInfoCache) {
-    int deviceCount = 0;
-#if ENABLE_D3D11
-    if (initDX11) {
-        deviceCount = DX11AdapterManager::getInstance(m_pLog.get())->adapterCount();
-        if (deviceCount == 0) {
-            PrintMes(RGY_LOG_WARN, _T("Failed to get device count from DX11 interface.\n"));
-            initDX11 = false;
-        }
-        PrintMes(RGY_LOG_DEBUG, _T("DX11 device count: %d.\n"), deviceCount);
-    }
-#else
+RGY_ERR NVEncCtrl::InitDeviceList(std::vector<std::unique_ptr<NVGPUInfo>>& gpuList, const int cudaSchedule, bool initDX11, RGYParamInitVulkan initVulkan, const bool skipHWDecodeCheck, const int disableNVML, const NVEncDeviceInfoCache *deviceInfoCache
+#if ENABLE_PROBE_BUILD
+    , const ProbeDeviceFailure& onProbeFailure
+#endif
+) {
+#if !ENABLE_D3D11
     initDX11 = false;
 #endif
 #if ENABLE_VULKAN
     if (initVulkan == RGYParamInitVulkan::TargetVendor) {
         setenv("VK_LOADER_DRIVERS_SELECT", "*nvidia*", 1);
     }
-    if (initVulkan != RGYParamInitVulkan::Disable) {
-        DeviceVulkan vulkan;
-        deviceCount = vulkan.adapterCount();
-        if (deviceCount == 0) {
-            PrintMes(RGY_LOG_WARN, _T("Failed to get device count from Vulkan interface.\n"));
-            initVulkan = RGYParamInitVulkan::Disable;
-        }
-        PrintMes(RGY_LOG_DEBUG, _T("vulkan.adapterCount: Success, %d.\n"), deviceCount);
-    }
 #else
     initVulkan = RGYParamInitVulkan::Disable;
 #endif
-    if (deviceCount == 0) {
-        auto cuResult = cuDeviceGetCount(&deviceCount);
-        if (cuResult != CUDA_SUCCESS) {
-            PrintMes(RGY_LOG_ERROR, _T("cuDeviceGetCount error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
-            return RGY_ERR_NO_DEVICE;
-        }
-        if (deviceCount == 0) {
-            PrintMes(RGY_LOG_ERROR, _T("Error: no CUDA device.\n"));
-            return RGY_ERR_NO_DEVICE;
-        }
-        PrintMes(RGY_LOG_DEBUG, _T("cuDeviceGetCount: Success, %d.\n"), deviceCount);
+    int cudaDeviceCount = 0;
+    RGY_PROBE(rgy_probe::event("enumerate"));
+    auto cuResult = cuDeviceGetCount(&cudaDeviceCount);
+    if (cuResult != CUDA_SUCCESS) {
+        RGY_PROBE(rgy_probe::remember_failure(nvenc_probe_cuda_failure("device_not_visible", "cuDeviceGetCount", cuResult)));
+        PrintMes(RGY_LOG_ERROR, _T("cuDeviceGetCount error:0x%x (%s)\n"), cuResult, char_to_tstring(_cudaGetErrorEnum(cuResult)).c_str());
+        return RGY_ERR_NO_DEVICE;
     }
-    if (m_nDeviceId > deviceCount - 1) {
+    if (cudaDeviceCount == 0) {
+        RGY_PROBE(rgy_probe::remember_failure(rgy_probe::failure("device_not_visible", "cuDeviceGetCount", 0)));
+        PrintMes(RGY_LOG_ERROR, _T("Error: no CUDA device.\n"));
+        return RGY_ERR_NO_DEVICE;
+    }
+    PrintMes(RGY_LOG_DEBUG, _T("cuDeviceGetCount: Success, %d.\n"), cudaDeviceCount);
+    if (m_nDeviceId > cudaDeviceCount - 1) {
+        RGY_PROBE(rgy_probe::remember_failure(rgy_probe::failure("device_not_visible")));
         PrintMes(RGY_LOG_ERROR, _T("Invalid Device Id = %d\n"), m_nDeviceId);
         return RGY_ERR_INVALID_DEVICE;
     }
 
-    const bool disableNVMLCheck = (disableNVML > 1 || (disableNVML == 1 && deviceCount > 1));
+    const bool disableNVMLCheck = (disableNVML > 1 || (disableNVML == 1 && cudaDeviceCount > 1));
 
     gpuList.clear();
-    for (int currentDevice = 0; currentDevice < deviceCount; currentDevice++) {
+    for (int cudaDeviceID = 0; cudaDeviceID < cudaDeviceCount; cudaDeviceID++) {
         cudaGetLastError(); //これまでのエラーを初期化
-        if ((m_nDeviceId < 0 || m_nDeviceId == currentDevice)) {
+        if (m_nDeviceId < 0 || m_nDeviceId == cudaDeviceID) {
+#if ENABLE_PROBE_BUILD
+            if (onProbeFailure) {
+                // 診断一覧ではGPUごとに照会失敗の理由を採取する。
+                rgy_probe::clear_failure();
+            }
+#endif
             auto gpu = std::make_unique<NVGPUInfo>(m_pLog);
-            if (gpu->initDevice(currentDevice, (CUctx_flags)cudaSchedule, m_nDeviceId == currentDevice, initDX11, initVulkan, skipHWDecodeCheck, disableNVMLCheck, deviceInfoCache) == RGY_ERR_NONE) {
+            const auto result = gpu->initDevice(cudaDeviceID, (CUctx_flags)cudaSchedule, m_nDeviceId == cudaDeviceID, initDX11, initVulkan, skipHWDecodeCheck, disableNVMLCheck, deviceInfoCache);
+            if (result == RGY_ERR_NONE) {
                 gpuList.push_back(std::move(gpu));
             }
+#if ENABLE_PROBE_BUILD
+            else if (onProbeFailure) {
+                onProbeFailure(cudaDeviceID, result);
+            }
+#endif
         }
     }
     if (gpuList.size() == 0) {
         PrintMes(RGY_LOG_ERROR, _T("No GPU found suitable for NVEnc Encoding.\n"));
         return RGY_ERR_NO_DEVICE;
     }
+#if ENABLE_PROBE_BUILD
+    // 列挙中に使えなかった別のGPUの失敗を、現在の診断結果に引き継がない。
+    rgy_probe::clear_failure();
+#endif
     return RGY_ERR_NONE;
 }

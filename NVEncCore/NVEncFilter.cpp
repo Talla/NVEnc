@@ -99,6 +99,10 @@ RGY_ERR NVEncFilter::filter(RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFr
         auto cudaerr = cudaEventRecord(*m_peFilterStart.get());
         if (cudaerr != cudaSuccess) {
             AddMessage(RGY_LOG_ERROR, _T("failed cudaEventRecord(m_peFilterStart): %s.\n"), get_err_mes(err_to_rgy(cudaerr)));
+            cudaGetLastError();
+            m_perfMonitor.reset();
+            m_peFilterStart.reset();
+            m_peFilterFin.reset();
         }
     }
 
@@ -137,6 +141,11 @@ RGY_ERR NVEncFilter::filter(RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFr
         auto cudaerr = cudaEventRecord(*m_peFilterFin.get());
         if (cudaerr != cudaSuccess) {
             AddMessage(RGY_LOG_ERROR, _T("failed cudaEventRecord(m_peFilterFin): %s.\n"), get_err_mes(err_to_rgy(cudaerr)));
+            cudaGetLastError();
+            m_perfMonitor.reset();
+            m_peFilterStart.reset();
+            m_peFilterFin.reset();
+            return ret;
         }
         m_perfMonitor->checkPerformace(m_peFilterStart.get(), m_peFilterFin.get());
     }
@@ -154,42 +163,57 @@ void NVEncFilter::setCheckPerformance(const bool check) {
     auto cudaerr = cudaEventCreate(m_peFilterStart.get());
     if (cudaerr != cudaSuccess) {
         AddMessage(RGY_LOG_ERROR, _T("failed cudaEventCreate(m_peFilterStart): %s.\n"), get_err_mes(err_to_rgy(cudaerr)));
+        m_perfMonitor.reset();
+        m_peFilterStart.reset();
+        m_peFilterFin.reset();
+        return;
     }
     AddMessage(RGY_LOG_DEBUG, _T("cudaEventCreate(m_peFilterStart)\n"));
 
     cudaerr = cudaEventCreate(m_peFilterFin.get());
     if (cudaerr != cudaSuccess) {
         AddMessage(RGY_LOG_ERROR, _T("failed cudaEventCreate(m_peFilterFin): %s.\n"), get_err_mes(err_to_rgy(cudaerr)));
+        m_perfMonitor.reset();
+        m_peFilterStart.reset();
+        m_peFilterFin.reset();
+        return;
     }
     AddMessage(RGY_LOG_DEBUG, _T("cudaEventCreate(m_peFilterFin)\n"));
 }
 
 RGY_ERR NVEncFilter::filter_as_interlaced_pair(const RGYFrameInfo *pInputFrame, RGYFrameInfo *pOutputFrame, cudaStream_t stream) {
-    if (!m_pFieldPairIn) {
-        auto uptr = std::make_unique<CUFrameBuf>(*pInputFrame);
+    //フィールドペア用のバッファは未確保のときだけでなく、解像度・色空間が変化したときにも確保しなおす必要がある
+    //(ストリーム途中で解像度が変化した場合、古い解像度のバッファをそのまま使うと壊れるため)
+    //この経路を通るのはインタレ保持のままフィルタをかける構成(--interlace tff/bff + フレーム単位で処理できないフィルタ)
+    auto allocFieldPairBuf = [this](std::unique_ptr<CUFrameBuf>& fieldPairBuf, const RGYFrameInfo *frameInfo, const TCHAR *bufName) {
+        RGYFrameInfo fieldFrame = *frameInfo;
+        fieldFrame.height >>= 1;
+        fieldFrame.picstruct = RGY_PICSTRUCT_FRAME;
+        fieldFrame.flags &= ~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_TFF | RGY_FRAME_FLAG_RFF_BFF);
+        if (fieldPairBuf && !cmpFrameInfoCspResolution(&fieldPairBuf->frame, &fieldFrame)) {
+            return RGY_ERR_NONE;
+        }
+        auto uptr = std::make_unique<CUFrameBuf>(fieldFrame);
         uptr->releasePtr();
-        uptr->frame.height >>= 1;
-        uptr->frame.picstruct = RGY_PICSTRUCT_FRAME;
-        uptr->frame.flags &= ~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_TFF | RGY_FRAME_FLAG_RFF_BFF);
         auto ret = uptr->alloc();
         if (ret != RGY_ERR_NONE) {
-            m_frameBuf.clear();
             return ret;
         }
-        m_pFieldPairIn = std::move(uptr);
+        AddMessage(RGY_LOG_DEBUG, _T("allocated field pair buffer(%s): %dx%d %s.\n"),
+            bufName, uptr->frame.width, uptr->frame.height, RGY_CSP_NAMES[uptr->frame.csp]);
+        //確保に成功してから差し替える(失敗時に古いバッファを失わないようにするため)
+        fieldPairBuf = std::move(uptr);
+        return RGY_ERR_NONE;
+    };
+    if (auto ret = allocFieldPairBuf(m_pFieldPairIn, pInputFrame, _T("in")); ret != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate field pair buffer(in): %s.\n"), get_err_mes(ret));
+        m_frameBuf.clear();
+        return ret;
     }
-    if (!m_pFieldPairOut) {
-        auto uptr = std::make_unique<CUFrameBuf>(*pOutputFrame);
-        uptr->releasePtr();
-        uptr->frame.height >>= 1;
-        uptr->frame.picstruct = RGY_PICSTRUCT_FRAME;
-        uptr->frame.flags &= ~(RGY_FRAME_FLAG_RFF | RGY_FRAME_FLAG_RFF_COPY | RGY_FRAME_FLAG_RFF_TFF | RGY_FRAME_FLAG_RFF_BFF);
-        auto ret = uptr->alloc();
-        if (ret != RGY_ERR_NONE) {
-            m_frameBuf.clear();
-            return ret;
-        }
-        m_pFieldPairOut = std::move(uptr);
+    if (auto ret = allocFieldPairBuf(m_pFieldPairOut, pOutputFrame, _T("out")); ret != RGY_ERR_NONE) {
+        AddMessage(RGY_LOG_ERROR, _T("failed to allocate field pair buffer(out): %s.\n"), get_err_mes(ret));
+        m_frameBuf.clear();
+        return ret;
     }
 
     for (int i = 0; i < 2; i++) {
@@ -231,7 +255,7 @@ void NVEncFilterDisabled::close() {
     m_pLog.reset();
 }
 
-NVEncFilterParamCrop::NVEncFilterParamCrop() : NVEncFilterParam(), crop(initCrop()), matrix(RGY_MATRIX_ST170_M) {};
+NVEncFilterParamCrop::NVEncFilterParamCrop() : NVEncFilterParam(), crop(initCrop()), matrix(RGY_MATRIX_ST170_M), colorrange(RGY_COLORRANGE_LIMITED) {};
 NVEncFilterParamCrop::~NVEncFilterParamCrop() {};
 
 bool check_if_nppi_dll_available() {

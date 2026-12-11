@@ -42,6 +42,12 @@
 #include "afs_stg.h"
 #endif
 
+const CX_DESC list_vpp_deint_csp[] = {
+    { _T("input"),  (int)VppDeintCsp::Input  },
+    { _T("output"), (int)VppDeintCsp::Output },
+    { NULL, 0 }
+};
+
 static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::VPP_NONE,                _T("none")),
 #if ENCODER_QSV
@@ -61,7 +67,7 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
 #endif //#if ENCODER_QSV
 #if ENCODER_NVENC || CLFILTERS_AUF
     std::make_pair(VppType::NVVFX_DENOISE,            _T("nvvfx_denoise")),
-    std::make_pair(VppType::NVVFX_ARTIFACT_REDUCTION, _T("nvvfx_artifact_reduction")),
+    std::make_pair(VppType::NVVFX_FRAME_GENERATION,   _T("nvvfx_framegen")),
 #endif
 #if ENCODER_NVENC || CLFILTERS_AUF
     std::make_pair(VppType::NGX_TRUEHDR,              _T("ngx_truehdr")),
@@ -82,32 +88,75 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_LIBPLACEBO_TONEMAP,   _T("libplacebo-tonemapping")),
     std::make_pair(VppType::CL_AFS,                  _T("afs")),
     std::make_pair(VppType::CL_NNEDI,                _T("nnedi")),
+    std::make_pair(VppType::CL_NNEDI_UPSCALE,        _T("nnedi-upscale")),
+    std::make_pair(VppType::CL_BWDIF,                _T("bwdif")),
+    std::make_pair(VppType::CL_MAA,                  _T("maa")),
+    std::make_pair(VppType::CL_RTGMC,                _T("rtgmc")),
+    std::make_pair(VppType::CL_RTGMC_BOB,            _T("rtgmc-bob")),
+    std::make_pair(VppType::CL_RTGMC_SEARCH_PREFILTER, _T("rtgmc-search-prefilter")),
+    std::make_pair(VppType::CL_RTGMC_EDI,            _T("rtgmc-edi")),
+    std::make_pair(VppType::CL_KFM,                  _T("kfm")),
     std::make_pair(VppType::CL_YADIF,                _T("yadif")),
     std::make_pair(VppType::CL_DECOMB,               _T("decomb")),
+    std::make_pair(VppType::CL_ONNX_DEINT,              _T("onnx-deint")),
+    std::make_pair(VppType::CL_IVTC,                 _T("ivtc")),
     std::make_pair(VppType::CL_DECIMATE,             _T("decimate")),
     std::make_pair(VppType::CL_MPDECIMATE,           _T("mpdecimate")),
     std::make_pair(VppType::CL_RFF,                  _T("rff")),
     std::make_pair(VppType::CL_DELOGO,               _T("delogo")),
     std::make_pair(VppType::CL_TRANSFORM,            _T("transform")),
+    std::make_pair(VppType::CL_LENSCORRECTION,       _T("lenscorrection")),
+    std::make_pair(VppType::CL_V360,                 _T("v360")),
     std::make_pair(VppType::CL_CONVOLUTION3D,        _T("convolution3d")),
     std::make_pair(VppType::CL_DENOISE_KNN,          _T("knn")),
     std::make_pair(VppType::CL_DENOISE_NLMEANS,      _T("nlmeans")),
     std::make_pair(VppType::CL_DENOISE_PMD,          _T("pmd")),
+    std::make_pair(VppType::CL_DENOISE_HQDN3D,       _T("hqdn3d")),
+    std::make_pair(VppType::CL_DESCALE,              _T("descale")),
+    std::make_pair(VppType::CL_ANIME4K,              _T("anime4k")),
+    std::make_pair(VppType::CL_ONNX,                 _T("onnx")),
+    std::make_pair(VppType::CL_RIFE_OV,              _T("rife-ov")),
     std::make_pair(VppType::CL_DENOISE_DCT,          _T("denoise-dct")),
+    std::make_pair(VppType::CL_DENOISE_BM3D,         _T("bm3d")),
     std::make_pair(VppType::CL_DENOISE_SMOOTH,       _T("smooth")),
     std::make_pair(VppType::CL_DENOISE_FFT3D,        _T("fft3d")),
     std::make_pair(VppType::CL_BSEAM,                _T("bseam")),
     std::make_pair(VppType::CL_T2,                   _T("t2")),
     std::make_pair(VppType::CL_SMDEGRAIN,            _T("smdegrain")),
+    std::make_pair(VppType::CL_DEGRAIN,            _T("degrain")),
+    std::make_pair(VppType::CL_DEGRAIN_ANALYZE,    _T("degrain-analyze")),
+    std::make_pair(VppType::CL_DEGRAIN_APPLY_TR1,  _T("degrain-apply-tr1")),
+    std::make_pair(VppType::CL_DEGRAIN_APPLY_TR2,  _T("degrain-apply-tr2")),
+    std::make_pair(VppType::CL_RTGMC_RETOUCH,        _T("rtgmc-retouch")),
+    std::make_pair(VppType::CL_RTGMC_SHIMMER_REPAIR, _T("rtgmc-shimmer-repair")),
+    std::make_pair(VppType::CL_RTGMC_SHIMMER_REPAIR_REP1, _T("rtgmc-shimmer-repair-rep1")),
+    std::make_pair(VppType::CL_RTGMC_SHIMMER_REPAIR_REP2, _T("rtgmc-shimmer-repair-rep2")),
+    std::make_pair(VppType::CL_RTGMC_PRIMITIVE,      _T("rtgmc-primitive")),
+    std::make_pair(VppType::CL_VINVERSE,             _T("vinverse")),
     std::make_pair(VppType::CL_MSMOOTH,              _T("msmooth")),
     std::make_pair(VppType::CL_SUBBURN,              _T("subburn")),
     std::make_pair(VppType::CL_LIBPLACEBO_SHADER,    _T("libplacebo-shader")),
     std::make_pair(VppType::CL_RESIZE,               _T("resize")),
     std::make_pair(VppType::CL_UNSHARP,              _T("unsharp")),
+    std::make_pair(VppType::CL_CHROMASHIFT,          _T("chromashift")),
+    std::make_pair(VppType::CL_DEBLOCK,              _T("deblock")),
+    std::make_pair(VppType::CL_DEFLICKER,            _T("deflicker")),
+    std::make_pair(VppType::CL_AUTOLEVELS,           _T("autolevels")),
+    std::make_pair(VppType::CL_STAB,                  _T("stab")),
+    std::make_pair(VppType::CL_COLORFIX,             _T("colorfix")),
+    std::make_pair(VppType::CL_DEHALO,               _T("dehalo")),
+    std::make_pair(VppType::CL_FINEDEHALO,           _T("finedehalo")),
+    std::make_pair(VppType::CL_HQDERING,             _T("hqdering")),
+    std::make_pair(VppType::CL_GUIDEDFILTER,         _T("guidedfilter")),
+    std::make_pair(VppType::CL_CLAHE,                _T("clahe")),
+    std::make_pair(VppType::CL_DEHAZE,               _T("dehaze")),
     std::make_pair(VppType::CL_EDGELEVEL,            _T("edgelevel")),
     std::make_pair(VppType::CL_MSHARPEN,             _T("msharpen")),
     std::make_pair(VppType::CL_WARPSHARP,            _T("warpsharp")),
+    std::make_pair(VppType::CL_DETAILSHARPEN,         _T("detailsharpen")),
+    std::make_pair(VppType::CL_CAS,                  _T("cas")),
     std::make_pair(VppType::CL_CURVES,               _T("curves")),
+    std::make_pair(VppType::CL_SOFTLIGHT,            _T("softlight")),
     std::make_pair(VppType::CL_TWEAK,                _T("tweak")),
     std::make_pair(VppType::CL_OVERLAY,              _T("overlay")),
     std::make_pair(VppType::CL_DEBAND,               _T("deband")),
@@ -238,10 +287,6 @@ RGY_VPP_RESIZE_TYPE getVppResizeType(RGY_VPP_RESIZE_ALGO resize) {
         return RGY_VPP_RESIZE_TYPE_NPPI;
 #endif
 #if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
-    } else if (resize < RGY_VPP_RESIZE_NVVFX_MAX) {
-        return RGY_VPP_RESIZE_TYPE_NVVFX;
-#endif
-#if ENCODER_NVENC && (!defined(_M_IX86) || FOR_AUO) || CUFILTERS || CLFILTERS_AUF
     } else if (resize < RGY_VPP_RESIZE_NGX_MAX) {
         return RGY_VPP_RESIZE_TYPE_NGX;
 #endif
@@ -296,6 +341,74 @@ tstring VppLibplaceboResample::print() const {
     str += strsprintf(_T(", antiring=%.2f"), antiring);
     //str += strsprintf(_T(", cplace=%d"), cplace);
     return str;
+}
+
+VppResizeDpid::VppResizeDpid() :
+    lambda(FILTER_DEFAULT_RESIZE_DPID_LAMBDA) {
+}
+
+bool VppResizeDpid::operator==(const VppResizeDpid &x) const {
+    return lambda == x.lambda;
+}
+
+bool VppResizeDpid::operator!=(const VppResizeDpid &x) const {
+    return !(*this == x);
+}
+
+tstring VppResizeDpid::print() const {
+    return strsprintf(_T("lambda=%.2f"), lambda);
+}
+
+VppResizeFsr1::VppResizeFsr1() :
+    sharpness(FILTER_DEFAULT_RESIZE_FSR1_SHARPNESS) {
+}
+
+bool VppResizeFsr1::operator==(const VppResizeFsr1 &x) const {
+    return sharpness == x.sharpness;
+}
+
+bool VppResizeFsr1::operator!=(const VppResizeFsr1 &x) const {
+    return !(*this == x);
+}
+
+tstring VppResizeFsr1::print() const {
+    return strsprintf(_T("sharpness=%.2f"), sharpness);
+}
+
+VppResizeBicubic::VppResizeBicubic() :
+    b(FILTER_DEFAULT_RESIZE_BICUBIC_B),
+    c(FILTER_DEFAULT_RESIZE_BICUBIC_C) {
+}
+bool VppResizeBicubic::operator==(const VppResizeBicubic &x) const {
+    return b == x.b && c == x.c;
+}
+bool VppResizeBicubic::operator!=(const VppResizeBicubic &x) const {
+    return !(*this == x);
+}
+tstring VppResizeBicubic::print() const {
+    return strsprintf(_T("b=%.3f,c=%.3f"), b, c);
+}
+
+VppResizeNis::VppResizeNis() :
+    cascade(FILTER_DEFAULT_RESIZE_NIS_CASCADE),
+    sharpness(FILTER_DEFAULT_RESIZE_NIS_SHARPNESS),
+    hdrMode(FILTER_DEFAULT_RESIZE_NIS_HDR),
+    opt(FILTER_DEFAULT_RESIZE_NIS_OPT) {
+}
+
+bool VppResizeNis::operator==(const VppResizeNis &x) const {
+    return cascade == x.cascade && sharpness == x.sharpness && hdrMode == x.hdrMode && opt == x.opt;
+}
+bool VppResizeNis::operator!=(const VppResizeNis &x) const {
+    return !(*this == x);
+}
+
+tstring VppResizeNis::print() const {
+    return strsprintf(_T("cascade=%s,sharpness=%.2f,hdr=%s,opt=%s"),
+        get_chr_from_value(list_vpp_resize_nis_cascade, cascade),
+        sharpness,
+        get_chr_from_value(list_vpp_resize_nis_hdr, hdrMode),
+        get_chr_from_value(list_vpp_resize_nis_opt, opt));
 }
 
 VppLibplaceboDeband::VppLibplaceboDeband() :
@@ -372,7 +485,7 @@ VppLibplaceboToneMappingConstantsBT2390::VppLibplaceboToneMappingConstantsBT2390
 
 bool VppLibplaceboToneMappingConstantsBT2390::operator==(const VppLibplaceboToneMappingConstantsBT2390 &x) const {
     return knee_offset == x.knee_offset;
-} 
+}
 bool VppLibplaceboToneMappingConstantsBT2390::operator!=(const VppLibplaceboToneMappingConstantsBT2390 &x) const {
     return !(*this == x);
 }
@@ -411,7 +524,7 @@ VppLibplaceboToneMappingConstantsReinhard::VppLibplaceboToneMappingConstantsRein
 
 bool VppLibplaceboToneMappingConstantsReinhard::operator==(const VppLibplaceboToneMappingConstantsReinhard &x) const {
     return contrast == x.contrast;
-}   
+}
 bool VppLibplaceboToneMappingConstantsReinhard::operator!=(const VppLibplaceboToneMappingConstantsReinhard &x) const {
     return !(*this == x);
 }
@@ -428,7 +541,7 @@ VppLibplaceboToneMappingConstantsMobius::VppLibplaceboToneMappingConstantsMobius
 
 bool VppLibplaceboToneMappingConstantsMobius::operator==(const VppLibplaceboToneMappingConstantsMobius &x) const {
     return linear_knee == x.linear_knee;
-}   
+}
 bool VppLibplaceboToneMappingConstantsMobius::operator!=(const VppLibplaceboToneMappingConstantsMobius &x) const {
     return !(*this == x);
 }
@@ -445,7 +558,7 @@ VppLibplaceboToneMappingConstantsLinear::VppLibplaceboToneMappingConstantsLinear
 
 bool VppLibplaceboToneMappingConstantsLinear::operator==(const VppLibplaceboToneMappingConstantsLinear &x) const {
     return exposure == x.exposure;
-}   
+}
 bool VppLibplaceboToneMappingConstantsLinear::operator!=(const VppLibplaceboToneMappingConstantsLinear &x) const {
     return !(*this == x);
 }
@@ -530,7 +643,7 @@ VppLibplaceboToneMapping::VppLibplaceboToneMapping() :
     lut_path(),
     lut_type((VppLibplaceboToneMappingLUTType)FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_LUT_TYPE),
     dst_pl_transfer((VppLibplaceboToneMappingTransfer)FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_TRANSFER),
-    dst_pl_colorprim((VppLibplaceboToneMappingColorprim)FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_COLORPRIM) {   
+    dst_pl_colorprim((VppLibplaceboToneMappingColorprim)FILTER_DEFAULT_LIBPLACEBO_TONEMAPPING_DST_PL_COLORPRIM) {
 
 }
 
@@ -610,6 +723,7 @@ VppLibplaceboShader::VppLibplaceboShader() :
     width(0),
     height(0),
     params(),
+    custom_params(),
     csp((VppLibplaceboInputCSP)FILTER_DEFAULT_LIBPLACEBO_SHADER_CSP),
     resize_algo((RGY_VPP_RESIZE_ALGO)get_cx_value(list_vpp_resize, FILTER_DEFAULT_LIBPLACEBO_SHADER_RESAMPLER_NAME)),
     colorsystem((VppLibplaceboColorsystem)FILTER_DEFAULT_LIBPLACEBO_SHADER_COLORSYSTEM),
@@ -632,6 +746,7 @@ bool VppLibplaceboShader::operator==(const VppLibplaceboShader &x) const {
         && width == x.width
         && height == x.height
         && params == x.params
+        && custom_params == x.custom_params
         && csp == x.csp
         && resize_algo == x.resize_algo
         && colorsystem == x.colorsystem
@@ -655,9 +770,6 @@ bool VppLibplaceboShader::operator!=(const VppLibplaceboShader &x) const {
 tstring VppLibplaceboShader::print() const {
     tstring str;
     str += strsprintf(_T("%s, "), shader.c_str());
-    for (const auto& param : params) {
-        str += strsprintf(_T("%s=%s, "), param.first.c_str(), param.second.c_str());
-    }
     if (width > 0 && height > 0) {
         str += strsprintf(_T("res=%dx%d, "), width, height);
     }
@@ -678,6 +790,12 @@ tstring VppLibplaceboShader::print() const {
     }
     if (sigmoid_slope) {
         str += strsprintf(_T(", sigmoid_slope=%.3f"), *sigmoid_slope);
+    }
+    for (const auto& param : params) {
+        str += strsprintf(_T("%s=%s, "), param.first.c_str(), param.second.c_str());
+    }
+    for (const auto& param : custom_params) {
+        str += strsprintf(_T("custom=%s=%s, "), param.first.c_str(), param.second.c_str());
     }
 
     return str;
@@ -1150,50 +1268,331 @@ tstring VppAfs::print() const {
 
 VppNnedi::VppNnedi() :
     enable(false),
-    field(VPP_NNEDI_FIELD_USE_AUTO),
-    nns(32),
+    planes({ true, true, true }),
+    field(VPP_NNEDI_FIELD_AUTO),
     nsize(VPP_NNEDI_NSIZE_32x4),
+    nns(32),
     quality(VPP_NNEDI_QUALITY_FAST),
-    precision(VPP_FP_PRECISION_AUTO),
-    pre_screen(VPP_NNEDI_PRE_SCREEN_NEW_BLOCK),
+    prescreen(2),
     errortype(VPP_NNEDI_ETYPE_ABS),
+    doubleHeight(false),
     weightfile(_T("")) {
-
+    clamp = 1;
 }
 
-bool VppNnedi::isbob() {
-    return field == VPP_NNEDI_FIELD_BOB_AUTO
-        || field == VPP_NNEDI_FIELD_BOB_BOTTOM_TOP
-        || field == VPP_NNEDI_FIELD_BOB_TOP_BOTTOM;
-}
-
-bool VppNnedi::operator==(const VppNnedi &x) const {
+bool VppNnedi::operator==(const VppNnedi& x) const {
     return enable == x.enable
+        && planes == x.planes
         && field == x.field
-        && nns == x.nns
         && nsize == x.nsize
+        && nns == x.nns
         && quality == x.quality
-        && pre_screen == x.pre_screen
+        && prescreen == x.prescreen
         && errortype == x.errortype
-        && precision == x.precision
+        && clamp == x.clamp
+        && doubleHeight == x.doubleHeight
         && weightfile == x.weightfile;
 }
-bool VppNnedi::operator!=(const VppNnedi &x) const {
+bool VppNnedi::operator!=(const VppNnedi& x) const {
     return !(*this == x);
 }
 
 tstring VppNnedi::print() const {
     return strsprintf(
-        _T("nnedi: field %s, nns %d, nsize %s, quality %s, prec %s\n")
-        _T("                       pre_screen %s, errortype %s, weight \"%s\""),
+        _T("nnedi: field %s, nsize %s, nns %d, quality %s, prescreen %d, errortype %s, clamp %d, double_height %s, weight \"%s\""),
         get_cx_desc(list_vpp_nnedi_field, field),
-        nns,
         get_cx_desc(list_vpp_nnedi_nsize, nsize),
+        nns,
         get_cx_desc(list_vpp_nnedi_quality, quality),
-        get_cx_desc(list_vpp_fp_prec, precision),
-        get_cx_desc(list_vpp_nnedi_pre_screen, pre_screen),
+        prescreen,
         get_cx_desc(list_vpp_nnedi_error_type, errortype),
+        clamp,
+        doubleHeight ? _T("on") : _T("off"),
         ((weightfile.length()) ? weightfile.c_str() : _T("internal")));
+}
+
+VppNnediUpscale::VppNnediUpscale() :
+    enable(false),
+    nnedi(),
+    shiftCubic(false) {
+    // upscaleではフィールド関連の設定を固定して既存の縦2倍処理を利用する。
+    nnedi.enable = true;
+    nnedi.planes = { true, true, true };
+    nnedi.field = VPP_NNEDI_FIELD_TOP;
+    nnedi.doubleHeight = true;
+}
+
+bool VppNnediUpscale::operator==(const VppNnediUpscale& x) const {
+    return enable == x.enable
+        && nnedi == x.nnedi
+        && shiftCubic == x.shiftCubic;
+}
+bool VppNnediUpscale::operator!=(const VppNnediUpscale& x) const {
+    return !(*this == x);
+}
+
+tstring VppNnediUpscale::print() const {
+    return strsprintf(
+        _T("nnedi-upscale: nsize %s, nns %d, quality %s, prescreen %d, errortype %s, clamp %d, shift %s, weight \"%s\""),
+        get_cx_desc(list_vpp_nnedi_nsize, nnedi.nsize),
+        nnedi.nns,
+        get_cx_desc(list_vpp_nnedi_quality, nnedi.quality),
+        nnedi.prescreen,
+        get_cx_desc(list_vpp_nnedi_error_type, nnedi.errortype),
+        nnedi.clamp,
+        shiftCubic ? _T("cubic") : _T("linear"),
+        nnedi.weightfile.length() ? nnedi.weightfile.c_str() : _T("internal"));
+}
+
+VppBwdif::VppBwdif() :
+    enable(false),
+    mode((VppBwdifMode)FILTER_DEFAULT_BWDIF_MODE),
+    order((VppBwdifOrder)FILTER_DEFAULT_BWDIF_ORDER),
+    thr(FILTER_DEFAULT_BWDIF_THR),
+    deint((VppBwdifDeint)FILTER_DEFAULT_BWDIF_DEINT),
+    log(FILTER_DEFAULT_BWDIF_LOG),
+    logPath() {
+
+}
+
+bool VppBwdif::operator==(const VppBwdif &x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && order == x.order
+        && thr == x.thr
+        && deint == x.deint
+        && log == x.log
+        && logPath == x.logPath;
+}
+bool VppBwdif::operator!=(const VppBwdif &x) const {
+    return !(*this == x);
+}
+
+tstring VppBwdif::print() const {
+    const TCHAR *deintStr = (deint == VppBwdifDeint::Interlaced) ? _T("interlaced") : _T("all");
+    return strsprintf(_T("bwdif: mode=%s, order=%s, deint=%s, thr %.2f, log %s"),
+        get_cx_desc(list_vpp_bwdif_mode, (int)mode),
+        get_cx_desc(list_vpp_bwdif_order, (int)order),
+        deintStr, thr,
+        log ? _T("on") : _T("off"));
+}
+
+
+VppRtgmcBob::VppRtgmcBob() :
+    enable(false),
+    order(VppRtgmcBobOrder::Auto) {
+}
+
+bool VppRtgmcBob::operator==(const VppRtgmcBob& x) const {
+    return enable == x.enable
+        && order == x.order;
+}
+bool VppRtgmcBob::operator!=(const VppRtgmcBob& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcBob::print() const {
+    return strsprintf(
+        _T("rtgmc-bob: order %s"),
+        get_cx_desc(list_vpp_rtgmc_bob_order, (int)order));
+}
+
+VppRtgmcSearchPrefilter::VppRtgmcSearchPrefilter() :
+    enable(false),
+    tr0(FILTER_DEFAULT_DEGRAIN_TR0),
+    rep0Thin(FILTER_DEFAULT_DEGRAIN_REP0),
+    rep0Pad(0),
+    searchRefine(FILTER_DEFAULT_DEGRAIN_SEARCH_REFINE),
+    tvRange(true),
+    chromaMotion(false),
+    dumpY4m(),
+    dumpStage(),
+    dumpMaxFrames(0) {
+}
+
+bool VppRtgmcSearchPrefilter::operator==(const VppRtgmcSearchPrefilter& x) const {
+    return enable == x.enable
+        && tr0 == x.tr0
+        && rep0Thin == x.rep0Thin
+        && rep0Pad == x.rep0Pad
+        && searchRefine == x.searchRefine
+        && tvRange == x.tvRange
+        && chromaMotion == x.chromaMotion
+        && dumpY4m == x.dumpY4m
+        && dumpStage == x.dumpStage
+        && dumpMaxFrames == x.dumpMaxFrames;
+}
+bool VppRtgmcSearchPrefilter::operator!=(const VppRtgmcSearchPrefilter& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcSearchPrefilter::print() const {
+    return strsprintf(_T("rtgmc-search-prefilter: tr0 %d, rep0-thin %d, rep0-pad %d, search_refine %d, tv_range %s, chroma_motion %s%s%s"),
+        tr0, rep0Thin, rep0Pad, searchRefine, tvRange ? _T("on") : _T("off"), chromaMotion ? _T("on") : _T("off"),
+        dumpY4m.empty() ? _T("") : _T(", dump_y4m on"),
+        dumpStage.empty() ? _T("") : strsprintf(_T(", dump_stage %s"), dumpStage.c_str()).c_str());
+}
+
+VppRtgmcNoise::VppRtgmcNoise() :
+    noiseProcess(0),
+    ezDenoise(0.0f),
+    ezKeepGrain(0.0f),
+    denoiser(VppRtgmcNoiseDenoiser::NLMeans),
+    noiseDeint(VppRtgmcNoiseDeint::None),
+    sigma(2.0f),
+    chromaNoise(true),
+    denoiseMC(false),
+    noiseTR(0),
+    grainRestore(0.0f),
+    noiseRestore(0.0f) {
+}
+
+bool VppRtgmcNoise::operator==(const VppRtgmcNoise& x) const {
+    return noiseProcess == x.noiseProcess
+        && ezDenoise == x.ezDenoise
+        && ezKeepGrain == x.ezKeepGrain
+        && denoiser == x.denoiser
+        && noiseDeint == x.noiseDeint
+        && sigma == x.sigma
+        && chromaNoise == x.chromaNoise
+        && denoiseMC == x.denoiseMC
+        && noiseTR == x.noiseTR
+        && grainRestore == x.grainRestore
+        && noiseRestore == x.noiseRestore;
+}
+bool VppRtgmcNoise::operator!=(const VppRtgmcNoise& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcNoise::print() const {
+    return strsprintf(_T("rtgmc-noise: process %d, ezdenoise %.3f, ezkeepgrain %.3f, denoiser %s, noise_deint %s, sigma %.3f, chroma_noise %s, denoise_mc %s, noise_tr %d, grain_restore %.3f, noise_restore %.3f"),
+        noiseProcess, ezDenoise, ezKeepGrain, get_cx_desc(list_vpp_rtgmc_noise_denoiser, (int)denoiser),
+        get_cx_desc(list_vpp_rtgmc_noise_deint, (int)noiseDeint),
+        sigma, chromaNoise ? _T("true") : _T("false"), denoiseMC ? _T("true") : _T("false"),
+        noiseTR, grainRestore, noiseRestore);
+}
+
+VppRtgmcEdi::VppRtgmcEdi() :
+    enable(false),
+    mode(VppRtgmcEdiMode::BobChromaMerge),
+    chromaEdi(VppRtgmcChromaEdiMode::None),
+    nnsize(1),
+    nneurons(1),
+    ediqual(1) {
+}
+
+bool VppRtgmcEdi::operator==(const VppRtgmcEdi& x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && chromaEdi == x.chromaEdi
+        && nnsize == x.nnsize
+        && nneurons == x.nneurons
+        && ediqual == x.ediqual;
+}
+bool VppRtgmcEdi::operator!=(const VppRtgmcEdi& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcEdi::print() const {
+    return strsprintf(_T("rtgmc-edi: mode %s, nnsize %d, nneurons %d, ediqual %d, chroma_edi %s"),
+        get_cx_desc(list_vpp_rtgmc_edi_mode, (int)mode), nnsize, nneurons, ediqual,
+        get_cx_desc(list_vpp_rtgmc_chroma_edi_mode, (int)chromaEdi));
+}
+
+VppRtgmcRetouch::VppRtgmcRetouch() :
+    enable(false),
+    sharpness(FILTER_DEFAULT_RTGMC_RETOUCH_SHARPNESS),
+    limit(FILTER_DEFAULT_RTGMC_RETOUCH_LIMIT),
+    smode(FILTER_DEFAULT_RTGMC_RETOUCH_SMODE),
+    slmode(FILTER_DEFAULT_RTGMC_RETOUCH_SLMODE),
+    slrad(FILTER_DEFAULT_RTGMC_RETOUCH_SLRAD),
+    sovs(FILTER_DEFAULT_RTGMC_RETOUCH_SOVS),
+    svthin(FILTER_DEFAULT_RTGMC_RETOUCH_SVTHIN),
+    sbb(FILTER_DEFAULT_RTGMC_RETOUCH_SBB),
+    precise(false),
+    tr1(FILTER_DEFAULT_DEGRAIN_DELTA),
+    tr2(FILTER_DEFAULT_DEGRAIN_DELTA) {
+}
+
+bool VppRtgmcRetouch::operator==(const VppRtgmcRetouch& x) const {
+    return enable == x.enable
+        && sharpness == x.sharpness
+        && limit == x.limit
+        && smode == x.smode
+        && slmode == x.slmode
+        && slrad == x.slrad
+        && sovs == x.sovs
+        && svthin == x.svthin
+        && sbb == x.sbb
+        && precise == x.precise
+        && tr1 == x.tr1
+        && tr2 == x.tr2;
+}
+bool VppRtgmcRetouch::operator!=(const VppRtgmcRetouch& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcRetouch::print() const {
+    const float temporalLimitGain = (slmode == 2 || slmode == 4) ? 2.0f
+        : (slmode == 1 || slmode == 3) ? 1.5f
+        : 1.0f;
+    const float temporalRadiusGain = 0.2f + tr1 * 0.15f + tr2 * 0.25f;
+    const float interpolationModeGain = (smode == 1) ? 0.1f : 0.0f;
+    const float effectiveDetailGain = sharpness * (temporalLimitGain * temporalRadiusGain + interpolationModeGain);
+    return strsprintf(_T("rtgmc-retouch: smode %d, slmode %d, slrad %d, sovs %d, svthin %.3f, sbb %d, precise %s, sharpness %.3f, effective_detail_gain %.3f"),
+        smode, slmode, slrad, sovs, svthin, sbb, precise ? _T("true") : _T("false"), sharpness,
+        effectiveDetailGain);
+}
+
+VppRtgmcShimmerRepair::VppRtgmcShimmerRepair() :
+    enable(false),
+    stage(VppRtgmcShimmerRepairStage::Rep1),
+    repThin(0),
+    repPad(0),
+    repChroma(true) {
+}
+
+bool VppRtgmcShimmerRepair::operator==(const VppRtgmcShimmerRepair& x) const {
+    return enable == x.enable
+        && stage == x.stage
+        && repThin == x.repThin
+        && repPad == x.repPad
+        && repChroma == x.repChroma;
+}
+bool VppRtgmcShimmerRepair::operator!=(const VppRtgmcShimmerRepair& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcShimmerRepair::print() const {
+    return strsprintf(_T("rtgmc-shimmer-repair: stage %s, rep-thin %d, rep-pad %d, rep_chroma %s"),
+        get_cx_desc(list_vpp_rtgmc_shimmer_repair_stage, (int)stage), repThin, repPad, repChroma ? _T("on") : _T("off"));
+}
+
+VppRtgmcPrimitive::VppRtgmcPrimitive() :
+    enable(false),
+    op(VppRtgmcPrimitiveOp::Copy),
+    ref(VppRtgmcPrimitiveRef::Disabled),
+    mode(FILTER_DEFAULT_RTGMC_PRIMITIVE_MODE),
+    weight(FILTER_DEFAULT_RTGMC_PRIMITIVE_WEIGHT),
+    chroma(FILTER_DEFAULT_RTGMC_PRIMITIVE_CHROMA) {
+}
+
+bool VppRtgmcPrimitive::operator==(const VppRtgmcPrimitive& x) const {
+    return enable == x.enable
+        && op == x.op
+        && ref == x.ref
+        && mode == x.mode
+        && weight == x.weight
+        && chroma == x.chroma;
+}
+bool VppRtgmcPrimitive::operator!=(const VppRtgmcPrimitive& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmcPrimitive::print() const {
+    return strsprintf(_T("rtgmc-primitive: op %s, ref %s, mode %d, weight %.3f, chroma %s"),
+        get_cx_desc(list_vpp_rtgmc_primitive_op, (int)op), get_cx_desc(list_vpp_rtgmc_primitive_ref, (int)ref),
+        mode, weight, chroma ? _T("on") : _T("off"));
 }
 
 VppYadif::VppYadif() :
@@ -1306,11 +1705,173 @@ tstring VppDecimate::print() const {
 }
 
 
+VppMaa::VppMaa() :
+    enable(false),
+    ss(FILTER_DEFAULT_MAA_SS),
+    aa(FILTER_DEFAULT_MAA_AA),
+    aac(FILTER_DEFAULT_MAA_AAC),
+    mask(FILTER_DEFAULT_MAA_MASK),
+    mthresh(FILTER_DEFAULT_MAA_MTHRESH),
+    chroma(FILTER_DEFAULT_MAA_CHROMA),
+    show(FILTER_DEFAULT_MAA_SHOW),
+    edge(FILTER_DEFAULT_MAA_EDGE) {
+
+}
+
+bool VppMaa::operator==(const VppMaa &x) const {
+    return enable == x.enable
+        && ss == x.ss
+        && aa == x.aa
+        && aac == x.aac
+        && mask == x.mask
+        && mthresh == x.mthresh
+        && chroma == x.chroma
+        && show == x.show
+        && edge == x.edge;
+}
+bool VppMaa::operator!=(const VppMaa &x) const {
+    return !(*this == x);
+}
+
+tstring VppMaa::print() const {
+    return strsprintf(_T("maa: ss=%.2f, aa=%d, aac=%d, mask=%s, mthresh=%d, chroma=%s, show=%d, edge=%s"),
+        ss, aa, aac,
+        mask ? _T("on") : _T("off"),
+        mthresh,
+        chroma ? _T("on") : _T("off"),
+        show, edge.c_str());
+}
+
+
+VppIvtc::VppIvtc() :
+    enable(false),
+    tff(FILTER_DEFAULT_IVTC_TFF),
+    guide(FILTER_DEFAULT_IVTC_GUIDE),
+    post(FILTER_DEFAULT_IVTC_POST),
+    cycle(FILTER_DEFAULT_IVTC_CYCLE), // -1 = auto: enable 3:2 decimation only if input fps >= 26
+    drop(FILTER_DEFAULT_IVTC_DROP),
+    combThresh(FILTER_DEFAULT_IVTC_COMB_THRESH),
+    cleanFrac(FILTER_DEFAULT_IVTC_CLEAN_FRAC), // 20% of block pixels must be combed before the frame is considered combed.
+                         //   Old 1% default flagged texture false positives aggressively and pushed
+                         //   many non-combed RFF frames into the post path. 20% aligns with the
+                         //   standard 50-pixels-per-256 threshold used in classical IVTC filters
+                         //   for film vs video discrimination.
+    dthresh(FILTER_DEFAULT_IVTC_DTHRESH), // 8-bit default; scaled to bit-depth in the filter. 0 disables the gate.
+                         //   Per-pixel deinterlace threshold: only missing-field pixels whose
+                         //   spatial residual exceeds dthresh are replaced by the BWDIF/SP result.
+    chroma(FILTER_DEFAULT_IVTC_CHROMA), // default: luma-only scoring. Enable with chroma=true for content where
+                         //   colour structure dominates (animation, chroma-rich fades).
+    back(FILTER_DEFAULT_IVTC_BACK), // always test P. back=1 can change match distribution on mixed
+                         //   content and trigger post=2 blend on frames that would have
+                         //   picked P under back=0, producing visible shimmer on SG-1 style
+                         //   sources. Opt-in via back=1 for cleaner deterministic film sources.
+    y0(FILTER_DEFAULT_IVTC_Y0),
+    y1(FILTER_DEFAULT_IVTC_Y1), // 0,0 = no exclusion band
+    nt(FILTER_DEFAULT_IVTC_NT),
+    cthresh(FILTER_DEFAULT_IVTC_CTHRESH),
+    combPel(FILTER_DEFAULT_IVTC_COMBPEL),
+    scThresh(FILTER_DEFAULT_IVTC_SCTHRESH),
+    cadenceLock(FILTER_DEFAULT_IVTC_CADENCE_LOCK), // -1 = auto (enable when guide>=1 in init), 0 = off, 1 = on.
+                         //   Auto-on is safe because guide>=1 implies the user expects
+                         //   pulldown content; the tracker is inert on pure progressive
+                         //   or hard-interlaced-with-no-pattern input (history collects
+                         //   but no phase ever reaches 4/5 fit). Explicit cadlock=off
+                         //   available for edge cases with unusual sources.
+    gthresh(FILTER_DEFAULT_IVTC_GTHRESH), // pattern-override tolerance, percent. 10 = adopt the
+                         //   cadence-predicted match when its argmin-score differs from
+                         //   the raw argmin winner by less than 10%. 0 disables override.
+    expand(FILTER_DEFAULT_IVTC_EXPAND), // -1 = auto (enable when guide>=1 && input is soft-telecine).
+                         //   DGDecode-style internal RFF expansion: 4 coded frames →
+                         //   5 ring entries per 3:2 pulldown cycle. Forces cycle=5,
+                         //   drop=1 internally; external baseFps unchanged.
+    mixed(FILTER_DEFAULT_IVTC_MIXED),
+    vthresh(FILTER_DEFAULT_IVTC_VTHRESH), // post-assembly cComb veto threshold (TFM vmetric analogue).
+                         //   Layered on top of the picstruct-class applyBlend gate: when
+                         //   the gate fires, blend is vetoed if chosenCombScore < vthresh.
+                         //   Default 50 sits below combThreshProg (65) so it only filters
+                         //   strongMatch-branch false positives on very clean frames, never
+                         //   frames the cComb-gated branches caught. 0 disables the veto.
+    hysteresis(FILTER_DEFAULT_IVTC_HYSTERESIS),
+    log(FILTER_DEFAULT_IVTC_LOG),
+    logPath() {
+
+}
+
+bool VppIvtc::operator==(const VppIvtc &x) const {
+    return enable == x.enable
+        && tff == x.tff
+        && guide == x.guide
+        && post == x.post
+        && cycle == x.cycle
+        && drop == x.drop
+        && combThresh == x.combThresh
+        && cleanFrac == x.cleanFrac
+        && dthresh == x.dthresh
+        && chroma == x.chroma
+        && back == x.back
+        && y0 == x.y0
+        && y1 == x.y1
+        && nt == x.nt
+        && cthresh == x.cthresh
+        && combPel == x.combPel
+        && scThresh == x.scThresh
+        && cadenceLock == x.cadenceLock
+        && gthresh == x.gthresh
+        && vthresh == x.vthresh
+        && expand == x.expand
+        && mixed == x.mixed
+        && hysteresis == x.hysteresis
+        && log == x.log
+        && logPath == x.logPath;
+}
+bool VppIvtc::operator!=(const VppIvtc &x) const {
+    return !(*this == x);
+}
+
+tstring VppIvtc::print() const {
+    tstring cycleStr;
+    if (cycle < 0) {
+        cycleStr = _T("auto");
+    } else if (cycle == 0) {
+        cycleStr = _T("off");
+    } else {
+        cycleStr = strsprintf(_T("%d/%d"), cycle, drop);
+    }
+    tstring bandStr;
+    if (y0 == 0 && y1 == 0) {
+        bandStr = _T("off");
+    } else {
+        bandStr = strsprintf(_T("%d..%d"), y0, y1);
+    }
+    tstring str = strsprintf(_T("ivtc: guide=%d, post=%d, cycle=%s, combthresh %.3f, cleanfrac %.3f, dthresh=%d, chroma=%s, back=%d, band=%s,\n")
+        _T("                         cadlock=%s, gthresh=%d, vthresh=%d, expand=%s, mixed=%s, hys %.2f, tff=%s, log %s"),
+        guide, post,
+        cycleStr.c_str(),
+        combThresh, cleanFrac, dthresh, chroma ? _T("on") : _T("off"),
+        back, bandStr.c_str(),
+        (cadenceLock < 0) ? _T("auto") : (cadenceLock ? _T("on") : _T("off")),
+        gthresh, vthresh,
+        (expand < 0) ? _T("auto") : (expand ? _T("on") : _T("off")),
+        mixed ? _T("on") : _T("off"),
+        hysteresis,
+        (tff < 0) ? _T("auto") : (tff ? _T("on") : _T("off")),
+        log ? _T("on") : _T("off"));
+    if (nt != FILTER_DEFAULT_IVTC_NT || cthresh != FILTER_DEFAULT_IVTC_CTHRESH || combPel != FILTER_DEFAULT_IVTC_COMBPEL) {
+        str += strsprintf(_T(", nt %d, cthresh %d, combpel %d"), nt, cthresh, combPel);
+    }
+    if (scThresh > 0.0f) {
+        str += strsprintf(_T(", scthresh %.3f"), scThresh);
+    }
+    return str;
+}
+
+
 VppMpdecimate::VppMpdecimate() :
     enable(false),
     lo(FILTER_DEFAULT_MPDECIMATE_LO),
     hi(FILTER_DEFAULT_MPDECIMATE_HI),
     max(FILTER_DEFAULT_MPDECIMATE_MAX),
+    keep(FILTER_DEFAULT_MPDECIMATE_KEEP),
     frac(FILTER_DEFAULT_MPDECIMATE_FRAC),
     log(FILTER_DEFAULT_MPDECIMATE_LOG) {
 
@@ -1321,6 +1882,7 @@ bool VppMpdecimate::operator==(const VppMpdecimate& x) const {
         && lo == x.lo
         && hi == x.hi
         && max == x.max
+        && keep == x.keep
         && frac == x.frac
         && log == x.log;
 }
@@ -1329,8 +1891,8 @@ bool VppMpdecimate::operator!=(const VppMpdecimate& x) const {
 }
 
 tstring VppMpdecimate::print() const {
-    return strsprintf(_T("mpdecimate: hi %d, lo %d, frac %.2f, max %d, log %s"),
-        hi, lo, frac, max,
+    return strsprintf(_T("mpdecimate: hi %d, lo %d, frac %.2f, max %d, keep %d, log %s"),
+        hi, lo, frac, max, keep,
         log ? _T("on") : _T("off"));
 }
 
@@ -1362,6 +1924,7 @@ tstring VppPad::print() const {
 VppKnn::VppKnn() :
     enable(false),
     radius(FILTER_DEFAULT_KNN_RADIUS),
+    d(FILTER_DEFAULT_KNN_D),
     strength(FILTER_DEFAULT_KNN_STRENGTH),
     lerpC(FILTER_DEFAULT_KNN_LERPC),
     weight_threshold(FILTER_DEFAULT_KNN_WEIGHT_THRESHOLD),
@@ -1371,6 +1934,7 @@ VppKnn::VppKnn() :
 bool VppKnn::operator==(const VppKnn &x) const {
     return enable == x.enable
         && radius == x.radius
+        && d == x.d
         && strength == x.strength
         && lerpC == x.lerpC
         && weight_threshold == x.weight_threshold
@@ -1382,9 +1946,9 @@ bool VppKnn::operator!=(const VppKnn &x) const {
 
 tstring VppKnn::print() const {
     return strsprintf(
-        _T("denoise(knn): radius %d, strength %.2f, lerp %.2f\n")
+        _T("denoise(knn): radius %d, d %d, strength %.2f, lerp %.2f\n")
         _T("                              th_weight %.2f, th_lerp %.2f"),
-        radius, strength, lerpC,
+        radius, d, strength, lerpC,
         weight_threshold, lerp_threshold);
 }
 
@@ -1394,8 +1958,11 @@ VppNLMeans::VppNLMeans() :
     patchSize(FILTER_DEFAULT_NLMEANS_PATCH_SIZE),
     searchSize(FILTER_DEFAULT_NLMEANS_SEARCH_SIZE),
     h(FILTER_DEFAULT_NLMEANS_H),
+    d(FILTER_DEFAULT_NLMEANS_D),
+    searchSizeT(FILTER_DEFAULT_NLMEANS_SEARCH_SIZE),
     fp16(VppNLMeansFP16Opt::BlockDiff),
-    sharedMem(true) {
+    sharedMem(true),
+    processChroma(true) {
 }
 
 bool VppNLMeans::operator==(const VppNLMeans &x) const {
@@ -1404,8 +1971,11 @@ bool VppNLMeans::operator==(const VppNLMeans &x) const {
         && patchSize == x.patchSize
         && searchSize == x.searchSize
         && h == x.h
+        && d == x.d
+        && searchSizeT == x.searchSizeT
         && fp16 == x.fp16
-        && sharedMem == x.sharedMem;
+        && sharedMem == x.sharedMem
+        && processChroma == x.processChroma;
 }
 bool VppNLMeans::operator!=(const VppNLMeans &x) const {
     return !(*this == x);
@@ -1413,8 +1983,8 @@ bool VppNLMeans::operator!=(const VppNLMeans &x) const {
 
 tstring VppNLMeans::print() const {
     return strsprintf(
-        _T("denoise(nlmeans): sigma %.3f, h %.3f, patch %d, search %d, fp16 %s"),
-        sigma, h, patchSize, searchSize, get_cx_desc(list_vpp_nlmeans_fp16, fp16));
+        _T("denoise(nlmeans): sigma %.3f, h %.3f, patch %d, search %d, d %d, search_t %d, fp16 %s, chroma %s"),
+        sigma, h, patchSize, searchSize, d, searchSizeT, get_cx_desc(list_vpp_nlmeans_fp16, fp16), processChroma ? _T("on") : _T("off"));
 }
 
 VppPmd::VppPmd() :
@@ -1440,6 +2010,367 @@ bool VppPmd::operator!=(const VppPmd& x) const {
 tstring VppPmd::print() const {
     return strsprintf(_T("denoise(pmd): strength %d, threshold %d, apply %d, exp %d"),
         (int)strength, (int)threshold, applyCount, useExp);
+}
+
+VppHqdn3d::VppHqdn3d() :
+    enable(false),
+    luma_spatial(FILTER_DEFAULT_HQDN3D_LUMA_SPATIAL),
+    chroma_spatial(FILTER_DEFAULT_HQDN3D_CHROMA_SPATIAL),
+    luma_temporal(FILTER_DEFAULT_HQDN3D_LUMA_TEMPORAL),
+    chroma_temporal(FILTER_DEFAULT_HQDN3D_CHROMA_TEMPORAL) {
+
+}
+
+bool VppHqdn3d::operator==(const VppHqdn3d& x) const {
+    return enable == x.enable
+        && luma_spatial == x.luma_spatial
+        && chroma_spatial == x.chroma_spatial
+        && luma_temporal == x.luma_temporal
+        && chroma_temporal == x.chroma_temporal;
+}
+bool VppHqdn3d::operator!=(const VppHqdn3d& x) const {
+    return !(*this == x);
+}
+
+VppDenoiseBm3d::VppDenoiseBm3d() :
+    enable(false),
+    sigma(FILTER_DEFAULT_DENOISE_BM3D_SIGMA),
+    block_step(FILTER_DEFAULT_DENOISE_BM3D_BLOCK_STEP),
+    group_size(FILTER_DEFAULT_DENOISE_BM3D_GROUP_SIZE),
+    bm_range(FILTER_DEFAULT_DENOISE_BM3D_BM_RANGE),
+    radius(FILTER_DEFAULT_DENOISE_BM3D_RADIUS),
+    chroma(FILTER_DEFAULT_DENOISE_BM3D_CHROMA) {
+}
+
+bool VppDenoiseBm3d::operator==(const VppDenoiseBm3d &x) const {
+    return enable     == x.enable
+        && sigma      == x.sigma
+        && block_step == x.block_step
+        && group_size == x.group_size
+        && bm_range   == x.bm_range
+        && radius     == x.radius
+        && chroma     == x.chroma;
+}
+bool VppDenoiseBm3d::operator!=(const VppDenoiseBm3d &x) const {
+    return !(*this == x);
+}
+
+tstring VppDenoiseBm3d::print() const {
+    return strsprintf(_T("bm3d: sigma %.2f, block_step %d, group %d, bm_range %d, radius %d, chroma %s"),
+        sigma, block_step, group_size, bm_range, radius,
+        chroma ? _T("on") : _T("off"));
+}
+
+tstring VppHqdn3d::print() const {
+    return strsprintf(_T("hqdn3d: luma_spatial %.2f, chroma_spatial %.2f, luma_temporal %.2f, chroma_temporal %.2f"),
+        luma_spatial, chroma_spatial, luma_temporal, chroma_temporal);
+}
+
+VppDescale::VppDescale() :
+    enable(false),
+    kernel(VppDescaleKernel::Bicubic),
+    width(0),
+    height(0),
+    b(FILTER_DEFAULT_DESCALE_BICUBIC_B),
+    c(FILTER_DEFAULT_DESCALE_BICUBIC_C),
+    src_left(FILTER_DEFAULT_DESCALE_SRC_LEFT),
+    src_top(FILTER_DEFAULT_DESCALE_SRC_TOP),
+    src_width(0.0f),
+    src_height(0.0f),
+    border(VppDescaleBorder::Mirror),
+    autoDetect(false),
+    search_min(0),
+    search_max(0),
+    search_step(FILTER_DEFAULT_DESCALE_SEARCH_STEP),
+    detect_frames(FILTER_DEFAULT_DESCALE_DETECT_FRAMES),
+    show_scores(false) {
+}
+
+bool VppDescale::operator==(const VppDescale &x) const {
+    return enable == x.enable
+        && kernel == x.kernel
+        && width == x.width
+        && height == x.height
+        && b == x.b
+        && c == x.c
+        && src_left == x.src_left
+        && src_top == x.src_top
+        && src_width == x.src_width
+        && src_height == x.src_height
+        && border == x.border
+        && autoDetect == x.autoDetect
+        && search_min == x.search_min
+        && search_max == x.search_max
+        && search_step == x.search_step
+        && detect_frames == x.detect_frames
+        && show_scores == x.show_scores;
+}
+
+bool VppDescale::operator!=(const VppDescale &x) const {
+    return !(*this == x);
+}
+
+tstring VppDescale::print() const {
+    tstring extras;
+    if (kernel == VppDescaleKernel::Bicubic) {
+        extras = strsprintf(_T(", b %.3f, c %.3f"), b, c);
+    }
+    if (src_left != FILTER_DEFAULT_DESCALE_SRC_LEFT || src_top != FILTER_DEFAULT_DESCALE_SRC_TOP) {
+        extras += strsprintf(_T(", src_left %.3f, src_top %.3f"), src_left, src_top);
+    }
+    if (border != VppDescaleBorder::Mirror) {
+        extras += strsprintf(_T(", border %s"), get_cx_desc(list_vpp_descale_border, (int)border));
+    }
+    if (autoDetect) {
+        extras += strsprintf(_T(", auto (search %d-%d step %d detect_frames %d)"),
+            search_min, search_max, search_step, detect_frames);
+        return strsprintf(_T("descale: kernel %s%s"),
+            get_cx_desc(list_vpp_descale_kernel, (int)kernel), extras.c_str());
+    }
+    return strsprintf(_T("descale: kernel %s, target %dx%d%s"),
+        get_cx_desc(list_vpp_descale_kernel, (int)kernel), width, height, extras.c_str());
+}
+
+VppOnnx::VppOnnx() :
+    enable(false),
+    modelFile(),
+    device(_T("GPU.0")),
+    interop(_T("auto")),
+    provider(_T("auto")),
+    precision(_T("auto")),
+    cacheDir(),
+    colormatrix(RGY_MATRIX_AUTO),
+    colormatrixOut(RGY_MATRIX_AUTO),
+    colorrange(RGY_COLORRANGE_AUTO),
+    colorspace(_T("rgb")),
+    noise(15),
+    frames(1),
+    maskFile(),
+    postResizeW(0),
+    postResizeH(0),
+    postResizeAlgo(RGY_VPP_RESIZE_AUTO) {
+
+}
+
+bool VppOnnx::operator==(const VppOnnx &x) const {
+    return enable == x.enable
+        && modelFile == x.modelFile
+        && device == x.device
+        && interop == x.interop
+        && provider == x.provider
+        && precision == x.precision
+        && cacheDir == x.cacheDir
+        && colormatrix == x.colormatrix
+        && colormatrixOut == x.colormatrixOut
+        && colorrange == x.colorrange
+        && colorspace == x.colorspace
+        && noise == x.noise
+        && frames == x.frames
+        && maskFile == x.maskFile
+        && postResizeW == x.postResizeW
+        && postResizeH == x.postResizeH
+        && postResizeAlgo == x.postResizeAlgo;
+}
+bool VppOnnx::operator!=(const VppOnnx &x) const {
+    return !(*this == x);
+}
+
+tstring VppOnnx::print() const {
+    tstring s = strsprintf(_T("model=%s"), modelFile.c_str());
+#if ENCODER_NVENC
+    s += strsprintf(_T(",provider=%s"), provider.c_str());
+    s += strsprintf(_T(",prec=%s"), precision.c_str());
+    if (!cacheDir.empty()) {
+        s += strsprintf(_T(",cache_dir=%s"), cacheDir.c_str());
+    }
+#elif ENABLE_OPENVINO
+    s += strsprintf(_T(",device=%s"), device.c_str());
+    s += strsprintf(_T(",interop=%s"), interop.c_str());
+    s += strsprintf(_T(",prec=%s"), precision.c_str());
+    if (!cacheDir.empty()) {
+        s += strsprintf(_T(",cache_dir=%s"), cacheDir.c_str());
+    }
+#endif
+    s += strsprintf(_T(",colormatrix=%s"), get_cx_desc(list_colormatrix, colormatrix));
+    if (colormatrixOut != RGY_MATRIX_AUTO) {
+        s += strsprintf(_T(",colormatrix_out=%s"), get_cx_desc(list_colormatrix, colormatrixOut));
+    }
+    s += strsprintf(_T(",colorrange=%s"), get_cx_desc(list_colorrange, colorrange));
+    s += strsprintf(_T(",colorspace=%s"), colorspace.c_str());
+    s += strsprintf(_T(",noise=%d"), noise);
+    if (frames > 1) {
+        s += strsprintf(_T(",frames=%d"), frames);
+    }
+    if (!maskFile.empty()) {
+        s += strsprintf(_T(",mask=%s"), maskFile.c_str());
+    }
+    if (postResizeW != 0 && postResizeH != 0) {
+        s += strsprintf(_T(",out_res=%dx%d"), postResizeW, postResizeH);
+        s += strsprintf(_T(",resize=%s"), get_cx_desc(list_vpp_resize, postResizeAlgo));
+    }
+    return s;
+}
+
+VppRifeOV::VppRifeOV() :
+    enable(false),
+    modelFile(),
+    device(_T("GPU.0")),
+    multi(2),
+    fps(),
+    colormatrix(_T("auto")),
+    colorrange(_T("auto")) {
+}
+
+bool VppRifeOV::operator==(const VppRifeOV &x) const {
+    return enable == x.enable
+        && modelFile == x.modelFile
+        && device == x.device
+        && multi == x.multi
+        && fps == x.fps
+        && colormatrix == x.colormatrix
+        && colorrange == x.colorrange;
+}
+
+bool VppRifeOV::operator!=(const VppRifeOV &x) const {
+    return !(*this == x);
+}
+
+tstring VppRifeOV::print() const {
+    return strsprintf(_T("model=%s,device=%s,multi=%d,colormatrix=%s,colorrange=%s"),
+        modelFile.c_str(), device.c_str(), multi, colormatrix.c_str(), colorrange.c_str());
+}
+
+const CX_DESC list_vpp_onnx_deint_mode[] = {
+    { _T("bob"),    (int)VppOnnxDeintMode::Bob },
+    { _T("normal"), (int)VppOnnxDeintMode::Normal },
+    { nullptr, 0 }
+};
+
+VppOnnxDeint::VppOnnxDeint() :
+    enable(false),
+    operation(VppOnnxDeintOperation::Unspecified),
+    modelFile(),
+    device(_T("GPU.0")),
+    precision(_T("fp32")),
+    mode(VppOnnxDeintMode::Bob),
+    colormatrix(RGY_MATRIX_AUTO),
+    colorrange(RGY_COLORRANGE_AUTO) {
+}
+
+bool VppOnnxDeint::operator==(const VppOnnxDeint& x) const {
+    return enable == x.enable
+        && (operation == VppOnnxDeintOperation::VhsRestore) == (x.operation == VppOnnxDeintOperation::VhsRestore)
+        && modelFile == x.modelFile
+        && device == x.device
+        && precision == x.precision
+        && mode == x.mode
+        && colormatrix == x.colormatrix
+        && colorrange == x.colorrange;
+}
+
+bool VppOnnxDeint::operator!=(const VppOnnxDeint& x) const {
+    return !(*this == x);
+}
+
+tstring VppOnnxDeint::print() const {
+    return strsprintf(_T("model=%s,device=%s,precision=%s,mode=%s,colormatrix=%s,colorrange=%s"),
+        modelFile.c_str(), device.c_str(), precision.c_str(), get_cx_desc(list_vpp_onnx_deint_mode, (int)mode),
+        get_cx_desc(list_colormatrix, colormatrix), get_cx_desc(list_colorrange, colorrange));
+}
+
+VppAnime4k::VppAnime4k() :
+    enable(false),
+    mode(VppAnime4kMode::Original),
+    scale(FILTER_DEFAULT_ANIME4K_SCALE),
+    strength(FILTER_DEFAULT_ANIME4K_STRENGTH),
+    chromaResize(VppAnime4kChromaResize::Spline36),
+    chroma(true),
+    darken(VppAnime4kDarken::Off),
+    thin(VppAnime4kThin::Off),
+    denoise(VppAnime4kDenoise::Off),
+    denoiseIntensity(0.1f),
+    denoiseSpatial(1.0f),
+    denoiseCurve(1.0f),
+    denoiseHistReg(-1.0f),
+    prefilterDenoise(VppAnime4kDenoise::Off),
+    clampHighlights(false),
+    antiring(0.0f),
+    postResizeW(0),
+    postResizeH(0),
+    postResizeAlgo(RGY_VPP_RESIZE_AUTO) {
+}
+
+bool VppAnime4k::operator==(const VppAnime4k &x) const {
+    return enable           == x.enable
+        && mode             == x.mode
+        && scale            == x.scale
+        && strength         == x.strength
+        && chromaResize     == x.chromaResize
+        && chroma           == x.chroma
+        && darken           == x.darken
+        && thin             == x.thin
+        && denoise          == x.denoise
+        && denoiseIntensity == x.denoiseIntensity
+        && denoiseSpatial   == x.denoiseSpatial
+        && denoiseCurve     == x.denoiseCurve
+        && denoiseHistReg   == x.denoiseHistReg
+        && prefilterDenoise == x.prefilterDenoise
+        && clampHighlights  == x.clampHighlights
+        && antiring         == x.antiring
+        && postResizeW      == x.postResizeW
+        && postResizeH      == x.postResizeH
+        && postResizeAlgo   == x.postResizeAlgo;
+}
+bool VppAnime4k::operator!=(const VppAnime4k &x) const {
+    return !(*this == x);
+}
+
+tstring VppAnime4k::print() const {
+    tstring prefilterExtra;
+    if (prefilterDenoise != VppAnime4kDenoise::Off) {
+        prefilterExtra = strsprintf(_T(", prefilter_denoise %s"),
+            get_cx_desc(list_vpp_anime4k_denoise, (int)prefilterDenoise));
+    }
+    tstring clampExtra;
+    if (clampHighlights) {
+        clampExtra = _T(", clamp_highlights on");
+    }
+    prefilterExtra += clampExtra;
+    if (antiring > 0.0f) {
+        prefilterExtra += strsprintf(_T(", antiring %.2f"), antiring);
+    }
+    if (postResizeW > 0 && postResizeH > 0) {
+        prefilterExtra += strsprintf(_T(", out_res %dx%d (%s)"),
+            postResizeW, postResizeH, get_cx_desc(list_vpp_resize, (int)postResizeAlgo));
+    }
+    tstring extras;
+    const bool darkenEncodedInMode = (mode == VppAnime4kMode::DarkenHQ && darken == VppAnime4kDarken::HQ);
+    const bool thinEncodedInMode   = (mode == VppAnime4kMode::ThinHQ   && thin   == VppAnime4kThin::HQ);
+    if (darken != VppAnime4kDarken::Off && !darkenEncodedInMode) {
+        extras += strsprintf(_T(", darken %s"),
+            get_cx_desc(list_vpp_anime4k_darken, (int)darken));
+    }
+    if (thin != VppAnime4kThin::Off && !thinEncodedInMode) {
+        extras += strsprintf(_T(", thin %s"),
+            get_cx_desc(list_vpp_anime4k_thin, (int)thin));
+    }
+    if (denoise != VppAnime4kDenoise::Off) {
+        if (denoiseHistReg >= 0.0f) {
+            extras += strsprintf(_T(", denoise %s (intensity %.2f, spatial %.2f, curve %.2f, hist_reg %.2f)"),
+                get_cx_desc(list_vpp_anime4k_denoise, (int)denoise),
+                denoiseIntensity, denoiseSpatial, denoiseCurve, denoiseHistReg);
+        } else {
+            extras += strsprintf(_T(", denoise %s (intensity %.2f, spatial %.2f, curve %.2f)"),
+                get_cx_desc(list_vpp_anime4k_denoise, (int)denoise),
+                denoiseIntensity, denoiseSpatial, denoiseCurve);
+        }
+    }
+    extras += prefilterExtra;
+    return strsprintf(_T("anime4k: mode %s, scale %dx, strength %.2f, chroma_resize %s%s"),
+        get_cx_desc(list_vpp_anime4k_mode, (int)mode),
+        scale, strength,
+        get_cx_desc(list_vpp_anime4k_chroma_resize, (int)chromaResize),
+        extras.c_str());
 }
 
 VppSmooth::VppSmooth() :
@@ -1482,6 +2413,9 @@ tstring VppSmooth::print() const {
 VppDenoiseDct::VppDenoiseDct() :
     enable(false),
     sigma(FILTER_DEFAULT_DENOISE_DCT_SIGMA),
+    sigma2(FILTER_DEFAULT_DENOISE_DCT_SIGMA2),
+    sigma3(FILTER_DEFAULT_DENOISE_DCT_SIGMA3),
+    sigma4(FILTER_DEFAULT_DENOISE_DCT_SIGMA4),
     step(FILTER_DEFAULT_DENOISE_DCT_STEP),
     block_size(FILTER_DEFAULT_DENOISE_DCT_BLOCK_SIZE) {
 
@@ -1490,6 +2424,9 @@ VppDenoiseDct::VppDenoiseDct() :
 bool VppDenoiseDct::operator==(const VppDenoiseDct &x) const {
     return enable == x.enable
         && sigma == x.sigma
+        && sigma2 == x.sigma2
+        && sigma3 == x.sigma3
+        && sigma4 == x.sigma4
         && step == x.step
         && block_size == x.block_size;
 }
@@ -1498,13 +2435,23 @@ bool VppDenoiseDct::operator!=(const VppDenoiseDct &x) const {
 }
 
 tstring VppDenoiseDct::print() const {
-    tstring str = strsprintf(_T("denoise-dct: sigma %.2f, step %d, block_size %d"), sigma, step, block_size);
+    tstring str = strsprintf(_T("denoise-dct: sigma %.2f"), sigma);
+    if (sigma2 > 0.0f || sigma3 > 0.0f || sigma4 > 0.0f) {
+        str += strsprintf(_T(" (sigma2 %.2f, sigma3 %.2f, sigma4 %.2f)"),
+            (sigma2 > 0.0f) ? sigma2 : sigma,
+            (sigma3 > 0.0f) ? sigma3 : sigma,
+            (sigma4 > 0.0f) ? sigma4 : sigma);
+    }
+    str += strsprintf(_T(", step %d, block_size %d"), step, block_size);
     return str;
 }
 
 VppDenoiseFFT3D::VppDenoiseFFT3D() :
     enable(false),
     sigma(FILTER_DEFAULT_DENOISE_FFT3D_SIGMA),
+    sigma2(FILTER_DEFAULT_DENOISE_FFT3D_SIGMA2),
+    sigma3(FILTER_DEFAULT_DENOISE_FFT3D_SIGMA3),
+    sigma4(FILTER_DEFAULT_DENOISE_FFT3D_SIGMA4),
     amount(FILTER_DEFAULT_DENOISE_FFT3D_AMOUNT),
     block_size(FILTER_DEFAULT_DENOISE_FFT3D_BLOCK_SIZE),
     overlap(FILTER_DEFAULT_DENOISE_FFT3D_OVERLAP),
@@ -1512,6 +2459,14 @@ VppDenoiseFFT3D::VppDenoiseFFT3D() :
     method(FILTER_DEFAULT_DENOISE_FFT3D_METHOD),
     temporal(FILTER_DEFAULT_DENOISE_FFT3D_TEMPORAL),
     tbsize(0),
+    bt(FILTER_DEFAULT_DENOISE_FFT3D_BT),
+    sharpen(FILTER_DEFAULT_DENOISE_FFT3D_SHARPEN),
+    scutoff(FILTER_DEFAULT_DENOISE_FFT3D_SCUTOFF),
+    svr(FILTER_DEFAULT_DENOISE_FFT3D_SVR),
+    smin(FILTER_DEFAULT_DENOISE_FFT3D_SMIN),
+    smax(FILTER_DEFAULT_DENOISE_FFT3D_SMAX),
+    degrid(FILTER_DEFAULT_DENOISE_FFT3D_DEGRID),
+    signorm(false),
     precision(VppFpPrecision::VPP_FP_PRECISION_AUTO),
     sigma_curve(),
     sigma_curve_dfttest(false) {
@@ -1521,6 +2476,9 @@ VppDenoiseFFT3D::VppDenoiseFFT3D() :
 bool VppDenoiseFFT3D::operator==(const VppDenoiseFFT3D &x) const {
     return enable == x.enable
         && sigma == x.sigma
+        && sigma2 == x.sigma2
+        && sigma3 == x.sigma3
+        && sigma4 == x.sigma4
         && amount == x.amount
         && block_size == x.block_size
         && overlap == x.overlap
@@ -1528,6 +2486,14 @@ bool VppDenoiseFFT3D::operator==(const VppDenoiseFFT3D &x) const {
         && method == x.method
         && temporal == x.temporal
         && tbsize == x.tbsize
+        && bt == x.bt
+        && sharpen == x.sharpen
+        && scutoff == x.scutoff
+        && svr == x.svr
+        && smin == x.smin
+        && smax == x.smax
+        && degrid == x.degrid
+        && signorm == x.signorm
         && precision == x.precision
         && sigma_curve == x.sigma_curve
         && sigma_curve_dfttest == x.sigma_curve_dfttest;
@@ -1537,14 +2503,428 @@ bool VppDenoiseFFT3D::operator!=(const VppDenoiseFFT3D &x) const {
 }
 
 tstring VppDenoiseFFT3D::print() const {
-    tstring str = strsprintf(_T("denoise-fft3d: sigma %.2f, strength %.2f, block_size %d\n"
-        "                         overlap %.2f, method %d, tbsize %d, precision %s"),
-        sigma, amount, block_size, overlap, method, effectiveTbsize(), get_cx_desc(list_vpp_fp_prec, precision));
+    tstring str = strsprintf(_T("denoise-fft3d: sigma %.2f"), sigma);
+    if (sigma2 > 0.0f || sigma3 > 0.0f || sigma4 > 0.0f) {
+        str += strsprintf(_T(" (sigma2 %.2f, sigma3 %.2f, sigma4 %.2f)"),
+            (sigma2 > 0.0f) ? sigma2 : sigma,
+            (sigma3 > 0.0f) ? sigma3 : sigma,
+            (sigma4 > 0.0f) ? sigma4 : sigma);
+    }
+    const int bt_eff = (tbsize > 0) ? tbsize : (bt != 0) ? bt : (temporal ? 3 : 1);
+    str += strsprintf(_T(", strength %.2f, block_size %d\n"
+        "                         overlap %.2f, method %d, %s %d, precision %s"),
+        amount, block_size, overlap, method, (tbsize > 0) ? _T("tbsize") : _T("bt"), bt_eff, get_cx_desc(list_vpp_fp_prec, precision));
+    if (sharpen != 0.0f) {
+        str += strsprintf(_T("\n                         sharpen %.2f (scutoff %.2f, svr %.2f, smin %.2f, smax %.2f)"),
+            sharpen, scutoff, svr, smin, smax);
+    }
+    if (degrid > 0.0f) {
+        str += strsprintf(_T(", degrid %.2f"), degrid);
+    }
+    if (signorm) {
+        str += _T(", signorm");
+    }
     if (!sigma_curve.empty()) {
         str += strsprintf(_T("\n                         %s (%zu points):"), sigma_curve_dfttest ? _T("slocation") : _T("sigma_curve"), sigma_curve.size());
         for (const auto &pt : sigma_curve) {
             str += strsprintf(_T(" %.3f/%.3f"), pt.first, pt.second);
         }
+    }
+    return str;
+}
+
+VppDegrain::VppDegrain() :
+    enable(false),
+    preset(VppDegrainPreset::Custom),
+    mode(FILTER_DEFAULT_DEGRAIN_MODE),
+    stage(VppDegrainStage::Auto),
+    blksize(FILTER_DEFAULT_DEGRAIN_BLKSIZE),
+    search(FILTER_DEFAULT_DEGRAIN_SEARCH),
+    thsad(FILTER_DEFAULT_DEGRAIN_THSAD),
+    thscd1(FILTER_DEFAULT_DEGRAIN_THSCD1),
+    thscd2(FILTER_DEFAULT_DEGRAIN_THSCD2),
+    pel(FILTER_DEFAULT_DEGRAIN_PEL),
+    levels(FILTER_DEFAULT_DEGRAIN_LEVELS),
+    overlap(FILTER_DEFAULT_DEGRAIN_OVERLAP),
+    delta(FILTER_DEFAULT_DEGRAIN_DELTA),
+    tr0(FILTER_DEFAULT_DEGRAIN_TR0),
+    rep0(FILTER_DEFAULT_DEGRAIN_REP0),
+    searchRefine(FILTER_DEFAULT_DEGRAIN_SEARCH_REFINE),
+    subpelInterp(FILTER_DEFAULT_DEGRAIN_SUBPEL_INTERP),
+    searchParam(FILTER_DEFAULT_DEGRAIN_SEARCHPARAM),
+    pelSearch(FILTER_DEFAULT_DEGRAIN_PELSEARCH),
+    searchEarlySad(FILTER_DEFAULT_DEGRAIN_SEARCH_EARLY_SAD),
+    spatialEarlySad(FILTER_DEFAULT_DEGRAIN_SPATIAL_EARLY_SAD),
+    trueMotion(FILTER_DEFAULT_DEGRAIN_TRUEMOTION),
+    lambda(FILTER_DEFAULT_DEGRAIN_LAMBDA),
+    lsad(FILTER_DEFAULT_DEGRAIN_LSAD),
+    pnew(FILTER_DEFAULT_DEGRAIN_PNEW),
+    plevel(FILTER_DEFAULT_DEGRAIN_PLEVEL),
+    globalMotion(FILTER_DEFAULT_DEGRAIN_GLOBALMOTION),
+    dct(FILTER_DEFAULT_DEGRAIN_DCT),
+    useFlag(FILTER_DEFAULT_DEGRAIN_USEFLAG),
+    thsadc(FILTER_DEFAULT_DEGRAIN_THSADC),
+    chroma(FILTER_DEFAULT_DEGRAIN_CHROMA),
+    binomial(FILTER_DEFAULT_DEGRAIN_BINOMIAL),
+    tvRange(FILTER_DEFAULT_DEGRAIN_TV_RANGE),
+    mvSpatialRefine(FILTER_DEFAULT_DEGRAIN_MV_SPATIAL_REFINE) {
+}
+
+bool VppDegrain::operator==(const VppDegrain &x) const {
+    return enable == x.enable
+        && preset == x.preset
+        && mode == x.mode
+        && stage == x.stage
+        && blksize == x.blksize
+        && search == x.search
+        && thsad == x.thsad
+        && thscd1 == x.thscd1
+        && thscd2 == x.thscd2
+        && pel == x.pel
+        && levels == x.levels
+        && overlap == x.overlap
+        && delta == x.delta
+        && tr0 == x.tr0
+        && rep0 == x.rep0
+        && searchRefine == x.searchRefine
+        && subpelInterp == x.subpelInterp
+        && searchParam == x.searchParam
+        && pelSearch == x.pelSearch
+        && searchEarlySad == x.searchEarlySad
+        && spatialEarlySad == x.spatialEarlySad
+        && trueMotion == x.trueMotion
+        && lambda == x.lambda
+        && lsad == x.lsad
+        && pnew == x.pnew
+        && plevel == x.plevel
+        && globalMotion == x.globalMotion
+        && dct == x.dct
+        && useFlag == x.useFlag
+        && thsadc == x.thsadc
+        && chroma == x.chroma
+        && binomial == x.binomial
+        && tvRange == x.tvRange
+        && mvSpatialRefine == x.mvSpatialRefine;
+}
+bool VppDegrain::operator!=(const VppDegrain &x) const {
+    return !(*this == x);
+}
+
+tstring VppDegrain::print() const {
+    return strsprintf(_T("degrain: preset %s, mode %s, stage %s, blksize %d, search %d, thsad %d, thsadc %d, thscd1 %d, thscd2 %d, pel %d, levels %d, overlap %d, delta %d, tr0 %d, rep0 %d, search_refine %d, subpelinterp %d, searchparam %d, pelsearch %d, search_early_sad %d, spatial_early_sad %d, truemotion %s, lambda %d, lsad %d, pnew %d, plevel %d, globalmotion %s, dct %d, useflag %d, chroma %s, binomial %s, tv_range %s, mv_spatial_refine %d"),
+        get_cx_desc(list_vpp_degrain_preset, (int)preset), get_cx_desc(list_vpp_degrain_mode, (int)mode), get_cx_desc(list_vpp_degrain_stage, (int)stage), blksize, search, thsad, thsadc, thscd1, thscd2, pel, levels, overlap, delta, tr0, rep0, searchRefine,
+        subpelInterp, searchParam, pelSearch, searchEarlySad, spatialEarlySad, trueMotion ? _T("true") : _T("false"), lambda, lsad, pnew, plevel, globalMotion ? _T("true") : _T("false"), dct, useFlag,
+        chroma ? _T("true") : _T("false"), binomial < 0 ? _T("auto") : (binomial ? _T("true") : _T("false")), tvRange ? _T("true") : _T("false"),
+        mvSpatialRefine);
+}
+
+VppRtgmc::VppRtgmc() :
+    enable(false),
+    preset(VppRtgmcPreset::Faster),
+    tuning(VppRtgmcTuning::None),
+    border(false),
+    lossless(0),
+    inputType(0),
+    progSADMask(10.0f),
+    progSADMaskGamma(1.0f),
+    mvSpatialRefine(FILTER_DEFAULT_RTGMC_MV_SPATIAL_REFINE),
+    sourceMatch(0),
+    matchTR1(1),
+    matchTR2(1),
+    matchEnhance(0.5f),
+    bob(),
+    searchPrefilter(),
+    analyze(),
+    noise(),
+    edi(),
+    matchEdi(),
+    tr1(),
+    rep1(),
+    retouch(),
+    tr2(),
+    rep2() {
+    bob.enable = true;
+    searchPrefilter.enable = true;
+    analyze.enable = true;
+    analyze.mode = VppDegrainMode::Analyze;
+    analyze.stage = VppDegrainStage::TR1;
+    edi.enable = true;
+    matchEdi.enable = true;
+    tr1.enable = true;
+    tr1.mode = VppDegrainMode::Degrain;
+    tr1.stage = VppDegrainStage::TR1;
+    rep1.enable = true;
+    rep1.stage = VppRtgmcShimmerRepairStage::Rep1;
+    retouch.enable = true;
+    tr2.enable = true;
+    tr2.mode = VppDegrainMode::Degrain;
+    tr2.stage = VppDegrainStage::TR2;
+    rep2.enable = true;
+    rep2.stage = VppRtgmcShimmerRepairStage::Rep2;
+
+    for (auto *stagePrm : { &analyze, &tr1, &tr2 }) {
+        stagePrm->blksize = 16;
+        stagePrm->overlap = 8;
+        stagePrm->search = 4;
+        stagePrm->pel = 2;
+        stagePrm->levels = 2;
+        stagePrm->subpelInterp = 2;
+        stagePrm->searchParam = 2;
+        stagePrm->pelSearch = 2;
+        stagePrm->trueMotion = false;
+        stagePrm->lambda = 400;
+        stagePrm->lsad = 400;
+        stagePrm->pnew = 25;
+        stagePrm->plevel = 0;
+        stagePrm->globalMotion = true;
+        stagePrm->dct = 0;
+        stagePrm->mvSpatialRefine = mvSpatialRefine;
+    }
+    tr1.thsad = 10 * 8 * 8;
+    tr2.thsad = 4 * 8 * 8;
+    searchPrefilter.tr0 = 2;
+    searchPrefilter.rep0Thin = 4;
+    searchPrefilter.rep0Pad = 0;
+    searchPrefilter.searchRefine = 3;
+    searchPrefilter.chromaMotion = true;
+    for (auto *stagePrm : { &analyze, &tr1, &tr2 }) {
+        stagePrm->tr0 = searchPrefilter.tr0;
+        stagePrm->rep0 = searchPrefilter.rep0Thin;
+        stagePrm->searchRefine = searchPrefilter.searchRefine;
+        stagePrm->chroma = searchPrefilter.chromaMotion;
+    }
+    edi.mode = VppRtgmcEdiMode::NNEDI3;
+    matchEdi.mode = edi.mode;
+    analyze.delta = 2;
+    tr1.delta = 2;
+    tr2.delta = 1;
+    rep2.repThin = 4;
+    rep2.repPad = 0;
+    retouch.smode = 2;
+    retouch.slmode = 2;
+    retouch.slrad = 1;
+    retouch.sbb = 1;
+    noise.denoiser = VppRtgmcNoiseDenoiser::FFT3D;
+    retouch.tr1 = tr1.delta;
+    retouch.tr2 = tr2.delta;
+    apply_vpp_rtgmc_preset(*this, preset, tuning);
+}
+
+int get_vpp_rtgmc_search_early_sad(VppRtgmcPreset preset) {
+    static const int searchEarlySad[] = { 0, 0, 0, 0, 8, 8, 16, 16, 16, 16, 16 };
+    const int p = clamp((int)preset, (int)VppRtgmcPreset::Placebo, (int)VppRtgmcPreset::Draft);
+    return searchEarlySad[p];
+}
+
+void apply_vpp_rtgmc_preset(VppRtgmc& rtgmc, VppRtgmcPreset preset, VppRtgmcTuning tuning) {
+    const int p = clamp((int)preset, (int)VppRtgmcPreset::Placebo, (int)VppRtgmcPreset::Draft);
+
+    const auto upTo = [p](VppRtgmcPreset key) { return p <= (int)key; };
+    const auto is   = [p](VppRtgmcPreset key) { return p == (int)key; };
+
+    const int tr0          = upTo(VppRtgmcPreset::Fast)      ? 2
+                           : upTo(VppRtgmcPreset::UltraFast) ? 1 : 0;
+    const int tr1          = upTo(VppRtgmcPreset::Slower)    ? 2 : 1;
+    const int tr2          = is(VppRtgmcPreset::Placebo)     ? 3
+                           : is(VppRtgmcPreset::VerySlow)    ? 2
+                           : upTo(VppRtgmcPreset::Medium)    ? 1 : 0;
+    const int rep0Thin     = upTo(VppRtgmcPreset::Slow)      ? 4
+                           : upTo(VppRtgmcPreset::Fast)      ? 3 : 0;
+    const int rep1Thin     = 0;
+    const int rep2Thin     = upTo(VppRtgmcPreset::VeryFast)  ? 4
+                           : upTo(VppRtgmcPreset::UltraFast) ? 3 : 0;
+    const VppRtgmcEdiMode ediMode = upTo(VppRtgmcPreset::SuperFast) ? VppRtgmcEdiMode::NNEDI3
+                                  : is(VppRtgmcPreset::UltraFast)   ? VppRtgmcEdiMode::RepYadif
+                                  : VppRtgmcEdiMode::Bob;
+    const int nnsize       = upTo(VppRtgmcPreset::Slow)      ? 1
+                           : upTo(VppRtgmcPreset::Fast)      ? 5 : 4;
+    const int nneurons     = upTo(VppRtgmcPreset::VerySlow)  ? 2
+                           : upTo(VppRtgmcPreset::Medium)    ? 1 : 0;
+    const int ediqual      = 1;
+    const int smode        = upTo(VppRtgmcPreset::UltraFast) ? 2 : 0;
+    const int slmode       = upTo(VppRtgmcPreset::VeryFast)  ? 2 : 0;
+    const int slrad        = is(VppRtgmcPreset::Placebo)     ? 3 : 1;
+    const int sbb          = is(VppRtgmcPreset::Placebo)     ? 3
+                           : upTo(VppRtgmcPreset::Slower)    ? 1 : 0;
+    const int searchRefine = upTo(VppRtgmcPreset::Medium)    ? 3
+                           : upTo(VppRtgmcPreset::VeryFast)  ? 2
+                           : upTo(VppRtgmcPreset::UltraFast) ? 1 : 0;
+    const int subpel       = upTo(VppRtgmcPreset::Slow)      ? 2 : 1;
+    const int search       = is(VppRtgmcPreset::Placebo)     ? 5
+                           : upTo(VppRtgmcPreset::VeryFast)  ? 4 : 0;
+    const int searchparam  = upTo(VppRtgmcPreset::Faster)    ? 2 : 1;
+    const int pelsearch    = upTo(VppRtgmcPreset::Slow)      ? 2 : 1;
+    const bool chroma      = upTo(VppRtgmcPreset::Slower);
+    const bool precise     = upTo(VppRtgmcPreset::VerySlow);
+    const float progSADMask = upTo(VppRtgmcPreset::Medium)   ? 10.0f : 0.0f;
+
+    const int bs = tuning == VppRtgmcTuning::DVHD ? 32 : 16;
+    const int bs2 = 32;
+    const int blocksize = upTo(VppRtgmcPreset::Fast)   ? bs : bs2;
+    const int overlap   = upTo(VppRtgmcPreset::Faster) ? blocksize / 2 : blocksize / 4;
+    const auto defaultLambda = [](const VppDegrain& prm) {
+        return ((prm.trueMotion ? 1000 : 100) * prm.blksize * prm.blksize) / (8 * 8);
+    };
+    rtgmc.preset = (VppRtgmcPreset)p;
+    rtgmc.tuning = tuning;
+    rtgmc.progSADMask = progSADMask;
+    rtgmc.searchPrefilter.tr0 = tr0;
+    rtgmc.searchPrefilter.rep0Thin = rep0Thin;
+    rtgmc.searchPrefilter.rep0Pad = 0;
+    rtgmc.searchPrefilter.searchRefine = searchRefine;
+    rtgmc.searchPrefilter.chromaMotion = chroma;
+    rtgmc.edi.mode = ediMode;
+    rtgmc.edi.nnsize = nnsize;
+    rtgmc.edi.nneurons = nneurons;
+    rtgmc.edi.ediqual = ediqual;
+    rtgmc.matchEdi.mode = rtgmc.edi.mode;
+    rtgmc.matchEdi.nnsize = rtgmc.edi.nnsize;
+    rtgmc.matchEdi.nneurons = rtgmc.edi.nneurons;
+    rtgmc.matchEdi.ediqual = rtgmc.edi.ediqual;
+    rtgmc.analyze.delta = tr0;
+    rtgmc.tr1.delta = tr1;
+    rtgmc.tr2.delta = tr2;
+    rtgmc.rep1.repThin = rep1Thin;
+    rtgmc.rep1.repPad = 0;
+    rtgmc.rep2.repThin = rep2Thin;
+    rtgmc.rep2.repPad = 0;
+    rtgmc.retouch.smode = smode;
+    rtgmc.retouch.slmode = slmode;
+    rtgmc.retouch.slrad = slrad;
+    rtgmc.retouch.sbb = sbb;
+    rtgmc.retouch.precise = precise;
+    rtgmc.retouch.tr1 = rtgmc.tr1.delta;
+    rtgmc.retouch.tr2 = rtgmc.tr2.delta;
+    for (auto *stagePrm : { &rtgmc.analyze, &rtgmc.tr1, &rtgmc.tr2 }) {
+        stagePrm->tr0 = rtgmc.searchPrefilter.tr0;
+        stagePrm->rep0 = rtgmc.searchPrefilter.rep0Thin;
+        stagePrm->searchRefine = rtgmc.searchPrefilter.searchRefine;
+        stagePrm->mvSpatialRefine = rtgmc.mvSpatialRefine;
+        stagePrm->chroma = rtgmc.searchPrefilter.chromaMotion;
+        stagePrm->blksize = blocksize;
+        stagePrm->overlap = overlap;
+        stagePrm->search = search;
+        stagePrm->pel = subpel;
+        stagePrm->searchParam = searchparam;
+        stagePrm->pelSearch = pelsearch;
+        stagePrm->searchEarlySad = get_vpp_rtgmc_search_early_sad((VppRtgmcPreset)p);
+        stagePrm->lambda = defaultLambda(*stagePrm);
+    }
+    rtgmc.noise.denoiser = VppRtgmcNoiseDenoiser::FFT3D;
+    rtgmc.noise.denoiseMC = false;
+    rtgmc.noise.noiseTR = 1;
+    rtgmc.noise.noiseDeint = VppRtgmcNoiseDeint::None;
+    rtgmc.noise.noiseProcess = (p == (int)VppRtgmcPreset::Placebo || p == (int)VppRtgmcPreset::VerySlow) ? 2 : 0;
+    if (rtgmc.noise.noiseProcess == 0) {
+        rtgmc.noise.noiseTR = 0;
+    }
+    rtgmc.noise.grainRestore = rtgmc.noise.noiseProcess == 2 ? 0.3f : 0.0f;
+    rtgmc.noise.noiseRestore = rtgmc.noise.noiseProcess == 2 ? 0.1f : 0.0f;
+}
+
+bool VppRtgmc::operator==(const VppRtgmc& x) const {
+    return enable == x.enable
+        && preset == x.preset
+        && tuning == x.tuning
+        && border == x.border
+        && lossless == x.lossless
+        && inputType == x.inputType
+        && progSADMask == x.progSADMask
+        && progSADMaskGamma == x.progSADMaskGamma
+        && mvSpatialRefine == x.mvSpatialRefine
+        && sourceMatch == x.sourceMatch
+        && matchTR1 == x.matchTR1
+        && matchTR2 == x.matchTR2
+        && matchEnhance == x.matchEnhance
+        && bob == x.bob
+        && searchPrefilter == x.searchPrefilter
+        && analyze == x.analyze
+        && noise == x.noise
+        && edi == x.edi
+        && matchEdi == x.matchEdi
+        && tr1 == x.tr1
+        && rep1 == x.rep1
+        && retouch == x.retouch
+        && tr2 == x.tr2
+        && rep2 == x.rep2;
+}
+bool VppRtgmc::operator!=(const VppRtgmc& x) const {
+    return !(*this == x);
+}
+
+tstring VppRtgmc::print() const {
+    return strsprintf(_T("rtgmc: preset %s, tuning %s, border %s, lossless %d, input_type %d, prog_sad_mask %.3f, prog_sad_mask_gamma %.3f, mv_spatial_refine %d, source_match %d, match_tr1 %d, match_tr2 %d, match_edi %s, match_enhance %.3f, order %s, tr0 %d, rep0-thin %d, rep0-pad %d, search_refine %d, %s, edi %s, nnsize %d, nneurons %d, ediqual %d, chroma_edi %s, tr1 thsad %d, rep1-thin %d, rep1-pad %d, retouch smode %d/slmode %d/precise %s/sharpness %.3f, tr2 thsad %d, rep2-thin %d, rep2-pad %d"),
+        get_cx_desc(list_vpp_rtgmc_preset, (int)preset),
+        get_cx_desc(list_vpp_rtgmc_tuning, (int)tuning),
+        border ? _T("true") : _T("false"),
+        lossless, inputType, progSADMask, progSADMaskGamma, mvSpatialRefine,
+        sourceMatch, matchTR1, matchTR2,
+        get_cx_desc(list_vpp_rtgmc_edi_mode, (int)matchEdi.mode),
+        matchEnhance,
+        get_cx_desc(list_vpp_rtgmc_bob_order, (int)bob.order),
+        searchPrefilter.tr0, searchPrefilter.rep0Thin, searchPrefilter.rep0Pad, searchPrefilter.searchRefine,
+        noise.print().c_str(),
+        get_cx_desc(list_vpp_rtgmc_edi_mode, (int)edi.mode),
+        edi.nnsize, edi.nneurons, edi.ediqual,
+        get_cx_desc(list_vpp_rtgmc_chroma_edi_mode, (int)edi.chromaEdi),
+        tr1.thsad, rep1.repThin, rep1.repPad, retouch.smode, retouch.slmode, retouch.precise ? _T("true") : _T("false"), retouch.sharpness, tr2.thsad, rep2.repThin, rep2.repPad);
+}
+
+VppKfm::VppKfm() :
+    enable(false),
+    mode(VppKfmMode::VFR),
+    preset(VppRtgmcPreset::Faster),
+    timing(VppKfmTiming::RealtimePlus),
+    pastCycles(30),
+    thswitch(0.5f),
+    ucf(false),
+    nr(false),
+    is120(true),
+    rff(true),
+    debug(false),
+    debugStage(VppKfmDebugStage::None),
+    timecode(),
+    searchEarlySadOverride(FILTER_DEFAULT_KFM_SEARCH_EARLY_SAD_OVERRIDE),
+    spatialEarlySadOverride(FILTER_DEFAULT_KFM_SPATIAL_EARLY_SAD_OVERRIDE) {
+}
+
+bool VppKfm::operator==(const VppKfm& x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && preset == x.preset
+        && timing == x.timing
+        && pastCycles == x.pastCycles
+        && thswitch == x.thswitch
+        && ucf == x.ucf
+        && nr == x.nr
+        && is120 == x.is120
+        && rff == x.rff
+        && debug == x.debug
+        && debugStage == x.debugStage
+        && timecode == x.timecode
+        && searchEarlySadOverride == x.searchEarlySadOverride
+        && spatialEarlySadOverride == x.spatialEarlySadOverride;
+}
+bool VppKfm::operator!=(const VppKfm& x) const {
+    return !(*this == x);
+}
+
+tstring VppKfm::print() const {
+    auto str = strsprintf(_T("kfm: mode %s, preset %s, timing %s, past_cycles %d, thswitch %.3f, ucf %s, nr %s, is120 %s, rff %s, search_early_sad %d, spatial_early_sad %d"),
+        get_cx_desc(list_vpp_kfm_mode, (int)mode),
+        get_cx_desc(list_vpp_rtgmc_preset, (int)preset),
+        get_cx_desc(list_vpp_kfm_timing, (int)timing),
+        pastCycles,
+        thswitch,
+        ucf ? _T("true") : _T("false"),
+        nr ? _T("true") : _T("false"),
+        is120 ? _T("true") : _T("false"),
+        rff ? _T("true") : _T("false"),
+        searchEarlySadOverride,
+        spatialEarlySadOverride);
+    if (debugStage != VppKfmDebugStage::None) {
+        str += strsprintf(_T(", debug_stage %s"),
+            get_cx_desc(list_vpp_kfm_debug_stage, (int)debugStage));
     }
     return str;
 }
@@ -1582,6 +2962,7 @@ VppMsmooth::VppMsmooth() :
     enable(false),
     strength(FILTER_DEFAULT_MSMOOTH_STRENGTH),
     threshold(FILTER_DEFAULT_MSMOOTH_THRESHOLD),
+    threshold_c(FILTER_DEFAULT_MSMOOTH_THRESHOLD_C),
     highq(FILTER_DEFAULT_MSMOOTH_HIGHQ),
     mask(FILTER_DEFAULT_MSMOOTH_MASK) {
 }
@@ -1590,6 +2971,7 @@ bool VppMsmooth::operator==(const VppMsmooth &x) const {
     return enable == x.enable
         && strength == x.strength
         && threshold == x.threshold
+        && threshold_c == x.threshold_c
         && highq == x.highq
         && mask == x.mask;
 }
@@ -1598,8 +2980,8 @@ bool VppMsmooth::operator!=(const VppMsmooth &x) const {
 }
 
 tstring VppMsmooth::print() const {
-    return strsprintf(_T("msmooth: strength %d, threshold %.1f, highq %s, mask %s"),
-        strength, threshold, highq ? _T("true") : _T("false"), mask ? _T("true") : _T("false"));
+    return strsprintf(_T("msmooth: strength %d, threshold %.1f, threshold_c %.1f, highq %s, mask %s"),
+        strength, threshold, threshold_c, highq ? _T("true") : _T("false"), mask ? _T("true") : _T("false"));
 }
 
 VppConvolution3d::VppConvolution3d() :
@@ -1720,6 +3102,293 @@ tstring VppUnsharp::print() const {
         radius, weight, threshold);
 }
 
+VppVinverse::VppVinverse() :
+    enable(false),
+    mode(VppVinverseMode::Vinverse),
+    sstr(FILTER_DEFAULT_VINVERSE_SSTR),
+    amnt(FILTER_DEFAULT_VINVERSE_AMNT),
+    scl(FILTER_DEFAULT_VINVERSE_SCL),
+    thr(FILTER_DEFAULT_VINVERSE_THR),
+    chroma(FILTER_DEFAULT_VINVERSE_CHROMA) {
+}
+
+bool VppVinverse::operator==(const VppVinverse &x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && sstr == x.sstr
+        && amnt == x.amnt
+        && scl == x.scl
+        && thr == x.thr
+        && chroma == x.chroma;
+}
+bool VppVinverse::operator!=(const VppVinverse &x) const {
+    return !(*this == x);
+}
+
+tstring VppVinverse::print() const {
+    return strsprintf(_T("vinverse: mode %s, sstr %.2f, amnt %.1f, scl %.2f, thr %.1f, chroma %s"),
+        get_cx_desc(list_vpp_vinverse_mode, (int)mode), sstr, amnt, scl, thr, chroma ? _T("true") : _T("false"));
+}
+
+VppChromaShift::VppChromaShift() :
+    enable(false),
+    x(FILTER_DEFAULT_CHROMASHIFT_X),
+    y(FILTER_DEFAULT_CHROMASHIFT_Y),
+    show(FILTER_DEFAULT_CHROMASHIFT_SHOW),
+    auto_detect(FILTER_DEFAULT_CHROMASHIFT_AUTO),
+    auto_frames(FILTER_DEFAULT_CHROMASHIFT_AUTO_FRAMES),
+    auto_min_pairs(FILTER_DEFAULT_CHROMASHIFT_AUTO_MIN_PAIRS) {
+}
+
+bool VppChromaShift::operator==(const VppChromaShift &v) const {
+    return enable == v.enable
+        && x == v.x
+        && y == v.y
+        && show == v.show
+        && auto_detect == v.auto_detect
+        && auto_frames == v.auto_frames
+        && auto_min_pairs == v.auto_min_pairs;
+}
+bool VppChromaShift::operator!=(const VppChromaShift &v) const {
+    return !(*this == v);
+}
+
+tstring VppChromaShift::print() const {
+    return strsprintf(_T("chromashift: x %.2f, y %.2f, show %d, auto %s, auto_frames %d, auto_min_pairs %d"),
+        x, y, show, auto_detect ? _T("true") : _T("false"), auto_frames, auto_min_pairs);
+}
+
+VppDeblock::VppDeblock() :
+    enable(false),
+    qp(FILTER_DEFAULT_DEBLOCK_QP),
+    alpha(FILTER_DEFAULT_DEBLOCK_ALPHA),
+    beta(FILTER_DEFAULT_DEBLOCK_BETA),
+    chroma(FILTER_DEFAULT_DEBLOCK_CHROMA),
+    grid(FILTER_DEFAULT_DEBLOCK_GRID) {
+}
+
+bool VppDeblock::operator==(const VppDeblock &x) const {
+    return enable == x.enable
+        && qp == x.qp
+        && alpha == x.alpha
+        && beta == x.beta
+        && chroma == x.chroma
+        && grid == x.grid;
+}
+bool VppDeblock::operator!=(const VppDeblock &x) const {
+    return !(*this == x);
+}
+
+tstring VppDeblock::print() const {
+    return strsprintf(_T("deblock: grid %d, qp %d, alpha %d, beta %d, chroma %s"),
+        grid, qp, alpha, beta, chroma ? _T("true") : _T("false"));
+}
+
+VppDeflicker::VppDeflicker() :
+    enable(false),
+    strength(FILTER_DEFAULT_DEFLICKER_STRENGTH),
+    damping(FILTER_DEFAULT_DEFLICKER_DAMPING),
+    scene_threshold(FILTER_DEFAULT_DEFLICKER_SCENE_THRESHOLD),
+    frames(FILTER_DEFAULT_DEFLICKER_FRAMES),
+    predictor(FILTER_DEFAULT_DEFLICKER_PREDICTOR),
+    chroma(FILTER_DEFAULT_DEFLICKER_CHROMA) {
+}
+
+bool VppDeflicker::operator==(const VppDeflicker &x) const {
+    return enable == x.enable
+        && strength == x.strength
+        && damping == x.damping
+        && scene_threshold == x.scene_threshold
+        && frames == x.frames
+        && predictor == x.predictor
+        && chroma == x.chroma;
+}
+bool VppDeflicker::operator!=(const VppDeflicker &x) const {
+    return !(*this == x);
+}
+
+tstring VppDeflicker::print() const {
+    return strsprintf(_T("deflicker: strength %.2f, damping %.2f, scene_threshold %.2f, frames %d, predictor %s, chroma %s"),
+        strength, damping, scene_threshold, frames,
+        predictor ? _T("true") : _T("false"),
+        chroma ? _T("true") : _T("false"));
+}
+
+VppAutoLevels::VppAutoLevels() :
+    enable(false),
+    autolevel(FILTER_DEFAULT_AUTOLEVELS_AUTOLEVEL),
+    autogamma(FILTER_DEFAULT_AUTOLEVELS_AUTOGAMMA),
+    gamma(FILTER_DEFAULT_AUTOLEVELS_GAMMA),
+    midpoint(FILTER_DEFAULT_AUTOLEVELS_MIDPOINT),
+    gammax(FILTER_DEFAULT_AUTOLEVELS_GAMMAX),
+    gammin(FILTER_DEFAULT_AUTOLEVELS_GAMMIN),
+    radius(FILTER_DEFAULT_AUTOLEVELS_RADIUS),
+    scene_thresh(FILTER_DEFAULT_AUTOLEVELS_SCENE_THRESH),
+    sc2_thresh(FILTER_DEFAULT_AUTOLEVELS_SC2_THRESH),
+    sc2_perc(FILTER_DEFAULT_AUTOLEVELS_SC2_PERC),
+    ignore_low(FILTER_DEFAULT_AUTOLEVELS_IGNORE),
+    ignore_high(FILTER_DEFAULT_AUTOLEVELS_IGNORE),
+    border(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_l(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_r(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_t(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    border_b(FILTER_DEFAULT_AUTOLEVELS_BORDER),
+    min_range(FILTER_DEFAULT_AUTOLEVELS_MIN_RANGE),
+    input_low(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    input_high(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    output_low(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO),
+    output_high(FILTER_DEFAULT_AUTOLEVELS_LEVEL_AUTO) {
+}
+
+bool VppAutoLevels::operator==(const VppAutoLevels &x) const {
+    return enable == x.enable
+        && autolevel == x.autolevel
+        && autogamma == x.autogamma
+        && gamma == x.gamma
+        && midpoint == x.midpoint
+        && gammax == x.gammax
+        && gammin == x.gammin
+        && radius == x.radius
+        && scene_thresh == x.scene_thresh
+        && sc2_thresh == x.sc2_thresh
+        && sc2_perc == x.sc2_perc
+        && ignore_low == x.ignore_low
+        && ignore_high == x.ignore_high
+        && border == x.border
+        && border_l == x.border_l
+        && border_r == x.border_r
+        && border_t == x.border_t
+        && border_b == x.border_b
+        && min_range == x.min_range
+        && input_low == x.input_low
+        && input_high == x.input_high
+        && output_low == x.output_low
+        && output_high == x.output_high;
+}
+bool VppAutoLevels::operator!=(const VppAutoLevels &x) const {
+    return !(*this == x);
+}
+
+tstring VppAutoLevels::print() const {
+    return strsprintf(_T("autolevels: autolevel %s, autogamma %s, gamma %.4g, midpoint %.4g, gammin %.4g, gammax %.4g, radius %d"
+        ", scene_thresh %d, sc2_thresh %d, sc2_perc %.4g, ignore_low %.4g, ignore_high %.4g"
+        ", border %d/%d/%d/%d, min_range %d, input %d/%d, output %d/%d"),
+        autolevel ? _T("true") : _T("false"), autogamma ? _T("true") : _T("false"),
+        gamma, midpoint, gammin < 0.0 ? 1.0 / gammax : gammin, gammax, radius,
+        scene_thresh, sc2_thresh, sc2_perc, ignore_low, ignore_high,
+        std::max(border, border_l), std::max(border, border_r), std::max(border, border_t), std::max(border, border_b),
+        min_range, input_low, input_high, output_low, output_high);
+}
+
+VppStab::VppStab() :
+    enable(false),
+    strength(FILTER_DEFAULT_STAB_STRENGTH),
+    damping(FILTER_DEFAULT_STAB_DAMPING),
+    trust_threshold(FILTER_DEFAULT_STAB_TRUST_THRESHOLD),
+    max_shift(FILTER_DEFAULT_STAB_MAX_SHIFT),
+    border(FILTER_DEFAULT_STAB_BORDER) {
+}
+
+bool VppStab::operator==(const VppStab &x) const {
+    return enable == x.enable
+        && strength == x.strength
+        && damping == x.damping
+        && trust_threshold == x.trust_threshold
+        && max_shift == x.max_shift
+        && border == x.border;
+}
+bool VppStab::operator!=(const VppStab &x) const {
+    return !(*this == x);
+}
+
+tstring VppStab::print() const {
+    const TCHAR *borderStr = _T("black");
+    switch (border) {
+    case VPP_STAB_BORDER_CLAMP:  borderStr = _T("clamp");  break;
+    case VPP_STAB_BORDER_MIRROR: borderStr = _T("mirror"); break;
+    case VPP_STAB_BORDER_BLACK:
+    default: break;
+    }
+    return strsprintf(_T("stab: strength %.2f, damping %.2f, trust %.2f, max_shift %.1f, border %s"),
+        strength, damping, trust_threshold, max_shift, borderStr);
+}
+
+static const TCHAR *vpp_colorfix_mode_str(int mode) {
+    switch (mode) {
+    case VPP_COLORFIX_MODE_AUTO:   return _T("auto");
+    case VPP_COLORFIX_MODE_GRAY:   return _T("gray");
+    case VPP_COLORFIX_MODE_MANUAL:
+    default:                       return _T("manual");
+    }
+}
+
+static const TCHAR *vpp_colorfix_space_str(int space) {
+    switch (space) {
+    case VPP_COLORFIX_SPACE_RGB:   return _T("rgb");
+    case VPP_COLORFIX_SPACE_YUV:   return _T("yuv");
+    case VPP_COLORFIX_SPACE_AUTO:
+    default:                       return _T("auto");
+    }
+}
+
+static const TCHAR *vpp_colorfix_matrix_str(int matrix) {
+    switch (matrix) {
+    case VPP_COLORFIX_MATRIX_BT601:  return _T("bt601");
+    case VPP_COLORFIX_MATRIX_BT709:  return _T("bt709");
+    case VPP_COLORFIX_MATRIX_BT2020: return _T("bt2020");
+    case VPP_COLORFIX_MATRIX_AUTO:
+    default:                         return _T("auto");
+    }
+}
+
+VppColorFix::VppColorFix() :
+    enable(false),
+    mode(FILTER_DEFAULT_COLORFIX_MODE),
+    space(FILTER_DEFAULT_COLORFIX_SPACE),
+    matrix(FILTER_DEFAULT_COLORFIX_MATRIX),
+    whiteR(FILTER_DEFAULT_COLORFIX_WHITE),
+    whiteG(FILTER_DEFAULT_COLORFIX_WHITE),
+    whiteB(FILTER_DEFAULT_COLORFIX_WHITE),
+    blackR(FILTER_DEFAULT_COLORFIX_BLACK),
+    blackG(FILTER_DEFAULT_COLORFIX_BLACK),
+    blackB(FILTER_DEFAULT_COLORFIX_BLACK),
+    frames(FILTER_DEFAULT_COLORFIX_FRAMES),
+    strength(FILTER_DEFAULT_COLORFIX_STRENGTH),
+    varianceThreshold(FILTER_DEFAULT_COLORFIX_VARIANCE_THRESHOLD),
+    temperature(FILTER_DEFAULT_COLORFIX_TEMPERATURE) {
+}
+
+bool VppColorFix::operator==(const VppColorFix &x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && space == x.space
+        && matrix == x.matrix
+        && whiteR == x.whiteR
+        && whiteG == x.whiteG
+        && whiteB == x.whiteB
+        && blackR == x.blackR
+        && blackG == x.blackG
+        && blackB == x.blackB
+        && frames == x.frames
+        && strength == x.strength
+        && varianceThreshold == x.varianceThreshold
+        && temperature == x.temperature;
+}
+
+bool VppColorFix::operator!=(const VppColorFix &x) const {
+    return !(*this == x);
+}
+
+tstring VppColorFix::print() const {
+    auto str = strsprintf(_T("colorfix: mode %s, space %s, matrix %s, white #%02x%02x%02x, black #%02x%02x%02x, frames %d, strength %.2f, variance_threshold %.2f"),
+        vpp_colorfix_mode_str(mode), vpp_colorfix_space_str(space), vpp_colorfix_matrix_str(matrix),
+        whiteR, whiteG, whiteB, blackR, blackG, blackB, frames, strength, varianceThreshold);
+    if (temperature != 0) {
+        str += strsprintf(_T(", temperature %dK"), temperature);
+    }
+    return str;
+}
+
 VppEdgelevel::VppEdgelevel() :
     enable(false),
     strength(FILTER_DEFAULT_EDGELEVEL_STRENGTH),
@@ -1744,10 +3413,238 @@ tstring VppEdgelevel::print() const {
         strength, threshold, black, white);
 }
 
+VppDehalo::VppDehalo() :
+    enable(false),
+    mode(VPP_DEHALO_MODE_LEGACY),
+    rx(FILTER_DEFAULT_DEHALO_RX),
+    ry(FILTER_DEFAULT_DEHALO_RY),
+    darkstr(FILTER_DEFAULT_DEHALO_DARKSTR),
+    brightstr(FILTER_DEFAULT_DEHALO_BRIGHTSTR),
+    lowsens(FILTER_DEFAULT_DEHALO_LOWSENS),
+    highsens(FILTER_DEFAULT_DEHALO_HIGHSENS),
+    ss(FILTER_DEFAULT_DEHALO_SS),
+    searchRade(FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO),
+    searchRadi(FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO) {
+}
+
+bool VppDehalo::operator==(const VppDehalo& x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && rx == x.rx
+        && ry == x.ry
+        && darkstr == x.darkstr
+        && brightstr == x.brightstr
+        && lowsens == x.lowsens
+        && highsens == x.highsens
+        && ss == x.ss
+        && searchRade == x.searchRade
+        && searchRadi == x.searchRadi;
+}
+bool VppDehalo::operator!=(const VppDehalo& x) const {
+    return !(*this == x);
+}
+
+tstring VppDehalo::print() const {
+    const auto searchRadeStr = (searchRade == FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO) ? tstring(_T("auto")) : strsprintf(_T("%d"), searchRade);
+    const auto searchRadiStr = (searchRadi == FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO) ? tstring(_T("auto")) : strsprintf(_T("%d"), searchRadi);
+    return strsprintf(_T("dehalo: mode %s, rx %.2f, ry %.2f, darkstr %.2f, brightstr %.2f, lowsens %d, highsens %d, ss %.2f, search_rade %s, search_radi %s"),
+        get_chr_from_value(list_vpp_dehalo_mode, (int)mode), rx, ry, darkstr, brightstr, lowsens, highsens, ss, searchRadeStr.c_str(), searchRadiStr.c_str());
+}
+
+VppFineDehalo::VppFineDehalo() :
+    enable(false),
+    mode(VPP_DEHALO_MODE_ALPHA),
+    rx(FILTER_DEFAULT_DEHALO_RX),
+    ry(FILTER_DEFAULT_DEHALO_RY),
+    darkstr(FILTER_DEFAULT_DEHALO_DARKSTR),
+    brightstr(FILTER_DEFAULT_FINEDEHALO_BRIGHTSTR),
+    lowsens(FILTER_DEFAULT_DEHALO_LOWSENS),
+    highsens(FILTER_DEFAULT_DEHALO_HIGHSENS),
+    ss(FILTER_DEFAULT_DEHALO_SS),
+    searchRade(FILTER_DEFAULT_FINEDEHALO_SEARCH_RADIUS),
+    searchRadi(FILTER_DEFAULT_FINEDEHALO_SEARCH_RADIUS),
+    thmi(FILTER_DEFAULT_FINEDEHALO_THMI),
+    thma(FILTER_DEFAULT_FINEDEHALO_THMA),
+    thlimi(FILTER_DEFAULT_FINEDEHALO_THLIMI),
+    thlima(FILTER_DEFAULT_FINEDEHALO_THLIMA),
+    showmask(FILTER_DEFAULT_FINEDEHALO_SHOWMASK),
+    excl(FILTER_DEFAULT_FINEDEHALO_EXCL),
+    edgeproc(FILTER_DEFAULT_FINEDEHALO_EDGEPROC),
+    edge(FILTER_DEFAULT_FINEDEHALO_EDGE) {
+}
+
+bool VppFineDehalo::operator==(const VppFineDehalo& x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && rx == x.rx
+        && ry == x.ry
+        && darkstr == x.darkstr
+        && brightstr == x.brightstr
+        && lowsens == x.lowsens
+        && highsens == x.highsens
+        && ss == x.ss
+        && searchRade == x.searchRade
+        && searchRadi == x.searchRadi
+        && thmi == x.thmi
+        && thma == x.thma
+        && thlimi == x.thlimi
+        && thlima == x.thlima
+        && showmask == x.showmask
+        && excl == x.excl
+        && edgeproc == x.edgeproc
+        && edge == x.edge;
+}
+bool VppFineDehalo::operator!=(const VppFineDehalo& x) const {
+    return !(*this == x);
+}
+
+tstring VppFineDehalo::print() const {
+    const auto searchRadeStr = (searchRade == FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO) ? tstring(_T("auto")) : strsprintf(_T("%d"), searchRade);
+    const auto searchRadiStr = (searchRadi == FILTER_DEFAULT_DEHALO_SEARCH_RADIUS_AUTO) ? tstring(_T("auto")) : strsprintf(_T("%d"), searchRadi);
+    return strsprintf(_T("finedehalo: mode %s, rx %.2f, ry %.2f, darkstr %.2f, brightstr %.2f, lowsens %d, highsens %d, ss %.2f, search_rade %s, search_radi %s, thmi %d, thma %d, thlimi %d, thlima %d, showmask %d, excl %s, edgeproc %.2f, edge %s"),
+        get_chr_from_value(list_vpp_dehalo_mode, (int)mode), rx, ry, darkstr, brightstr, lowsens, highsens, ss, searchRadeStr.c_str(), searchRadiStr.c_str(), thmi, thma, thlimi, thlima, showmask, excl ? _T("on") : _T("off"), edgeproc, edge.c_str());
+}
+
+VppDering::VppDering() :
+    enable(false),
+    mrad(FILTER_DEFAULT_HQDERING_MRAD),
+    mthr(FILTER_DEFAULT_HQDERING_MTHR),
+    sigma(FILTER_DEFAULT_HQDERING_SIGMA),
+    showmask(FILTER_DEFAULT_HQDERING_SHOWMASK),
+    protect(FILTER_DEFAULT_HQDERING_PROTECT),
+    edge(FILTER_DEFAULT_HQDERING_EDGE),
+    thr(0),
+    elast(2.0f),
+    darkthr(-1),
+    minp(0),
+    msmooth(0),
+    drrep(0),
+    sharp(0),
+    planes({ true, false, false }) {
+}
+
+bool VppDering::operator==(const VppDering& x) const {
+    return enable == x.enable
+        && mrad == x.mrad
+        && mthr == x.mthr
+        && sigma == x.sigma
+        && showmask == x.showmask
+        && protect == x.protect
+        && thr == x.thr
+        && elast == x.elast
+        && darkthr == x.darkthr
+        && minp == x.minp
+        && msmooth == x.msmooth
+        && drrep == x.drrep
+        && sharp == x.sharp
+        && planes == x.planes
+        && edge == x.edge;
+}
+bool VppDering::operator!=(const VppDering& x) const {
+    return !(*this == x);
+}
+
+tstring VppDering::print() const {
+    tstring str = strsprintf(_T("hqdering: mrad %d, mthr %d, sigma %.2f, showmask %s, protect %s, edge %s"),
+        mrad, mthr, sigma,
+        showmask ? _T("on") : _T("off"),
+        protect ? _T("on") : _T("off"),
+        edge.c_str());    if (thr > 0) {
+        str += strsprintf(_T(", thr %d, elast %.2f"), thr, elast);
+        if (darkthr >= 0) str += strsprintf(_T(", darkthr %d"), darkthr);
+    }
+    if (minp > 0)    str += strsprintf(_T(", minp %d"), minp);
+    if (msmooth > 0) str += strsprintf(_T(", msmooth %d"), msmooth);
+    if (drrep > 0)   str += strsprintf(_T(", drrep %d"), drrep);
+    if (sharp > 0)   str += strsprintf(_T(", sharp %d"), sharp);
+    if (planes != std::array<bool, 3>({ true, false, false })) {
+        tstring p;
+        if (planes[0]) p += _T(":y");
+        if (planes[1]) p += _T(":u");
+        if (planes[2]) p += _T(":v");
+        str += _T(", planes ") + ((p.length() > 0) ? p.substr(1) : _T("none"));
+    }
+    return str;
+
+}
+
+VppGuidedfilter::VppGuidedfilter() :
+    enable(false),
+    radius(FILTER_DEFAULT_GUIDEDFILTER_RADIUS),
+    eps(FILTER_DEFAULT_GUIDEDFILTER_EPS),
+    chroma(false) {
+}
+
+bool VppGuidedfilter::operator==(const VppGuidedfilter& x) const {
+    return enable == x.enable
+        && radius == x.radius
+        && eps == x.eps
+        && chroma == x.chroma;
+}
+
+bool VppGuidedfilter::operator!=(const VppGuidedfilter& x) const {
+    return !(*this == x);
+}
+
+tstring VppGuidedfilter::print() const {
+    return strsprintf(_T("guidedfilter: radius %d, eps %.4f, chroma %s"),
+        radius, eps, chroma ? _T("on") : _T("off"));
+}
+
+VppClahe::VppClahe() :
+    enable(false),
+    tiles_x(FILTER_DEFAULT_CLAHE_TILES_X),
+    tiles_y(FILTER_DEFAULT_CLAHE_TILES_Y),
+    slope(FILTER_DEFAULT_CLAHE_SLOPE) {
+}
+
+bool VppClahe::operator==(const VppClahe& x) const {
+    return enable == x.enable
+        && tiles_x == x.tiles_x
+        && tiles_y == x.tiles_y
+        && slope == x.slope;
+}
+
+bool VppClahe::operator!=(const VppClahe& x) const {
+    return !(*this == x);
+}
+
+tstring VppClahe::print() const {
+    return strsprintf(_T("clahe: tiles %dx%d, slope %.2f"), tiles_x, tiles_y, slope);
+}
+
+VppDehaze::VppDehaze() :
+    enable(false),
+    patch_radius(FILTER_DEFAULT_DEHAZE_PATCH_RADIUS),
+    omega(FILTER_DEFAULT_DEHAZE_OMEGA),
+    t_floor(FILTER_DEFAULT_DEHAZE_T_FLOOR),
+    atm_light(FILTER_DEFAULT_DEHAZE_ATM_LIGHT) {
+}
+
+bool VppDehaze::operator==(const VppDehaze& x) const {
+    return enable == x.enable
+        && patch_radius == x.patch_radius
+        && omega == x.omega
+        && t_floor == x.t_floor
+        && atm_light == x.atm_light;
+}
+
+bool VppDehaze::operator!=(const VppDehaze& x) const {
+    return !(*this == x);
+}
+
+tstring VppDehaze::print() const {
+    return strsprintf(_T("dehaze: patch %d, omega %.3f, t_floor %.3f, atm_light %.3f"),
+        patch_radius, omega, t_floor, atm_light);
+}
+
 VppMsharpen::VppMsharpen() :
     enable(false),
     strength(FILTER_DEFAULT_MSHARPEN_STRENGTH),
     threshold(FILTER_DEFAULT_MSHARPEN_THRESHOLD),
+    slope(FILTER_DEFAULT_MSHARPEN_SLOPE),
+    luma_limit(FILTER_DEFAULT_MSHARPEN_LUMA_LIMIT),
+    block_protect(FILTER_DEFAULT_MSHARPEN_BLOCK_PROTECT),
     highq(FILTER_DEFAULT_MSHARPEN_HIGHQ),
     mask(FILTER_DEFAULT_MSHARPEN_MASK) {
 }
@@ -1756,6 +3653,9 @@ bool VppMsharpen::operator==(const VppMsharpen &x) const {
     return enable == x.enable
         && strength == x.strength
         && threshold == x.threshold
+        && slope == x.slope
+        && luma_limit == x.luma_limit
+        && block_protect == x.block_protect
         && highq == x.highq
         && mask == x.mask;
 }
@@ -1764,8 +3664,8 @@ bool VppMsharpen::operator!=(const VppMsharpen &x) const {
 }
 
 tstring VppMsharpen::print() const {
-    return strsprintf(_T("msharpen: strength %.2f, threshold %.1f, highq %s, mask %s"),
-        strength, threshold, highq ? _T("true") : _T("false"), mask ? _T("true") : _T("false"));
+    return strsprintf(_T("msharpen: strength %.2f, threshold %.1f, slope %.3f, luma_limit %.1f, block_protect %.3f, highq %s, mask %s"),
+        strength, threshold, slope, luma_limit, block_protect, highq ? _T("true") : _T("false"), mask ? _T("true") : _T("false"));
 }
 
 VppWarpsharp::VppWarpsharp() :
@@ -1774,7 +3674,11 @@ VppWarpsharp::VppWarpsharp() :
     blur(FILTER_DEFAULT_WARPSHARP_BLUR),
     type(FILTER_DEFAULT_WARPSHARP_TYPE),
     depth(FILTER_DEFAULT_WARPSHARP_DEPTH),
-    chroma(FILTER_DEFAULT_WARPSHARP_CHROMA) {
+    chroma(FILTER_DEFAULT_WARPSHARP_CHROMA),
+    depth_min(FILTER_DEFAULT_WARPSHARP_DEPTH_MIN),
+    depth_max(FILTER_DEFAULT_WARPSHARP_DEPTH_MAX),
+    edge_thr(FILTER_DEFAULT_WARPSHARP_EDGE_THR),
+    gamma(FILTER_DEFAULT_WARPSHARP_GAMMA) {
 }
 
 bool VppWarpsharp::operator==(const VppWarpsharp& x) const {
@@ -1783,15 +3687,95 @@ bool VppWarpsharp::operator==(const VppWarpsharp& x) const {
         && blur == x.blur
         && type == x.type
         && depth == x.depth
-        && chroma == x.chroma;
+        && chroma == x.chroma
+        && depth_min == x.depth_min
+        && depth_max == x.depth_max
+        && edge_thr == x.edge_thr
+        && gamma == x.gamma;
 }
 bool VppWarpsharp::operator!=(const VppWarpsharp& x) const {
     return !(*this == x);
 }
 
 tstring VppWarpsharp::print() const {
-    return strsprintf(_T("warpsharp: threshold %.1f, blur %d, type %d, depth %.1f, chroma %d"),
-        threshold, blur, type, depth, chroma);
+    const auto depth_min_print = (depth_min == FILTER_DEFAULT_WARPSHARP_DEPTH_MIN) ? depth : depth_min;
+    const auto depth_max_print = (depth_max == FILTER_DEFAULT_WARPSHARP_DEPTH_MAX) ? depth : depth_max;
+    return strsprintf(_T("warpsharp: threshold %.1f, blur %d, type %d, depth %.1f, chroma %d, depth_min %.1f, depth_max %.1f, edge_thr %.1f, gamma %.2f"),
+        threshold, blur, type, depth, chroma, depth_min_print, depth_max_print, edge_thr, gamma);
+}
+
+VppCas::VppCas() :
+    enable(false),
+    sharpness(FILTER_DEFAULT_CAS_SHARPNESS),
+    chroma(false),
+    hdr(FILTER_DEFAULT_CAS_HDR) {
+}
+
+bool VppCas::operator==(const VppCas& x) const {
+    return enable == x.enable
+        && sharpness == x.sharpness
+        && chroma == x.chroma
+        && hdr == x.hdr;
+}
+bool VppCas::operator!=(const VppCas& x) const {
+    return !(*this == x);
+}
+
+tstring VppCas::print() const {
+    return strsprintf(_T("cas: sharpness %.2f, hdr %s%s"),
+        sharpness, hdr ? _T("true") : _T("false"), chroma ? _T(", chroma on") : _T(""));
+}
+
+VppDetailSharpen::VppDetailSharpen() :
+    enable(false),
+    z(FILTER_DEFAULT_DETAILSHARPEN_Z),
+    sstr(FILTER_DEFAULT_DETAILSHARPEN_SSTR),
+    power(FILTER_DEFAULT_DETAILSHARPEN_POWER),
+    ldmp(FILTER_DEFAULT_DETAILSHARPEN_LDMP),
+    mode(FILTER_DEFAULT_DETAILSHARPEN_MODE),
+    med(FILTER_DEFAULT_DETAILSHARPEN_MED) {
+}
+
+bool VppDetailSharpen::operator==(const VppDetailSharpen& x) const {
+    return enable == x.enable
+        && z == x.z
+        && sstr == x.sstr
+        && power == x.power
+        && ldmp == x.ldmp
+        && mode == x.mode
+        && med == x.med;
+}
+bool VppDetailSharpen::operator!=(const VppDetailSharpen& x) const {
+    return !(*this == x);
+}
+
+tstring VppDetailSharpen::print() const {
+    return strsprintf(_T("detailsharpen: z %.2f, sstr %.2f, power %.2f, ldmp %.2f, mode %d, med %s"),
+        z, sstr, power, ldmp, mode, med ? _T("true") : _T("false"));
+}
+
+VppSoftLight::VppSoftLight() :
+    enable(false),
+    mode(VppSoftLightMode::NEUTRALIZE),
+    formula(VppSoftLightFormula::PEGTOP),
+    skipblack(false) {
+}
+
+bool VppSoftLight::operator==(const VppSoftLight& x) const {
+    return enable == x.enable
+        && mode == x.mode
+        && formula == x.formula
+        && skipblack == x.skipblack;
+}
+bool VppSoftLight::operator!=(const VppSoftLight& x) const {
+    return !(*this == x);
+}
+
+tstring VppSoftLight::print() const {
+    return strsprintf(_T("softlight: mode %s, formula %s, skipblack %s"),
+        get_cx_desc(list_vpp_softlight_mode, (int)mode),
+        get_cx_desc(list_vpp_softlight_formula, (int)formula),
+        skipblack ? _T("on") : _T("off"));
 }
 
 VppTweakChannel::VppTweakChannel() :
@@ -1827,8 +3811,12 @@ VppTweak::VppTweak() :
     contrast(FILTER_DEFAULT_TWEAK_CONTRAST),
     gamma(FILTER_DEFAULT_TWEAK_GAMMA),
     saturation(FILTER_DEFAULT_TWEAK_SATURATION),
+    vibrance(FILTER_DEFAULT_TWEAK_VIBRANCE),
     hue(FILTER_DEFAULT_TWEAK_HUE),
     swapuv(false),
+    coring(false),
+    startHue(0.0f),
+    endHue(360.0f),
     y(),
     cb(),
     cr(),
@@ -1843,8 +3831,12 @@ bool VppTweak::operator==(const VppTweak &x) const {
         && contrast == x.contrast
         && gamma == x.gamma
         && saturation == x.saturation
+        && vibrance == x.vibrance
         && hue == x.hue
         && swapuv == x.swapuv
+        && coring == x.coring
+        && startHue == x.startHue
+        && endHue == x.endHue
         && y == x.y
         && cb == x.cb
         && cr == x.cr
@@ -1857,9 +3849,9 @@ bool VppTweak::operator!=(const VppTweak &x) const {
 }
 
 tstring VppTweak::print(const bool print_rgb, const bool print_header) const {
-    auto str = strsprintf(_T("%sbrightness %.2f, contrast %.2f, saturation %.2f, gamma %.2f, hue %.2f, swapuv %s"),
+    auto str = strsprintf(_T("%sbrightness %.2f, contrast %.2f, saturation %.2f, vibrance %.2f, gamma %.2f, hue %.2f, swapuv %s"),
         (print_header) ? _T("tweak: ") : _T(""),
-        brightness, contrast, saturation, gamma, hue, swapuv ? _T("on") : _T("off"));
+        brightness, contrast, saturation, vibrance, gamma, hue, swapuv ? _T("on") : _T("off"));
     tstring indent = _T("         ");
     if (y.enabled())  { str += _T("\n") + indent + _T("y: ")  + y.print(false); }
     if (cb.enabled()) { str += _T("\n") + indent + _T("cb: ") + cb.print(false); }
@@ -1869,6 +3861,12 @@ tstring VppTweak::print(const bool print_rgb, const bool print_header) const {
         if (g.enabled()) { str += _T("\n") + indent + _T("g: ") + g.print(); }
         if (b.enabled()) { str += _T("\n") + indent + _T("b: ") + b.print(); }
     }
+    if (coring) {
+        str += _T(", coring");
+    }
+    if (startHue != 0.0f || endHue != 360.0f) {
+        str += strsprintf(_T(", hue range %.1f-%.1f"), startHue, endHue);
+    }
     return str;
 }
 
@@ -1877,8 +3875,10 @@ bool VppTweak::yuv_filter_enabled() const {
         || brightness != 0.0f
         || gamma != 1.0f
         || saturation != 1.0f
+        || vibrance != 0.0f
         || hue != 0.0f
         || swapuv
+        || coring
         || y.enabled()
         || cb.enabled()
         || cr.enabled();
@@ -1909,14 +3909,16 @@ VppCurves::VppCurves() :
     enable(false),
     preset(VppCurvesPreset::NONE),
     prm(),
-    all() {
+    all(),
+    interp(VppCurvesInterp::SPLINE) {
 }
 
 bool VppCurves::operator==(const VppCurves &x) const {
     return enable == x.enable
         && preset == x.preset
         && prm == x.prm
-        && all == x.all;
+        && all == x.all
+        && interp == x.interp;
 }
 bool VppCurves::operator!=(const VppCurves &x) const {
     return !(*this == x);
@@ -1931,6 +3933,9 @@ tstring VppCurves::print() const {
     if (prm.b.length() > 0) str += _T("\n") + indent + _T("b ") + prm.b;
     if (prm.m.length() > 0) str += _T("\n") + indent + _T("master ") + prm.m;
     if (all.length() > 0)   str += _T("\n") + indent + _T("all ") + all;
+    if (interp != VppCurvesInterp::SPLINE) {
+        str += strsprintf(_T(", interp %s"), get_cx_desc(list_vpp_curves_interp, (int)interp));
+    }
     return str;
 }
 
@@ -1994,6 +3999,70 @@ tstring VppTransform::print() const {
             ON_OFF(transpose), ON_OFF(flipX), ON_OFF(flipY));
     }
 #undef ON_OFF
+}
+
+VppLensCorrection::VppLensCorrection() :
+    enable(false),
+    k1(0.0f),
+    k2(0.0f),
+    cx(0.5f),
+    cy(0.5f),
+    vignette(0.0f) {
+}
+
+bool VppLensCorrection::operator==(const VppLensCorrection &x) const {
+    return enable == x.enable
+        && k1 == x.k1
+        && k2 == x.k2
+        && cx == x.cx
+        && cy == x.cy
+        && vignette == x.vignette;
+}
+bool VppLensCorrection::operator!=(const VppLensCorrection &x) const {
+    return !(*this == x);
+}
+
+tstring VppLensCorrection::print() const {
+    auto str = strsprintf(_T("lenscorrection: k1 %.4f, k2 %.4f, cx %.3f, cy %.3f"), k1, k2, cx, cy);
+    if (vignette != 0.0f) {
+        str += strsprintf(_T(", vignette %+.3f"), vignette);
+    }
+    return str;
+}
+
+VppV360::VppV360() :
+    enable(false),
+    in_proj((int)VppV360Proj::EQUIRECT),
+    out_proj((int)VppV360Proj::FLAT),
+    yaw(0.0f),
+    pitch(0.0f),
+    roll(0.0f),
+    in_hfov(90.0f),
+    out_hfov(90.0f),
+    w(0),
+    h(0) {
+}
+
+bool VppV360::operator==(const VppV360 &x) const {
+    return enable == x.enable
+        && in_proj == x.in_proj
+        && out_proj == x.out_proj
+        && yaw == x.yaw
+        && pitch == x.pitch
+        && roll == x.roll
+        && in_hfov == x.in_hfov
+        && out_hfov == x.out_hfov
+        && w == x.w
+        && h == x.h;
+}
+bool VppV360::operator!=(const VppV360 &x) const {
+    return !(*this == x);
+}
+
+tstring VppV360::print() const {
+    return strsprintf(_T("v360: in %s, out %s, yaw %.1f, pitch %.1f, roll %.1f, h_fov %.1f, %dx%d"),
+        get_cx_desc(list_vpp_v360_proj, in_proj), get_cx_desc(list_vpp_v360_proj, out_proj),
+        yaw, pitch, roll, out_hfov, w, h);
 }
 
 VppOverlayAlphaKey::VppOverlayAlphaKey() :
@@ -2148,13 +4217,28 @@ RGYParamVpp::RGYParamVpp() :
     filterOrder(),
     resize_algo(RGY_VPP_RESIZE_AUTO),
     resize_mode(RGY_VPP_RESIZE_MODE_DEFAULT),
+    deintCsp(VppDeintCsp::Input),
+    resize_libplacebo(),
+    resize_fsr1(),
+    resize_dpid(),
+    resize_nis(),
+    resize_bicubic(),
     colorspace(),
     libplacebo_tonemapping(),
     delogo(),
     afs(),
     nnedi(),
+    nnediUpscale(),
+    bwdif(),
+    rtgmc(),
+    rtgmc_bob(),
+    rtgmc_search_prefilter(),
+    rtgmc_edi(),
+    kfm(),
     yadif(),
     decomb(),
+    onnxDeint(),
+    ivtc(),
     rff(),
     selectevery(),
     decimate(),
@@ -2164,19 +4248,49 @@ RGYParamVpp::RGYParamVpp() :
     knn(),
     nlmeans(),
     pmd(),
+    hqdn3d(),
+    descale(),
+    anime4k(),
+    onnx(),
+    rife_ov(),
+    onnxModelDir(),
+    onnxListModels(false),
     dct(),
     smooth(),
     fft3d(),
     smdegrain(),
     t2(),
+    degrain(),
+    degrainAnalyze(),
+    degrainTR1(),
+    degrainTR2(),
+    rtgmc_retouch(),
+    rtgmc_shimmer_repair(),
+    rtgmc_shimmer_repairRep1(),
+    rtgmc_shimmer_repairRep2(),
+    rtgmc_primitive(),
     msmooth(),
     subburn(),
     libplacebo_shader(),
     unsharp(),
+    vinverse(),
+    chromashift(),
+    deblock(),
+    deflicker(),
+    autolevels(),
+    stab(),
+    colorfix(),
+    dehalo(),
+    finedehalo(),
+    dering(),
     edgelevel(),
     msharpen(),
     warpsharp(),
+    detailsharpen(),
+    cas(),
+    maa(),
     curves(),
+    softlight(),
     tweak(),
     transform(),
     deband(),
@@ -2190,13 +4304,29 @@ RGYParamVpp::RGYParamVpp() :
 bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
     return resize_algo == x.resize_algo
         && resize_mode == x.resize_mode
+        && deintCsp == x.deintCsp
+        && resize_libplacebo == x.resize_libplacebo
+        && resize_fsr1 == x.resize_fsr1
+        && resize_dpid == x.resize_dpid
+        && resize_nis == x.resize_nis
+        && resize_bicubic == x.resize_bicubic
+        && resize_libplacebo == x.resize_libplacebo
         && colorspace == x.colorspace
         && libplacebo_tonemapping == x.libplacebo_tonemapping
         && delogo == x.delogo
         && afs == x.afs
         && nnedi == x.nnedi
+        && nnediUpscale == x.nnediUpscale
+        && bwdif == x.bwdif
+        && rtgmc == x.rtgmc
+        && rtgmc_bob == x.rtgmc_bob
+        && rtgmc_search_prefilter == x.rtgmc_search_prefilter
+        && rtgmc_edi == x.rtgmc_edi
+        && kfm == x.kfm
         && yadif == x.yadif
         && decomb == x.decomb
+        && onnxDeint == x.onnxDeint
+        && ivtc == x.ivtc
         && rff == x.rff
         && selectevery == x.selectevery
         && decimate == x.decimate
@@ -2206,20 +4336,54 @@ bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
         && knn == x.knn
         && nlmeans == x.nlmeans
         && pmd == x.pmd
+        && hqdn3d == x.hqdn3d
+        && bm3d == x.bm3d
+        && descale == x.descale
+        && anime4k == x.anime4k
+        && onnx == x.onnx
+        && rife_ov == x.rife_ov
+        && onnxModelDir == x.onnxModelDir
+        && onnxListModels == x.onnxListModels
         && dct == x.dct
         && smooth == x.smooth
         && fft3d == x.fft3d
         && smdegrain == x.smdegrain
         && t2 == x.t2
         && bseam.enable == x.bseam.enable
+        && degrain == x.degrain
+        && degrainAnalyze == x.degrainAnalyze
+        && degrainTR1 == x.degrainTR1
+        && degrainTR2 == x.degrainTR2
+        && rtgmc_retouch == x.rtgmc_retouch
+        && rtgmc_shimmer_repair == x.rtgmc_shimmer_repair
+        && rtgmc_shimmer_repairRep1 == x.rtgmc_shimmer_repairRep1
+        && rtgmc_shimmer_repairRep2 == x.rtgmc_shimmer_repairRep2
+        && rtgmc_primitive == x.rtgmc_primitive
         && msmooth == x.msmooth
         && subburn == x.subburn
         && unsharp == x.unsharp
+        && vinverse == x.vinverse
+        && chromashift == x.chromashift
+        && deblock == x.deblock
+        && deflicker == x.deflicker
+        && autolevels == x.autolevels
+        && stab == x.stab
+        && colorfix == x.colorfix
         && libplacebo_shader == x.libplacebo_shader
+        && dehalo == x.dehalo
+        && finedehalo == x.finedehalo
+        && dering == x.dering
+        && guidedfilter == x.guidedfilter
+        && clahe == x.clahe
+        && dehaze == x.dehaze
         && edgelevel == x.edgelevel
         && msharpen == x.msharpen
         && warpsharp == x.warpsharp
+        && detailsharpen == x.detailsharpen
+        && cas == x.cas
+        && maa == x.maa
         && curves == x.curves
+        && softlight == x.softlight
         && tweak == x.tweak
         && transform == x.transform
         && deband == x.deband
@@ -2287,6 +4451,7 @@ AudioSelect::AudioSelect() :
     disposition(),
     lang(),
     selectCodec(),
+    excludeTrackIDs(),
     metadata(),
     resamplerPrm() {
 }
@@ -2309,6 +4474,7 @@ SubtitleSelect::SubtitleSelect() :
     disposition(),
     lang(),
     selectCodec(),
+    excludeTrackIDs(),
     metadata() {
 
 }
@@ -2327,6 +4493,7 @@ DataSelect::DataSelect() :
     disposition(),
     lang(),
     selectCodec(),
+    excludeTrackIDs(),
     metadata() {
 
 }
@@ -2485,6 +4652,7 @@ RGYParamCommon::RGYParamCommon() :
     inputFilename(),
     outputFilename(),
     muxOutputFormat(),
+    y4mTimestamp(false),
     out_vui(),
     inputOpt(),
     maxCll(),
@@ -2502,7 +4670,7 @@ RGYParamCommon::RGYParamCommon() :
     videoMetadata(),
     formatMetadata(),
     seekRatio(0.0f),
-    seekSec(0.0f),               //指定された秒数分先頭を飛ばす
+    seekSec(0.0),                //指定された秒数分先頭を飛ばす
     seekToSec(0.0f),
     nSubtitleSelectCount(0),
     ppSubtitleSelectList(nullptr),
@@ -2551,6 +4719,7 @@ RGYParamCommon::RGYParamCommon() :
     tcfileIn(),
     timebase({ 0, 0 }),
     hevcbsf(RGYHEVCBsf::INTERNAL),
+    adaptResolution({ 0, 0 }),
     metric() {
 
 }
@@ -2576,6 +4745,7 @@ RGYParamParallelEnc::RGYParamParallelEnc() :
     chunkPipeHandles(),
     cacheMode(RGYParamParallelEncCache::Mem),
     delayChildSync(false),
+    forceLargeMemoryFilters(false),
     sendData(nullptr) {
 
 };
@@ -2586,7 +4756,8 @@ bool RGYParamParallelEnc::operator==(const RGYParamParallelEnc &x) const {
         && targetBFrames == x.targetBFrames
         && chunkPipeHandles.size() == x.chunkPipeHandles.size()
         && std::equal(chunkPipeHandles.begin(), chunkPipeHandles.end(), x.chunkPipeHandles.begin())
-        && cacheMode == x.cacheMode;
+        && cacheMode == x.cacheMode
+        && forceLargeMemoryFilters == x.forceLargeMemoryFilters;
 }
 bool RGYParamParallelEnc::operator!=(const RGYParamParallelEnc &x) const {
     return !(*this == x);
@@ -2623,6 +4794,7 @@ RGYParamControl::RGYParamControl() :
     perfMonitorSelect(0),
     perfMonitorSelectMatplot(0),
     perfMonitorInterval(RGY_DEFAULT_PERF_MONITOR_INTERVAL),
+    pythonPath(),
     parentProcessID(0),
     lowLatency(false),
     fallbackBitdepth(false),
@@ -2635,6 +4807,12 @@ RGYParamControl::RGYParamControl() :
     enableOpenCL(true),
     enableVulkan(RGYParamInitVulkan::TargetVendor),
     openclBuildThreads(0),
+    openclTaskThreads(-1), // 自動選択
+    clPerfDumpDir(),
+    clPerfTimelineSec(0.0),
+    clPerfDisasmTool(),
+    clPerfOclocPath(),
+    clPerfRgaPath(),
     avoidIdleClock(),
     processMonitorDevUsage(false),
     processMonitorDevUsageReset(false),

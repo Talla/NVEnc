@@ -46,6 +46,8 @@ class NVEncFilterDenoiseDct : public NVEncFilter {
 public:
     NVEncFilterDenoiseDct();
     virtual ~NVEncFilterDenoiseDct();
+    // ブロック変換と閾値処理は現在フレーム内で完結する。
+    virtual bool dependsOnHistory(const RGYParamVpp&) const override { return false; }
     virtual RGY_ERR init(shared_ptr<NVEncFilterParam> pParam, shared_ptr<RGYLog> pPrintMes) override;
 protected:
     virtual RGY_ERR run_filter(const RGYFrameInfo *pInputFrame, RGYFrameInfo **ppOutputFrames, int *pOutputFrameNum, cudaStream_t stream) override;
@@ -58,7 +60,7 @@ protected:
 
 
     bool m_bInterlacedWarn;
-    float m_threshold;
+    std::unique_ptr<CUMemBuf> m_thresholdBuf; // 周波数 bin ごとのしきい値テーブル(sigma/sigma2/3/4)
     int m_step;
 
     std::unique_ptr<NVEncFilterCspCrop> m_srcCrop;
