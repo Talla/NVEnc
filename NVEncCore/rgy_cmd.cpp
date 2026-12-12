@@ -12016,6 +12016,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         common->videoIgnoreTimestampError = value;
         return 0;
     }
+    if (IS_OPTION("keep-leading-frames")) {
+        common->keepLeadingFrames = true;
+        return 0;
+    }
     if (IS_OPTION("audio-samplerate")) {
         try {
             auto ret = set_audio_prm([](AudioSelect *pAudioSelect, int trackId, const TCHAR *prmstr) {
@@ -16331,6 +16335,7 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     }
     OPT_NUM(_T("--audio-ignore-decode-error"), audioIgnoreDecodeError);
     OPT_NUM(_T("--video-ignore-timestamp-error"), videoIgnoreTimestampError);
+    OPT_BOOL(_T("--keep-leading-frames"), _T(""), keepLeadingFrames);
 
     tmp.str(tstring());
     bool hasSubCopy = false;
@@ -16941,6 +16946,9 @@ tstring gen_cmd_help_common() {
         _T("                                 avi/avs/vpy: frame accurate.\n")
         _T("   --seekto [<int>:][<int>:]<int>[.<int>] (hh:mm:ss.ms)\n")
         _T("                                time to end encoding.\n")
+        _T("   --keep-leading-frames        keep frames shown before the first keyframe\n")
+        _T("                                 (open GOP at the start of the file).\n")
+        _T("                                 avhw/avsw only, ignored with --seek.\n")
         _T("   --input-format <string>      set input format of input file.\n")
         _T("                                 this requires use of avhw/avsw reader.\n")
         _T("-f,--output-format <string>     set output format of output file.\n")

@@ -1219,6 +1219,11 @@ Set encode finish time. This might be inaccurate, so if you require exact number
   Example 3: --seekto 75.4
   ```
 
+### --keep-leading-frames
+Keep the frames of an open GOP that are displayed before the first keyframe of the file. Some camera originals (e.g. H.264 from Sony XAVC S) start with a keyframe followed by B-frames that are shown before it. By default these frames are dropped, the output starts at the keyframe, and audio starts at the keyframe as well. With this option the output starts with those frames, and audio and `--trim` frame numbers follow the source.
+
+Only effective with avhw/avsw reader when the file starts with its first keyframe. It is ignored with [--seek](#--seek-intintintintintint), because the leading frames would reference pictures that were not decoded. The leading frames must be decodable from the first keyframe only (clean open GOP); frames that reference missing pictures are not detected.
+
 ### --input-format &lt;string&gt;
 Specify input format for avhw / avsw reader.
 
