@@ -125,6 +125,7 @@
   - [--atc-sei \<string\> or \<int\> \[HEVCのみ\]](#--atc-sei-string-or-int-hevcのみ)
   - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
   - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+  - [--dhdr10-gen](#--dhdr10-gen)
   - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
   - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
   - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -152,6 +153,7 @@
   - [--video-streamid \<int\>](#--video-streamid-int)
   - [--video-tag \<string\>](#--video-tag-string)
   - [--video-metadata \[\<int\>?\]\<string\> or \[\<int\>?\]\<string\>=\<string\>](#--video-metadata-intstring-or-intstringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
   - [--avcodec-prms \<string\>](#--avcodec-prms-string)
   - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
   - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -1044,6 +1046,9 @@ HDR10+のメタデータを入力ファイルからそのままコピーしま�
 avhw読み込みでは、フレームの並び替えにタイムスタンプを使用するため、タイムスタンプの取得できないraw ESのような入力ファイルでは使用できません。
 こうした場合には、avsw読み込みを使用してください。 
 
+### --dhdr10-gen
+エンコーダ入力の各フレームを計測して、HDR10+ Profile AのメタデータをHEVCまたはAV1出力へ付与する。PQ・BT.2020非定輝度の10bit P010またはYUV444 CUDA出力が必要。1フレーム分のバッファを使用し、中間ファイルは出力しない。`--dhdr10-info`との併用は不可。
+
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 指定されたdolby visionプロファイルを適用します。[--dolby-vision-rpu](#--dolby-vision-rpu-string)との併用が推奨です。
 
@@ -1285,6 +1290,15 @@ y4m出力の各FRAME行に、ストリーム先頭を0秒とする表示時刻�
   例3: 指定のmetadataを設定する
   --video-metadata 1?title="映像の タイトル" --video-metadata 1?language=jpn
   ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+表示回転行列に対応したコンテナ（MP4/MOVなど）で、出力映像の表示回転を指定する。画素は回転しない。
+
+- `auto`（省略時の既定値）：入力の表示回転行列をそのまま引き継ぐ。
+- `clear`：入力の表示回転行列をコピーしない。
+- 整数：指定した角度の表示回転行列で置き換える。単位は度で、正は反時計回り。
+
+例: `--vpp-rotate 90 --video-disp-rotation clear` で、画素を回転し、入力の表示回転を引き継がない。
 
 ### --avcodec-prms &lt;string&gt;
 avcodec映像エンコーダのパラメータをkey=value形式でカンマ区切りで指定する。

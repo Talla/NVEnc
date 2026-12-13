@@ -33,6 +33,7 @@
 #include <iomanip>
 #include <cmath>
 #include <cstdlib>
+#include <cerrno>
 #include <limits>
 #include "rgy_util.h"
 #include "rgy_avutil.h"
@@ -11451,6 +11452,30 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
         common->videoMetadata.push_back(strInput[i]);
         return 0;
     }
+    if (IS_OPTION("video-disp-rotation")) {
+        if (i + 1 >= nArgNum) {
+            print_cmd_error_invalid_value(option_name, _T(""));
+            return 1;
+        }
+        i++;
+        const auto value = strInput[i];
+        if (_tcscmp(value, _T("auto")) == 0) {
+            common->videoDispRotation.reset();
+        } else if (_tcscmp(value, _T("clear")) == 0) {
+            common->videoDispRotation = RGY_VIDEO_DISP_ROTATION_CLEAR;
+        } else {
+            TCHAR *end = nullptr;
+            errno = 0;
+            const long angle = _tcstol(value, &end, 10);
+            if (end == value || *end != _T('\0') || errno == ERANGE
+                || angle < (std::numeric_limits<int>::min)() || angle > (std::numeric_limits<int>::max)()) {
+                print_cmd_error_invalid_value(option_name, value, _T("expected auto, clear or an integer angle."));
+                return 1;
+            }
+            common->videoDispRotation = (int)(angle % 360);
+        }
+        return 0;
+    }
     if (IS_OPTION("trim")) {
         i++;
         tstring trim_arg_str = strInput[i];
@@ -12932,6 +12957,10 @@ int parse_one_common_option(const TCHAR *option_name, const TCHAR *strInput[], i
             print_cmd_error_invalid_value(option_name, strInput[i], list_transfer);
             return 1;
         }
+        return 0;
+    }
+    if (IS_OPTION("dhdr10-gen")) {
+        common->hdr10plusGen = true;
         return 0;
     }
     if (IS_OPTION("dhdr10-info")) {
@@ -16251,6 +16280,16 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     for (auto &m : param->videoMetadata) {
         cmd << _T(" --video-metadata ") << m;
     }
+    if (param->videoDispRotation) {
+        cmd << _T(" --video-disp-rotation ");
+        if (*param->videoDispRotation == RGY_VIDEO_DISP_ROTATION_CLEAR) {
+            cmd << _T("clear");
+        } else {
+            cmd << *param->videoDispRotation;
+        }
+    } else if (defaultPrm->videoDispRotation) {
+        cmd << _T(" --video-disp-rotation auto");
+    }
     OPT_NUM(_T("--video-track"), videoTrack);
     OPT_NUM(_T("--video-streamid"), videoStreamId);
     for (uint32_t i = 0; i < param->inputOpt.size(); i++) {
@@ -16666,6 +16705,9 @@ tstring gen_cmd(const RGYParamCommon *param, const RGYParamCommon *defaultPrm, b
     OPT_STR(_T("--max-cll"), maxCll);
     OPT_STR(_T("--master-display"), masterDisplay);
     OPT_LST(_T("--atc-sei"), atcSei, list_transfer);
+    if (param->hdr10plusGen) {
+        cmd << _T(" --dhdr10-gen");
+    }
     if (param->hdr10plusMetadataCopy) {
         cmd << _T("--dhdr10-info copy");
     } else {
@@ -17029,7 +17071,8 @@ tstring gen_cmd_help_common() {
     str += print_list_options(_T("--atc-sei <string> or <int>"), list_transfer, 1);
     str += strsprintf(
         _T("   --dhdr10-info <string>       apply dynamic HDR10+ metadata from json file.\n")
-        _T("   --dhdr10-info copy           Copy dynamic HDR10+ metadata from input file.\n"));
+        _T("   --dhdr10-info copy           Copy dynamic HDR10+ metadata from input file.\n")
+        _T("   --dhdr10-gen                 Generate per-frame HDR10+ metadata for PQ HEVC/AV1 output.\n"));
 #if ENABLE_DOVI_METADATA_OPTIONS
     str += print_list_options(_T("--dolby-vision-profile <int>"), list_dovi_profile, 0);
     str += strsprintf(
@@ -17062,6 +17105,10 @@ tstring gen_cmd_help_common() {
         _T("   --video-metadata <string>    set metadata for video track.\n")
         _T("                                 - copy ... copy metadata from input\n")
         _T("                                 - clear ... do not set metadata (default)\n")
+        _T("   --video-disp-rotation <auto|clear|int>  set display rotation metadata, not pixels.\n")
+        _T("                                 auto: copy the input display matrix (default).\n")
+        _T("                                 clear: do not copy the input display matrix.\n")
+        _T("                                 positive angles are counter-clockwise (degrees).\n")
         _T("   --avcodec-prms <string>      set parameters for avcodec video encoder.\n")
         _T("                                 available when avcodec encoder is enabled by -c av_xxx.\n")
         _T("   --audio-source <string>      input extra audio file.\n")

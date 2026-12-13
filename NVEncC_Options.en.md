@@ -128,6 +128,7 @@
   - [--atc-sei \<string\> or \<int\> \[HEVC only\]](#--atc-sei-string-or-int-hevc-only)
   - [--dhdr10-info \<string\> \[HEVC, AV1\]](#--dhdr10-info-string-hevc-av1)
   - [--dhdr10-info copy \[HEVC, AV1\]](#--dhdr10-info-copy-hevc-av1)
+  - [--dhdr10-gen](#--dhdr10-gen)
   - [--dolby-vision-profile \<string\> \[HEVC, AV1\]](#--dolby-vision-profile-string-hevc-av1)
   - [--dolby-vision-rpu \<string\> \[HEVC, AV1\]](#--dolby-vision-rpu-string-hevc-av1)
   - [--dolby-vision-rpu copy \[HEVC, AV1\]](#--dolby-vision-rpu-copy-hevc-av1)
@@ -155,6 +156,7 @@
   - [--video-streamid \<int\>](#--video-streamid-int)
   - [--video-tag \<string\>](#--video-tag-string)
   - [--video-metadata \<string\> or \<string\>=\<string\>](#--video-metadata-string-or-stringstring)
+  - [--video-disp-rotation \<auto\|clear\|int\>](#--video-disp-rotation-autoclearint)
   - [--avcodec-prms \<string\>](#--avcodec-prms-string)
   - [--audio-copy \[\<int/string\>\[,\<int/string\>\]...\]](#--audio-copy-intstringintstring)
   - [--audio-codec \[\[\<int/string\>?\]\<string\>\[:\<string\>=\<string\>\[,\<string\>=\<string\>\]...\]...\]](#--audio-codec-intstringstringstringstringstringstring)
@@ -1034,6 +1036,9 @@ Copy HDR10+ dynamic metadata from input file.
 Limitations for avhw reader: this option uses timestamps to reorder frames to decoded order to presentation order.
 Therefore, input files without timestamps (such as raw ES), are not supported. Please try for avsw reader for that case.
 
+### --dhdr10-gen
+Generate HDR10+ Profile A metadata from each final encoder input frame and insert it in HEVC or AV1 output. PQ BT.2020 non-constant 10-bit P010 or YUV444 CUDA output is required. This adds one frame of buffering and does not write an intermediate file. Cannot be used together with `--dhdr10-info`.
+
 ### --dolby-vision-profile &lt;string&gt; [HEVC, AV1]
 Output file which is specified in Dolby Vision profile. Recommended to be used with [--dolby-vision-rpu](#--dolby-vision-rpu-string).
 
@@ -1274,6 +1279,15 @@ Set metadata for video track.
   Example3: set metadata
   --video-metadata 1?title="video title" --video-metadata 1?language=jpn
   ```
+
+### --video-disp-rotation &lt;auto|clear|int&gt;
+Set output display rotation in containers that support a display matrix, such as MP4/MOV. This does not rotate pixels.
+
+- `auto` (default): inherit the input display matrix as-is.
+- `clear`: do not copy the input display matrix.
+- Integer: replace the input display matrix with the specified angle, in degrees counter-clockwise for positive values.
+
+Example: `--vpp-rotate 90 --video-disp-rotation clear` rotates the pixels without carrying over the input display rotation.
 
 ### --avcodec-prms &lt;string&gt;
 Set parameters for avcodec video encoder in key=value format, separated by commas.
