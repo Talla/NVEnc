@@ -252,6 +252,7 @@ protected:
 
     std::vector<std::unique_ptr<PipelineTask>> m_pipelineTasks;
 
+    bool                         m_measureNullSink;
     int                          m_encodeBufferCount;                 //入力バッファ数 (16以上、MAX_ENCODE_QUEUE以下)
     CNvQueue<EncodeBuffer>       m_EncodeBufferQueue;                 //エンコーダへのフレーム投入キュー
     EncodeBuffer                 m_stEncodeBuffer[MAX_ENCODE_QUEUE];  //エンコーダへのフレームバッファ

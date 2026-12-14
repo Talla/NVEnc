@@ -1,0 +1,30 @@
+#pragma once
+#include "NVEncFilter.h"
+#include "rgy_prm.h"
+#include "t2measure/t2_measure.h"
+
+class NVEncFilterParamT2Measure : public NVEncFilterParam {
+public:
+    VppT2Measure t2Measure;
+    rgy_rational<int> fps;
+    int64_t expectedFrames = 0;
+    CspColorRange colorRange = RGY_COLORRANGE_UNSPECIFIED;
+    tstring inputFilename;
+    tstring print() const override { return t2Measure.print(); }
+};
+
+class NVEncFilterT2Measure : public NVEncFilter {
+public:
+    NVEncFilterT2Measure();
+    ~NVEncFilterT2Measure();
+    RGY_ERR init(shared_ptr<NVEncFilterParam> param, shared_ptr<RGYLog> log) override;
+    uint64_t errorCount() const { return m_errors; }
+protected:
+    RGY_ERR run_filter(const RGYFrameInfo* input, RGYFrameInfo** output, int* count, cudaStream_t stream) override;
+    void close() override;
+private:
+    std::unique_ptr<t2_measure::Measurer> m_measurer;
+    int m_bits;
+    bool m_finalized;
+    uint64_t m_errors;
+};

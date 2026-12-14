@@ -225,6 +225,7 @@ enum class VppType : int {
     CL_DENOISE_FFT3D,
     CL_SMDEGRAIN,
     CL_T2,
+    CL_T2_MEASURE,
     CL_BSEAM,
     CL_DEGRAIN,
     CL_DEGRAIN_ANALYZE,
@@ -2977,6 +2978,37 @@ struct VppT2 {
     tstring print() const { return strsprintf(_T("mcwiener: mode=%s, profile=%s, pp=%s, iso=%s, strength=%.17g"), mode.c_str(),profile.c_str(),pp.c_str(),iso.c_str(),strength); }
 };
 
+struct VppT2Measure {
+    bool enable = false;
+    bool combineEnable = false;
+    bool nullSink = false;
+    tstring output, pp, iso, camera, make, model;
+    std::vector<tstring> combineInputs;
+    double maxSeconds = 10.0;
+    double minSeconds = 2.0;
+    int psdEvery = 5;
+    double probeSeconds = 3.0;
+    double fitFraction = 0.55;
+    bool operator==(const VppT2Measure& x) const {
+        return enable == x.enable && combineEnable == x.combineEnable && nullSink == x.nullSink
+            && output == x.output && pp == x.pp && iso == x.iso
+            && camera == x.camera && make == x.make && model == x.model
+            && combineInputs == x.combineInputs
+            && maxSeconds == x.maxSeconds && minSeconds == x.minSeconds
+            && psdEvery == x.psdEvery && probeSeconds == x.probeSeconds
+            && fitFraction == x.fitFraction;
+    }
+    bool operator!=(const VppT2Measure& x) const { return !(*this == x); }
+    tstring print() const {
+        if (combineEnable) {
+            return strsprintf(_T("mcwiener combine: profile=%s, pp=%s, iso=%s, inputs=%zu"),
+                              output.c_str(), pp.c_str(), iso.c_str(), combineInputs.size());
+        }
+        return strsprintf(_T("mcwiener measure: out=%s, max_s=%.3g, psd_every=%d, probe_s=%.3g"),
+                          output.c_str(), maxSeconds, psdEvery, probeSeconds);
+    }
+};
+
 struct VppSMDegrain {
     bool enable;
     int  tr;           // temporal radius (1..3); ring buffer size = 2*tr+1
@@ -4185,6 +4217,7 @@ struct RGYParamVpp {
     VppDenoiseFFT3D fft3d;
     VppSMDegrain smdegrain;
     VppT2 t2;
+    VppT2Measure t2Measure;
     VppBSeam bseam;
     VppDegrain degrain;
     VppDegrain degrainAnalyze;

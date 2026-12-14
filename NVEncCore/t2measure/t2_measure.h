@@ -1,0 +1,127 @@
+#pragma once
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+#include "../../json/json.hpp"
+
+namespace t2_measure {
+
+struct PlaneView {
+    void* ptr = nullptr;
+    size_t pitch = 0;
+    int width = 0;
+    int height = 0;
+    int bytes = 1;
+    int shift = 0;
+    int bits = 8;
+    int step = 1;
+};
+
+struct FrameView {
+    PlaneView plane[3];
+};
+
+struct MeasureConfig {
+    double max_seconds = 10.0;
+    double min_seconds = 2.0;
+    int psd_every = 5;
+    double probe_seconds = 3.0;
+    double probe_tol = 0.002;
+    int probe_margin = 2;
+    double fit_fraction = 0.55;
+    double fps = 25.0;
+    int64_t expected_frames = 0; // 0 = unknown
+    bool is_limited_range = false;
+    std::string source_name;
+    std::string source_path;
+};
+
+struct WindowQA {
+    double mean_luma = 0.0;
+    double drift = 0.0;
+    double flicker = 0.0;
+    double clipped = 0.0;
+    double crushed = 0.0;
+    double hp17_std_8bit = 0.0;
+    double y_sigma_p50_8bit = 0.0;
+    double y_sigma_p99_8bit = 0.0;
+    bool is_limited_range = false;
+};
+
+struct WindowResult {
+    int frames = 0;
+    double level_median = 0.0;
+    std::vector<double> nlf_sum[3];
+    std::vector<uint64_t> nlf_cnt[3];
+    std::vector<double> nps[3]; // 32x32 row-major, fftshifted
+    int nps_tiles[3] = { 0, 0, 0 };
+    double hf_rho1[3] = { 0.0, 0.0, 0.0 };
+    double sigma_central[3] = { 0.0, 0.0, 0.0 };
+    WindowQA qa;
+};
+
+struct ClipMeasurement {
+    std::string schema = "mcwiener-clip-meas/1";
+    std::string file;
+    std::string path;
+    int width = 0;
+    int height = 0;
+    int bit_depth = 0;
+    std::string chroma;
+    double fps = 25.0;
+    std::string color_range = "unspecified";
+    int skipped_frames = 0;
+    int fit_start = 0;
+    int fit_end = 0;
+    bool has_val = false;
+    int val_start = 0;
+    int val_end = 0;
+    WindowResult fit;
+    WindowResult val;
+    std::vector<std::string> warnings;
+};
+
+class Measurer {
+public:
+    Measurer(int width, int height, int sx, int sy, int bit_depth, const std::string& chroma, const MeasureConfig& cfg);
+    ~Measurer();
+    Measurer(const Measurer&) = delete;
+    Measurer& operator=(const Measurer&) = delete;
+
+    void ingest(const FrameView& frame, cudaStream_t stream);
+    ClipMeasurement finalize(cudaStream_t stream);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p;
+};
+
+nlohmann::json to_json(const ClipMeasurement& m);
+ClipMeasurement from_json(const nlohmann::json& j);
+
+nlohmann::json combine_measurements(
+    const std::vector<ClipMeasurement>& measurements,
+    const std::string& pp,
+    const std::string& iso,
+    const nlohmann::json* existing_doc = nullptr,
+    const std::string& camera = "",
+    const std::string& make = "",
+    const std::string& model = "",
+    std::vector<std::string>* out_warnings = nullptr);
+
+void write_json_atomic(const std::string& path, const nlohmann::json& j);
+
+int run_combine_cli(
+    const std::vector<std::string>& input_paths,
+    const std::string& profile_path,
+    const std::string& pp,
+    const std::string& iso,
+    const std::string& camera = "",
+    const std::string& make = "",
+    const std::string& model = "",
+    std::vector<std::string>* out_warnings = nullptr,
+    std::string* out_error = nullptr);
+
+} // namespace t2_measure

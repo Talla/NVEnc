@@ -122,6 +122,7 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_DENOISE_FFT3D,        _T("fft3d")),
     std::make_pair(VppType::CL_BSEAM,                _T("bseam")),
     std::make_pair(VppType::CL_T2,                   _T("t2")),
+    std::make_pair(VppType::CL_T2_MEASURE,           _T("t2-measure")),
     std::make_pair(VppType::CL_SMDEGRAIN,            _T("smdegrain")),
     std::make_pair(VppType::CL_DEGRAIN,            _T("degrain")),
     std::make_pair(VppType::CL_DEGRAIN_ANALYZE,    _T("degrain-analyze")),
@@ -4261,6 +4262,7 @@ RGYParamVpp::RGYParamVpp() :
     fft3d(),
     smdegrain(),
     t2(),
+    t2Measure(),
     degrain(),
     degrainAnalyze(),
     degrainTR1(),
@@ -4350,6 +4352,7 @@ bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
         && fft3d == x.fft3d
         && smdegrain == x.smdegrain
         && t2 == x.t2
+        && t2Measure == x.t2Measure
         && bseam.enable == x.bseam.enable
         && degrain == x.degrain
         && degrainAnalyze == x.degrainAnalyze

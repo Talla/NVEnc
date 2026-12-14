@@ -48,6 +48,7 @@
 #include "NVEncParam.h"
 #include "NVEncUtil.h"
 #include "NVEncFilterAfs.h"
+#include "t2measure/t2_measure.h"
 #include "NVEncCmd.h"
 #include "rgy_cmd_selftest.h"
 #include "rgy_help_selftest_cases.h"
@@ -610,6 +611,43 @@ int _tmain(int argc, TCHAR **argv) {
     for (int i = 1; i < (int)argvCopy.size()-1; i++) {
         if (tstring(argvCopy[i]) == _T("--check-preset-params")) {
             return show_nvenc_preset_tune_params(encPrm);
+        }
+    }
+
+    if (encPrm.vpp.t2Measure.combineEnable) {
+        std::vector<std::string> inputs;
+        for (const auto& p : encPrm.vpp.t2Measure.combineInputs) inputs.push_back(tchar_to_string(p));
+        std::vector<std::string> warnings;
+        std::string err;
+        int rc = t2_measure::run_combine_cli(
+            inputs,
+            tchar_to_string(encPrm.vpp.t2Measure.output),
+            tchar_to_string(encPrm.vpp.t2Measure.pp),
+            tchar_to_string(encPrm.vpp.t2Measure.iso),
+            tchar_to_string(encPrm.vpp.t2Measure.camera),
+            tchar_to_string(encPrm.vpp.t2Measure.make),
+            tchar_to_string(encPrm.vpp.t2Measure.model),
+            &warnings, &err);
+        for (const auto& w : warnings) {
+            _ftprintf(stderr, _T("mcwiener combine warning: %s\n"), char_to_tstring(w).c_str());
+        }
+        if (rc != 0) {
+            _ftprintf(stderr, _T("mcwiener combine error: %s\n"), char_to_tstring(err).c_str());
+            return 1;
+        }
+        return 0;
+    }
+    if (encPrm.vpp.t2Measure.enable) {
+        const auto outLower = tolowercase(encPrm.common.outputFilename);
+        if (outLower.empty() || outLower == _T("nul") || outLower == _T("/dev/null")) {
+#if defined(_WIN32) || defined(_WIN64)
+            encPrm.common.outputFilename = _T("NUL");
+#else
+            encPrm.common.outputFilename = _T("/dev/null");
+#endif
+            encPrm.codec_rgy = RGY_CODEC_RAW;
+            encPrm.common.muxOutputFormat = _T("raw");
+            encPrm.vpp.t2Measure.nullSink = true;
         }
     }
 
