@@ -10,6 +10,8 @@ namespace native_t2 {
 struct PlaneModel {
     std::vector<double> levels, sigma, psd;
     int psdSize = 0;
+    std::vector<double> psdLevels;
+    std::vector<std::vector<double>> psdByLevel;
     double rho = 0;
 };
 struct Model { PlaneModel planes[3]; };

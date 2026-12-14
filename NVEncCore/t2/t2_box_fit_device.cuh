@@ -7,51 +7,84 @@ __global__ void huber_gather(VecPtrs vp,const int* sel,int S,double* y){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
     int series=int(i/S),s=int(i%S),k=series>>1,ax=series&1;y[i]=double(vp.p[k][2*sel[s]+ax]);
 }
-__global__ void huber_res(const double* y,const double* beta,double* res,int S){
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;res[i]=y[i]-beta[i/S];
-}
-__global__ void huber_dev(const double* res,const double* med,double* dev,int S){
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;dev[i]=fabs(res[i]-med[i/S]);
-}
-__global__ void huber_wt(const double* res,const double* mad,double* wt,int S){
+__global__ void huber_dev_init(const double* y,const double* med0,double* dev,int S){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
-    double s=fmax(1e-4,1.4826*mad[i/S]);wt[i]=fmin(1.,1.345*s/fmax(fabs(res[i]),1e-12));
+    dev[i]=fabs(y[i]-med0[i/S]);
 }
-__global__ void huber_mean(const double* y,const double* wt,double* beta,int S){
-    // One block per series. Products and loads are done in parallel; the additions run in tile order on one thread
-    // (bit-identical to the host's sequential sum) from shared-memory staging, so the chain is add-latency bound.
-    __shared__ double st[256],sw[256];const int r=blockIdx.x,tid=threadIdx.x;const double* yy=y+(long long)r*S;const double* ww=wt+(long long)r*S;
-    double num=0,den=1e-9;
-    for(int j0=0;j0<S;j0+=256){
-        const int j=j0+tid;if(j<S){st[tid]=ww[j]*yy[j];sw[tid]=ww[j];}
-        __syncthreads();
-        if(tid==0){const int n=min(256,S-j0);for(int i=0;i<n;++i){num+=st[i];den+=sw[i];}}
-        __syncthreads();
+__global__ void huber_step(const double* y,const double* mad,double* beta,int S){
+    __shared__ double snum[8],sden[8];
+    const int r=blockIdx.x,tid=threadIdx.x;
+    const double* yy=y+(long long)r*S;
+    const double b=beta[r];
+    const double thresh=1.345*fmax(1e-4,1.4826*mad[r]);
+    double num=0.0,den=0.0;
+    for(int j=tid;j<S;j+=256){
+        double yj=yy[j];
+        double w=fmin(1.0,thresh/fmax(fabs(yj-b),1e-12));
+        num+=w*yj;
+        den+=w;
     }
-    if(tid==0)beta[r]=num/den;
+    #pragma unroll
+    for(int off=16;off>0;off>>=1){
+        num+=__shfl_down_sync(0xffffffffu,num,off);
+        den+=__shfl_down_sync(0xffffffffu,den,off);
+    }
+    int lane=tid&31,warp=tid>>5;
+    if(lane==0){snum[warp]=num;sden[warp]=den;}
+    __syncthreads();
+    if(tid<32){
+        double vn=tid<8?snum[tid]:0.0;
+        double vd=tid<8?sden[tid]:0.0;
+        #pragma unroll
+        for(int off=4;off>0;off>>=1){
+            vn+=__shfl_down_sync(0xffffffffu,vn,off);
+            vd+=__shfl_down_sync(0xffffffffu,vd,off);
+        }
+        if(tid==0)beta[r]=vn/(vd+1e-9);
+    }
 }
-static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const std::vector<int>& sel,std::array<std::array<double,2>,16>& g){
+static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const std::vector<int>& sel,std::array<std::array<double,2>,16>* g_out){
     const int S=int(sel.size());VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
     Buf<int> dsel(pool,S);ck(cudaMemcpyAsync(dsel.p,sel.data(),sizeof(int)*S,cudaMemcpyHostToDevice,stream));
-    Buf<double> y(pool,32ull*S),res(pool,32ull*S),dev(pool,32ull*S),wt(pool,32ull*S),beta(pool,32),med(pool,32),mad(pool,32);
+    Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
     const int nb=int((32LL*S+255)/256);
     huber_gather<<<nb,256,0,stream>>>(vp,dsel.p,S,y.p);
     ck((cudaError_t)dl_t2_row_median(y.p,beta.p,32,S,S,1,1,stream));
-    auto scale=[&](){
-        huber_res<<<nb,256,0,stream>>>(y.p,beta.p,res.p,S);
-        ck((cudaError_t)dl_t2_row_median(res.p,med.p,32,S,S,1,1,stream));
-        huber_dev<<<nb,256,0,stream>>>(res.p,med.p,dev.p,S);
-        ck((cudaError_t)dl_t2_row_median(dev.p,mad.p,32,S,S,1,1,stream));
-        huber_wt<<<nb,256,0,stream>>>(res.p,mad.p,wt.p,S);
-    };
-    scale();
-    for(int it=0;it<21;++it){huber_mean<<<32,256,0,stream>>>(y.p,wt.p,beta.p,S);scale();}
-    auto b=beta.get(32,stream);for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)g[k][ax]=b[2*k+ax];
+    // MAD = median(|y - median(y)|) is invariant under beta shifts: median(y - beta) = median(y) - beta.
+    huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
+    ck((cudaError_t)dl_t2_row_median(dev.p,mad.p,32,S,S,1,1,stream));
+    for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
+    if(g_out){auto b=beta.get(32,stream);for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)(*g_out)[k][ax]=b[2*k+ax];}
     return beta;
 }
 
 // ---- fix 2/3: device preparation, candidate conversion and selection (box mode) ----
 struct IntList16 { int k[16]; };
+__global__ void box_inner_tex(const double* tex,int nx,int N,int h,int w,int oy,int ox,unsigned char* inner,double* inner_tex){
+    int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;
+    int x=(j%nx)*8-8-ox,y=(j/nx)*8-8-oy;
+    unsigned char ok=(x>=32&&w-x>=32&&y>=32&&h-y>=32)?1:0;
+    inner[j]=ok;
+    const double nan=__longlong_as_double(0x7ff8000000000000LL);
+    inner_tex[j]=ok?tex[j]:nan;
+}
+__global__ void box_select_sel(const double* tex,const unsigned char* inner,const double* tm_ptr,int N,unsigned char* selMask,int* selIdx,int* selCount){
+    int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;
+    unsigned char ok=(inner[j]&&tex[j]>=*tm_ptr)?1:0;
+    selMask[j]=ok;
+    if(ok){int pos=atomicAdd(selCount,1);selIdx[pos]=j;}
+}
+static Buf<double> huber_translations_device_gpu(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const int* dsel,int S){
+    VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
+    Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
+    const int nb=int((32LL*S+255)/256);
+    huber_gather<<<nb,256,0,stream>>>(vp,dsel,S,y.p);
+    ck((cudaError_t)dl_t2_row_median(y.p,beta.p,32,S,S,1,1,stream));
+    huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
+    ck((cudaError_t)dl_t2_row_median(dev.p,mad.p,32,S,S,1,1,stream));
+    for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
+    return beta;
+}
 __global__ void box_s2(VecPtrs vp,IntList16 ks,const double* g,int N,double K,double sum2,double sum4,double det,double* s2){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;double rss=0;
     for(int ax=0;ax<2;++ax){
@@ -103,7 +136,7 @@ __global__ void box_select(CandPtrs cp,VecPtrs vp,IntList16 targets,int B,int N,
 }
 // ---- fix 4: all candidates of all pairs in one launch; reference spectrum once per tile; block reductions instead of
 // 256-term serial sums per thread (FP32 summation order differs from `score`; same formulas otherwise). ----
-struct PairPtrs { const float* nb[4]; const float* v0[4]; };
+struct PairPtrs { const float* nb[16]; const float* v0[16]; };
 // exact!=0: sequential float sum in index order on one thread (bit-identical to the 256-term loops of `score`);
 // exact==0: warp-shuffle tree (differs from `score` at FP32 rounding level; flips ~1e-5 of the tile choices).
 __device__ __forceinline__ float score_block_sum(float x,float* red,float* ex,int exact){
@@ -118,12 +151,48 @@ __device__ __forceinline__ float score_block_sum(float x,float* red,float* ex,in
     if((threadIdx.x&31)==0)red[threadIdx.x>>5]=x;
     __syncthreads();float s=0;for(int i=0;i<8;++i)s+=red[i];__syncthreads();return s;
 }
-__global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,const float* var,float* E,int h,int w,int oy,int ox,int nx,int N,int exact){
-    __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8],ex[256];
+__global__ void __launch_bounds__(256) tile_texture_fused(const float* in,const float* win,VarModel vm,double* texture_out,int h,int w,int oy,int ox,int nx){
+    __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8];
+    __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
     const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
     if(tid<15)tw[tid]=T2_TW[tid];
+    if(tid==0){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
+    int y=mirror_index(tile/nx*8-16-oy+(tid>>4),h),x=mirror_index(tile%nx*8-16-ox+(tid&15),w);
+    float val=in[y*w+x],wtid=win[tid];
+    float m=val*wtid;
+    #pragma unroll
+    for(int o=16;o>0;o>>=1)m+=__shfl_xor_sync(0xffffffffu,m,o);
+    if((tid&31)==0)red[tid>>5]=m;
+    __syncthreads();
+    float mean=0.f;
+    #pragma unroll
+    for(int k=0;k<8;++k)mean+=red[k];
+    b[idx]=make_float2((val-mean/64.f)*wtid,0.f);
+    __syncthreads();
+    t2_fft16_shared(b,tmp,tw,0,1.f);
+    float2 sp=b[idx];
+    float z=tid?(sp.x*sp.x+sp.y*sp.y):0.f;
+    float var_i=tid?(t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt)*0.125f):0.f;
+    float diff=z-var_i;
+    #pragma unroll
+    for(int o=16;o>0;o>>=1)diff+=__shfl_down_sync(0xffffffffu,diff,o);
+    if((tid&31)==0)red[tid>>5]=diff;
+    __syncthreads();
+    if(tid<32){
+        float v=tid<8?red[tid]:0.f;
+        #pragma unroll
+        for(int o=4;o>0;o>>=1)v+=__shfl_down_sync(0xffffffffu,v,o);
+        if(tid==0)texture_out[tile]=double(v);
+    }
+}
+__global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,const float* var,float* E,int h,int w,int oy,int ox,int nx,int N,int exact,VarModel vm={}){
+    __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8],ex[256];
+    __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
+    const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
+    if(tid<15)tw[tid]=T2_TW[tid];
+    if(tid==0&&!var){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
     const int fx0=tid&15,fy0=tid>>4;const int fx=fx0>=8?fx0-16:fx0,fy=fy0>=8?fy0-16:fy0;
-    const float vden=2*fmaxf(var[tile*256+tid]/8.f,1e-12f);const float wtid=win[tid];
+    const float wtid=win[tid];
     const int ty=tile/nx*8-16-oy+(tid>>4),tx=tile%nx*8-16-ox+(tid&15);
     float2 s0;
     {
@@ -131,15 +200,26 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
         float mean=score_block_sum(val*wtid,red,ex,exact);
         b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);s0=b[idx];__syncthreads();
     }
-    for(int bb=0;bb<B;++bb)for(int c=0;c<7;++c){
-        const float* vec=c==0?pp.v0[bb]:cp.p[c-1]+(size_t)bb*2*N;
-        const float vx=vec[2*tile],vy=vec[2*tile+1];const float rx=nearbyintf(vx),ry=nearbyintf(vy);
-        int y=max(-96,min(h+95,ty+(int)ry)),x=max(-96,min(w+95,tx+(int)rx));float val=pp.nb[bb][mirror_index(y,h)*w+mirror_index(x,w)];
-        float mean=score_block_sum(val*wtid,red,ex,exact);
-        b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);float2 z=b[idx];__syncthreads();
-        float angle=2*float(3.14159265358979323846)/16*(fx*(vx-rx)+fy*(vy-ry)),sn,cs;__sincosf(angle,&sn,&cs);
-        float dx=s0.x-(z.x*cs-z.y*sn),dy=s0.y-(z.x*sn+z.y*cs);
-        float q=tid?(dx*dx+dy*dy)/vden:0;float sum=score_block_sum(q,red,ex,exact);
-        if(tid==0)E[((size_t)bb*7+c)*N+tile]=sum/255.f;
+    const float var_i=var?var[tile*256+tid]:t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt);
+    const float vden=2*fmaxf(var_i/8.f,1e-12f);
+    for(int bb=0;bb<B;++bb){
+        int has_z=0,last_rx=0,last_ry=0;
+        float2 z_cached=make_float2(0.f,0.f);
+        for(int c=0;c<7;++c){
+            const float* vec=c==0?pp.v0[bb]:cp.p[c-1]+(size_t)bb*2*N;
+            const float vx=vec[2*tile],vy=vec[2*tile+1];const float rx=nearbyintf(vx),ry=nearbyintf(vy);
+            const int irx=(int)rx,iry=(int)ry;
+            if(!has_z||irx!=last_rx||iry!=last_ry){
+                int y=max(-96,min(h+95,ty+iry)),x=max(-96,min(w+95,tx+irx));float val=pp.nb[bb][mirror_index(y,h)*w+mirror_index(x,w)];
+                float mean=score_block_sum(val*wtid,red,ex,exact);
+                b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);z_cached=b[idx];__syncthreads();
+                last_rx=irx;last_ry=iry;has_z=1;
+            }
+            float2 z=z_cached;
+            float angle=2*float(3.14159265358979323846)/16*(fx*(vx-rx)+fy*(vy-ry)),sn,cs;__sincosf(angle,&sn,&cs);
+            float dx=s0.x-(z.x*cs-z.y*sn),dy=s0.y-(z.x*sn+z.y*cs);
+            float q=tid?(dx*dx+dy*dy)/vden:0;float sum=score_block_sum(q,red,ex,exact);
+            if(tid==0)E[((size_t)bb*7+c)*N+tile]=sum/255.f;
+        }
     }
 }

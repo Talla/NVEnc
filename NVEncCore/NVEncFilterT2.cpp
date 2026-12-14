@@ -21,9 +21,14 @@ native_t2::Model loadModel(const VppT2& prm) {
     if(levels.empty())throw std::runtime_error("T2 NLF levels empty");
     for(size_t i=0;i<levels.size();++i)if(!std::isfinite(levels[i])||levels[i]<0||levels[i]>1||(i&&levels[i]<=levels[i-1]))throw std::runtime_error("T2 NLF levels must be increasing finite 0..1");
     const auto& psds=e.at("psd");if(!psds.is_array()||psds.empty())throw std::runtime_error("T2 PSD missing");
+    std::vector<std::pair<double,size_t>> psdOrder;psdOrder.reserve(psds.size());
+    for(size_t j=0;j<psds.size();++j){double lv=psds.at(j).at("level").get<double>();if(!std::isfinite(lv))throw std::runtime_error("T2 invalid PSD level");psdOrder.emplace_back(lv,j);}
+    std::stable_sort(psdOrder.begin(),psdOrder.end(),[](const auto& a,const auto& b){return a.first<b.first;});
     native_t2::Model model;const char* names[]={"Y","Cb","Cr"};
     for(int p=0;p<3;++p){auto& m=model.planes[p];const auto& sig=e.at("nlf").at("sigma").at(names[p]);if(sig.size()!=levels.size())throw std::runtime_error("T2 NLF length mismatch");for(size_t k=0;k<levels.size();++k){if(sig[k].is_null())continue;double v=sig[k].get<double>();if(!std::isfinite(v)||v<0)throw std::runtime_error("T2 invalid sigma");m.levels.push_back(levels[k]);m.sigma.push_back(v/255.);}if(m.levels.empty())throw std::runtime_error("T2 plane has no finite measured NLF bins");
-        const auto& a=psds.at(psds.size()/2).at(names[p]);int n=(int)a.size();if(n<2)throw std::runtime_error("T2 PSD too small");double sum=0;for(const auto& row:a){if(row.size()!=n)throw std::runtime_error("T2 PSD must be square");for(const auto& v:row){double x=v.get<double>();if(!std::isfinite(x)||x<0)throw std::runtime_error("T2 invalid PSD energy");m.psd.push_back(x);sum+=x;}}if(sum<=0)throw std::runtime_error("T2 zero PSD energy");m.psdSize=n; // The lab preserves profile PSD normalization for coarse propagation.
+        int n=0;
+        for(const auto& ord:psdOrder){const auto& a=psds.at(ord.second).at(names[p]);int sz=(int)a.size();if(sz<2)throw std::runtime_error("T2 PSD too small");if(n==0)n=sz;else if(sz!=n)throw std::runtime_error("T2 PSD size mismatch across levels");std::vector<double> mat;mat.reserve(size_t(n)*n);double sum=0;for(const auto& row:a){if((int)row.size()!=n)throw std::runtime_error("T2 PSD must be square");for(const auto& v:row){double x=v.get<double>();if(!std::isfinite(x)||x<0)throw std::runtime_error("T2 invalid PSD energy");mat.push_back(x);sum+=x;}}if(sum<=0)throw std::runtime_error("T2 zero PSD energy");m.psdLevels.push_back(ord.first);m.psdByLevel.push_back(std::move(mat));}
+        m.psdSize=n;m.psd=m.psdByLevel[m.psdByLevel.size()/2]; // Keep middle level in psd for compatibility; D1 uses psdByLevel.
         for(const char* band:{"all","LF","MF","HF"}){const auto& corr=e.at("temporal_corr").at(names[p]).at(band);if(!corr.is_array()||corr.empty())throw std::runtime_error("T2 temporal correlation missing");double x=corr.at(0).get<double>();if(!std::isfinite(x)||x< -1||x>1)throw std::runtime_error("T2 invalid temporal correlation");if(std::string(band)=="HF")m.rho=std::max(0.,std::min(.95,x));}
     }return model;
 }

@@ -135,7 +135,7 @@ struct Image { int h=0,w=0; Buf<float> b; Image()=default; Image(ScratchPool& po
 static int blocks(size_t n){return int((n+255)/256);}
 template<class T> static void trace_buffer(const Buf<T>& b,size_t n,const std::string& name,cudaStream_t stream){const char* dir=std::getenv("T2_NATIVE_TRACE");if(!dir)return;auto v=b.get(n,stream);std::ofstream f(std::string(dir)+"/"+name,std::ios::binary);if(!f)throw std::runtime_error("T2 diagnostic trace path unavailable");f.write((const char*)v.data(),v.size()*sizeof(T));}
 constexpr double PI=3.14159265358979323846;
-static double low(double f){double lo=std::pow(2.,-.25)/16.,hi=std::pow(2.,.25)/16.;return f<=lo?1.:f>=hi?0.:.5+.5*std::cos(PI*(std::log2(f)-std::log2(lo))/.5);}
+static double low(double f){double lo=std::pow(2.,-.25)/12.,hi=std::pow(2.,.25)/12.;return f<=lo?1.:f>=hi?0.:.5+.5*std::cos(PI*(std::log2(f)-std::log2(lo))/.5);}
 static double freq(int i,int n){return double(i<(n+1)/2?i:i-n)/n;}
 static double median(std::vector<double> v){v.erase(std::remove_if(v.begin(),v.end(),[](double x){return !std::isfinite(x);}),v.end());if(v.empty())return NAN;size_t k=(v.size()-1)/2;std::nth_element(v.begin(),v.begin()+k,v.end());return v[k];}
 static double sigma(const PlaneModel& m,double x){if(x<=m.levels.front())return m.sigma.front();if(x>=m.levels.back())return m.sigma.back();auto j=std::upper_bound(m.levels.begin(),m.levels.end(),x)-m.levels.begin();double t=(x-m.levels[j-1])/(m.levels[j]-m.levels[j-1]);return m.sigma[j-1]+t*(m.sigma[j]-m.sigma[j-1]);}
@@ -147,20 +147,96 @@ __global__ void resize_flow(const float* in,float* out,int h,int w,int oh,int ow
 __global__ void pad_complex(const float* in,float2* out,int h,int w,int hp,int wp,int py,int px){int i=blockIdx.x*256+threadIdx.x;if(i>=hp*wp)return;out[i]=make_float2(in[mirror_index(i/wp-py,h)*w+mirror_index(i%wp-px,w)],0);}
 __global__ void project(const float2* in,float* out,int hp,int wp,int h,int w,int py,int px,float scale){int i=blockIdx.x*256+threadIdx.x;if(i<h*w)out[i]=in[(i/w+py)*wp+i%w+px].x*scale;}
 __global__ void to_complex(const float* in,float2* out,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n)out[i]=make_float2(in[i],0);}
-__global__ void spectral_gain(float2* p,int h,int w,int sx,int sy,int spline){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int y=i/w,x=i%w;float fy=float(y<(h+1)/2?y:y-h)/h,fx=float(x<(w+1)/2?x:x-w)/w;float gain;if(spline)gain=36.f/((4+2*cosf(2*float(PI)*fy))*(4+2*cosf(2*float(PI)*fx)));else {float f=hypotf(fx/sx,fy/sy),lo=powf(2.f,-.25f)/16,hi=powf(2.f,.25f)/16;gain=f<=lo?1:f>=hi?0:.5f+.5f*cosf(float(PI)*(log2f(f)-log2f(lo))/.5f);}p[i].x*=gain;p[i].y*=gain;}
+__global__ void spectral_gain(float2* p,int h,int w,int sx,int sy,int spline){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int y=i/w,x=i%w;float fy=float(y<(h+1)/2?y:y-h)/h,fx=float(x<(w+1)/2?x:x-w)/w;float gain;if(spline)gain=36.f/((4+2*cosf(2*float(PI)*fy))*(4+2*cosf(2*float(PI)*fx)));else {float f=hypotf(fx/sx,fy/sy),lo=powf(2.f,-.25f)/12.f,hi=powf(2.f,.25f)/12.f;gain=f<=lo?1:f>=hi?0:.5f+.5f*cosf(float(PI)*(log2f(f)-log2f(lo))/.5f);}p[i].x*=gain;p[i].y*=gain;}
 __global__ void coarse_extract_full(const float2* in,float2* out,int hp,int wp,int hc,int wc,int area){int i=blockIdx.x*256+threadIdx.x;if(i>=hc*wc)return;int y=i/wc,x=i%wc,ky=y<(hc+1)/2?y:y-hc,kx=x<(wc+1)/2?x:x-wc;out[i]=abs(ky)*2>=hc||abs(kx)*2>=wc?make_float2(0,0):make_float2(in[((ky+hp)%hp)*wp+(kx+wp)%wp].x/area,in[((ky+hp)%hp)*wp+(kx+wp)%wp].y/area);}
-__global__ void coarse_embed_full(const float2* in,float2* out,int hp,int wp,int hc,int wc,int sx,int sy,int area){int i=blockIdx.x*256+threadIdx.x;if(i>=hp*wp)return;int y=i/wp,x=i%wp,ky=y<(hp+1)/2?y:y-hp,kx=x<(wp+1)/2?x:x-wp;float2 z=make_float2(0,0);float f=hypotf(float(kx)/wp/sx,float(ky)/hp/sy);if(abs(ky)*2<hc&&abs(kx)*2<wc&&f<powf(2.f,.25f)/16){z=in[((ky+hc)%hc)*wc+(kx+wc)%wc];z.x*=area;z.y*=area;}out[i]=z;}
+__global__ void coarse_embed_full(const float2* in,float2* out,int hp,int wp,int hc,int wc,int sx,int sy,int area){int i=blockIdx.x*256+threadIdx.x;if(i>=hp*wp)return;int y=i/wp,x=i%wp,ky=y<(hp+1)/2?y:y-hp,kx=x<(wp+1)/2?x:x-wp;float2 z=make_float2(0,0);float f=hypotf(float(kx)/wp/sx,float(ky)/hp/sy);if(abs(ky)*2<hc&&abs(kx)*2<wc&&f<powf(2.f,.25f)/12.f){z=in[((ky+hc)%hc)*wc+(kx+wc)%wc];z.x*=area;z.y*=area;}out[i]=z;}
 __global__ void subtract(float* a,const float* b,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n)a[i]-=b[i];}
 __global__ void crop_add(float* a,const float2* b,int h,int w,int hp,int wp,int py,int px){int i=blockIdx.x*256+threadIdx.x;if(i<h*w)a[i]+=b[(i/w+py)*wp+i%w+px].x/(hp*wp);}
 __global__ void gradient_products(const float* in,float* out,int h,int w){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int x=i%w,y=i/w;float gx=.5f*(in[y*w+min(w-1,x+1)]-in[y*w+max(0,x-1)]),gy=.5f*(in[min(h-1,y+1)*w+x]-in[max(0,y-1)*w+x]);out[i]=gx*gx;out[h*w+i]=gy*gy;out[2*h*w+i]=gx*gy;}
 __global__ void confidence(const float* in,float* out,int n){int i=blockIdx.x*256+threadIdx.x;if(i>=n)return;float xx=in[i],yy=in[n+i],xy=in[2*n+i];out[i]=.5f*(xx+yy-sqrtf(fmaxf(0,(xx-yy)*(xx-yy)+4*xy*xy)));}
 __global__ void divide(float* p,int n,float den){int i=blockIdx.x*256+threadIdx.x;if(i<n)p[i]/=den;}
+__global__ void max_nonneg_reduce(const float* in,int n,unsigned int* out_bits){
+    __shared__ float sm[8];
+    float m=0.f;
+    for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256)m=fmaxf(m,in[i]);
+    #pragma unroll
+    for(int off=16;off>0;off>>=1)m=fmaxf(m,__shfl_down_sync(0xffffffffu,m,off));
+    int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    if(lane==0)sm[warp]=m;
+    __syncthreads();
+    if(threadIdx.x<32){
+        float v=threadIdx.x<8?sm[threadIdx.x]:0.f;
+        #pragma unroll
+        for(int off=4;off>0;off>>=1)v=fmaxf(v,__shfl_down_sync(0xffffffffu,v,off));
+        if(threadIdx.x==0)atomicMax(out_bits,__float_as_uint(v));
+    }
+}
+__global__ void divide_by_max_bits(float* p,int n,const unsigned int* max_bits){
+    int i=blockIdx.x*256+threadIdx.x;if(i<n){float den=fmaxf(1e-12f,__uint_as_float(*max_bits));p[i]/=den;}
+}
+__global__ void sum_f64_reduce(const float* in,int n,double* out_sum){
+    __shared__ double sm[8];
+    double s=0.0;
+    for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256)s+=double(in[i]);
+    #pragma unroll
+    for(int off=16;off>0;off>>=1)s+=__shfl_down_sync(0xffffffffu,s,off);
+    int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+    if(lane==0)sm[warp]=s;
+    __syncthreads();
+    if(threadIdx.x<32){
+        double v=threadIdx.x<8?sm[threadIdx.x]:0.0;
+        #pragma unroll
+        for(int off=4;off>0;off>>=1)v+=__shfl_down_sync(0xffffffffu,v,off);
+        if(threadIdx.x==0)atomicAdd(out_sum,v);
+    }
+}
+__global__ void s1_params_from_sum(const double* sum_ptr,int n,const float* xp,const float* fp,int len,float* eps_out,float* thr_out){
+    double x=(*sum_ptr)/double(n);
+    double v=double(fp[0]);
+    if(x>=double(xp[len-1]))v=double(fp[len-1]);
+    else if(x>double(xp[0])){int j=1;while(j<len&&double(xp[j])<x)++j;double t=(x-double(xp[j-1]))/(double(xp[j])-double(xp[j-1]));v=double(fp[j-1])+t*(double(fp[j])-double(fp[j-1]));}
+    float sig=float(v*0.5);
+    *eps_out=sig*sig;
+    *thr_out=3.f*sig;
+}
 __global__ void coarse_variance(const float* var,float* out,int n,float rho){int i=blockIdx.x*256+threadIdx.x;if(i<n)out[i]=(2.f*var[i])*(1.f-rho);}
-__global__ void tile_vectors(const float* flow,float* out,int h,int w,int H,int W,int oy,int ox,int nx,int count){int i=blockIdx.x*256+threadIdx.x;if(i>=2*count)return;int tile=i/2,a=i%2;float sum=0;for(int yy=0;yy<16;++yy)for(int xx=0;xx<16;++xx){int y=mirror_index((tile/nx)*8-16-oy+yy,H),x=mirror_index((tile%nx)*8-16-ox+xx,W);float fy=fmaxf(0.f,float(h)/H*(y+.5f)-.5f),fx=fmaxf(0.f,float(w)/W*(x+.5f)-.5f);int y0=int(fy),x0=int(fx),y1=min(h-1,y0+1),x1=min(w-1,x0+1);fy-=y0;fx-=x0;const float* p=flow+a*h*w;float top=p[y0*w+x0]+fx*(p[y0*w+x1]-p[y0*w+x0]),bot=p[y1*w+x0]+fx*(p[y1*w+x1]-p[y1*w+x0]);sum+=top+fy*(bot-top);}out[i]=sum/256.f*(a?float(H)/h:float(W)/w);}
+__global__ void tile_vectors(const float* flow,float* out,int h,int w,int H,int W,int oy,int ox,int nx,int count){
+    int tile=blockIdx.x*256+threadIdx.x;
+    if(tile>=count)return;
+    const float* px=flow;
+    const float* py=flow+(size_t)h*w;
+    const int base_y=(tile/nx)*8-16-oy;
+    const int base_x=(tile%nx)*8-16-ox;
+    const float sy_r=float(h)/H,sx_r=float(w)/W;
+    float sumx=0.f,sumy=0.f;
+    for(int yy=0;yy<16;++yy){
+        int y=mirror_index(base_y+yy,H);
+        float fy=fmaxf(0.f,sy_r*(y+.5f)-.5f);
+        int y0=int(fy),y1=min(h-1,y0+1);
+        fy-=y0;
+        const float* px0=px+y0*w;const float* px1=px+y1*w;
+        const float* py0=py+y0*w;const float* py1=py+y1*w;
+        #pragma unroll
+        for(int xx=0;xx<16;++xx){
+            int x=mirror_index(base_x+xx,W);
+            float fx=fmaxf(0.f,sx_r*(x+.5f)-.5f);
+            int x0=int(fx),x1=min(w-1,x0+1);
+            fx-=x0;
+            float tx0=px0[x0]+fx*(px0[x1]-px0[x0]);
+            float bx0=px1[x0]+fx*(px1[x1]-px1[x0]);
+            sumx+=tx0+fy*(bx0-tx0);
+            float ty0=py0[x0]+fx*(py0[x1]-py0[x0]);
+            float by0=py1[x0]+fx*(py1[x1]-py1[x0]);
+            sumy+=ty0+fy*(by0-ty0);
+        }
+    }
+    out[2*tile]=(sumx/256.f)*(float(W)/w);
+    out[2*tile+1]=(sumy/256.f)*(float(H)/h);
+}
 __global__ void alignment(const float* v,long long* sh,float* fr,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n){float r=nearbyintf(v[i]);sh[i]=(long long)r;fr[i]=v[i]-r;}}
 __global__ void plane_vectors(const float* v,float* out,int h,int w,int H,int W,int sx,int sy,int oy,int ox,int nx,int lnx,int lny,int count){int i=blockIdx.x*256+threadIdx.x;if(i>=2*count)return;int tile=i/2,a=i%2;float cx=((tile%nx)*8-8-ox)*sx,cy=((tile/nx)*8-8-oy)*sy;int jx=max(0,min(lnx-1,(int)nearbyintf((cx+8+ox)/8))),jy=max(0,min(lny-1,(int)nearbyintf((cy+8+oy)/8)));out[i]=v[2*(jy*lnx+jx)+a]/(a?sy:sx);}
 __global__ void means(const float* in,float* out,int h,int w,int oy,int ox,int nx,int count){int tile=blockIdx.x*256+threadIdx.x;if(tile>=count)return;float v=0;for(int y=0;y<16;++y)for(int x=0;x<16;++x)v+=in[mirror_index(tile/nx*8-16-oy+y,h)*w+mirror_index(tile%nx*8-16-ox+x,w)];out[tile]=v/256;}
-__global__ void variance(const float* level,const float* xp,const float* fp,int len,const float* shape,float* out,int count){int i=blockIdx.x*256+threadIdx.x;if(i>=count*256)return;float x=level[i/256],v=fp[0];if(x>=xp[len-1])v=fp[len-1];else if(x>xp[0]){int j=1;while(j<len&&xp[j]<x)++j;float t=fminf(1.f,fmaxf(0.f,(x-xp[j-1])/(xp[j]-xp[j-1])));v=fp[j-1]+t*(fp[j]-fp[j-1]);}out[i]=(v*v*8.f)*shape[i%256]*36.f;}
+__global__ void variance(const float* level,const float* xp,const float* fp,int len,const float* psd_lv,int n_psd,const float* shape,float* out,int count){int i=blockIdx.x*256+threadIdx.x;if(i>=count*256)return;int bin=i&255;float x=level[i>>8],v=fp[0];if(x>=xp[len-1])v=fp[len-1];else if(x>xp[0]){int j=1;while(j<len&&xp[j]<x)++j;float t=fminf(1.f,fmaxf(0.f,(x-xp[j-1])/(xp[j]-xp[j-1])));v=fp[j-1]+t*(fp[j]-fp[j-1]);}float s=shape[bin];if(n_psd>1){if(x>=psd_lv[n_psd-1])s=shape[(n_psd-1)*256+bin];else if(x>psd_lv[0]){int j=1;while(j<n_psd&&psd_lv[j]<x)++j;float den=psd_lv[j]-psd_lv[j-1];float t=den>0.f?fminf(1.f,fmaxf(0.f,(x-psd_lv[j-1])/den)):0.f;s=shape[(j-1)*256+bin]*(1.f-t)+shape[j*256+bin]*t;}}out[i]=(v*v*8.f)*s*36.f;}
 __global__ void center_tiles(const float* in,const float* win,float2* out,float* level,int h,int w,int oy,int ox,int nx){__shared__ float v[256];int tile=blockIdx.x,tid=threadIdx.x;int y=mirror_index(tile/nx*8-16-oy+(tid>>4),h),x=mirror_index(tile%nx*8-16-ox+(tid&15),w);v[tid]=in[y*w+x];__syncthreads();float mean=0,raw=0;for(int j=0;j<256;++j){mean+=v[j]*win[j];raw+=v[j];}out[tile*256+tid]=make_float2((v[tid]-mean/64.f)*win[tid],0);if(!tid)level[tile]=raw/256.f;}
 __global__ void texture_power(const float2* p,const float* var,double* out,int count){int tile=blockIdx.x*256+threadIdx.x;if(tile>=count)return;float z=0,n=0;for(int j=1;j<256;++j){float2 a=p[tile*256+j];z+=a.x*a.x+a.y*a.y;n+=var[tile*256+j]/8.f;}out[tile]=double(z-n);}
 // Score the original centred, reflect-padded noisy tiles. This uses the copied 16x16 FFT.
@@ -179,7 +255,7 @@ struct Engine::Impl {
     int h,w,sx,sy,device; std::string mode; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
-    Buf<float> win; Buf<float2> ws,basis; std::array<Buf<float>,3> xp,fp,shapes,cshapes;
+    Buf<float> win; Buf<float2> ws,basis,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
@@ -191,7 +267,7 @@ struct Engine::Impl {
     Image blur(const Image& a,float sig,int channels=1){Image b(scratchPool,a.h,a.w);b.b.size(scratchPool,size_t(a.h)*a.w*channels);Buf<float> tmp(scratchPool,size_t(a.h)*a.w*channels);auto& k=kernel(sig);ck((cudaError_t)dl_blur(a.b.p,tmp.p,b.b.p,k.p,1,channels,a.h,a.w,int(k.n/2),device,stream));return b;}
     Image down(const Image& a,int factor){Image b(scratchPool,a.h/factor,a.w/factor);pool<<<blocks(b.h*b.w),256,0,stream>>>(a.b.p,b.b.p,a.h,a.w,b.h,b.w);return b;}
     Image spline(const Image& a){int hp=a.h+32,wp=a.w+32;Buf<float2> z(scratchPool,size_t(hp)*wp);pad_complex<<<blocks(hp*wp),256,0,stream>>>(a.b.p,z.p,a.h,a.w,hp,wp,16,16);fft(z,hp,wp,false);spectral_gain<<<blocks(hp*wp),256,0,stream>>>(z.p,hp,wp,1,1,1);fft(z,hp,wp,true);Image out(scratchPool,a.h,a.w);project<<<blocks(a.h*a.w),256,0,stream>>>(z.p,out.b.p,hp,wp,a.h,a.w,16,16,1.f/(hp*wp));return out;}
-    Image conf(const Image& a){Image p(scratchPool,a.h,a.w);p.b.size(scratchPool,size_t(3)*a.h*a.w);gradient_products<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,p.b.p,a.h,a.w);Image b=blur(p,2.f,3);Image c(scratchPool,a.h,a.w);confidence<<<blocks(a.h*a.w),256,0,stream>>>(b.b.p,c.b.p,a.h*a.w);auto v=c.b.get(a.h*a.w,stream);float maxval=std::max(1e-12f,*std::max_element(v.begin(),v.end()));divide<<<blocks(a.h*a.w),256,0,stream>>>(c.b.p,a.h*a.w,maxval);return c;}
+    Image conf(const Image& a){Image p(scratchPool,a.h,a.w);p.b.size(scratchPool,size_t(3)*a.h*a.w);gradient_products<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,p.b.p,a.h,a.w);Image b=blur(p,2.f,3);Image c(scratchPool,a.h,a.w);confidence<<<blocks(a.h*a.w),256,0,stream>>>(b.b.p,c.b.p,a.h*a.w);Buf<unsigned int> mb(scratchPool,1);ck(cudaMemsetAsync(mb.p,0,sizeof(unsigned int),stream));int nb=std::min(blocks(a.h*a.w),256);max_nonneg_reduce<<<nb,256,0,stream>>>(c.b.p,a.h*a.w,mb.p);divide_by_max_bits<<<blocks(a.h*a.w),256,0,stream>>>(c.b.p,a.h*a.w,mb.p);return c;}
     std::pair<int,int> padded(int H,int W,int X,int Y){int dx=4/X,dy=4/Y;return {H+64/Y+(dy-H%dy)%dy,W+64/X+(dx-W%dx)%dx};}
     Image decimate(const Image& a,int X,int Y){auto hw=padded(a.h,a.w,X,Y);int hp=hw.first,wp=hw.second,hc=hp/(4/Y),wc=wp/(4/X),area=16/(X*Y);Buf<float2> z(scratchPool,size_t(hp)*wp),c(scratchPool,size_t(hc)*wc);pad_complex<<<blocks(hp*wp),256,0,stream>>>(a.b.p,z.p,a.h,a.w,hp,wp,32/Y,32/X);fft(z,hp,wp,false);spectral_gain<<<blocks(hp*wp),256,0,stream>>>(z.p,hp,wp,X,Y,0);coarse_extract_full<<<blocks(hc*wc),256,0,stream>>>(z.p,c.p,hp,wp,hc,wc,area);fft(c,hc,wc,true);Image out(scratchPool,hc,wc);project<<<blocks(hc*wc),256,0,stream>>>(c.p,out.b.p,hc,wc,hc,wc,0,0,1.f/(hc*wc));return out;}
     void recombine(Image& a,Image& c,int X,int Y){Image d=decimate(a,X,Y);subtract<<<blocks(c.h*c.w),256,0,stream>>>(c.b.p,d.b.p,c.h*c.w);auto hw=padded(a.h,a.w,X,Y);int hp=hw.first,wp=hw.second;Buf<float2> z(scratchPool,size_t(c.h)*c.w),full(scratchPool,size_t(hp)*wp);to_complex<<<blocks(c.h*c.w),256,0,stream>>>(c.b.p,z.p,c.h*c.w);fft(z,c.h,c.w,false);coarse_embed_full<<<blocks(hp*wp),256,0,stream>>>(z.p,full.p,hp,wp,c.h,c.w,X,Y,16/(X*Y));fft(full,hp,wp,true);crop_add<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,full.p,a.h,a.w,hp,wp,32/Y,32/X);}
@@ -212,17 +288,31 @@ void Engine::Impl::constants(){
     for(int y=0;y<16;++y)for(int x=0;x<16;++x)window[y*16+x]=float((.5-.5*std::cos(2*PI*y/16))*(.5-.5*std::cos(2*PI*x/16)));
     for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> z=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i)z+=double(window[j*16+i])*std::polar(1.,-2*PI*(double(y*j+x*i)/16));spectrum[y*16+x]=make_float2(float(z.real()),float(z.imag()));b[y*16+x]=make_float2(float(z.real()/64),float(z.imag()/64));}
     win.put(scratchPool,window,stream);ws.put(scratchPool,spectrum,stream);basis.put(scratchPool,b,stream);
-    for(int p=0;p<3;++p){auto& m=model.planes[p];std::vector<float> a(m.levels.begin(),m.levels.end()),s(m.sigma.begin(),m.sigma.end()),shape(256),coarse(256);xp[p].put(scratchPool,a,stream);fp[p].put(scratchPool,s,stream);int n=m.psdSize;
-        auto ps=[&](int y,int x){return m.psd[((y+n/2)%n)*n+(x+n/2)%n];};
-        double sum=0;for(int y=0;y<16;++y)for(int x=0;x<16;++x){int iy=0,ix=0;for(int j=1;j<n;++j){if(std::abs(freq(j,n)-freq(y,16))<std::abs(freq(iy,n)-freq(y,16)))iy=j;if(std::abs(freq(j,n)-freq(x,16))<std::abs(freq(ix,n)-freq(x,16)))ix=j;}sum+=shape[y*16+x]=float(ps(iy,ix));}for(auto& x:shape)x=float(x/(sum/256));shapes[p].put(scratchPool,shape,stream);
-        // Exact 128-grid propagation of the PSD through coarse lowpass and periodic Hann.
+    {double wsum=0,cx=0,cy=0,nxn=0;for(int y=0;y<16;++y)for(int x=0;x<16;++x){double wv=window[y*16+x];wsum+=wv;cx+=wv*x;cy+=wv*y;}cx/=wsum;cy/=wsum;for(int y=0;y<16;++y)for(int x=0;x<16;++x)nxn+=double(window[y*16+x])*(x-cx)*(x-cx);affCx=float(cx);affCy=float(cy);affInvNorm=float(1./nxn);std::vector<float2> sxv(256),syv(256);for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> zx=0.,zy=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i){auto ph=std::polar(1.,-2*PI*(double(y*j+x*i)/16));double wv=window[j*16+i];zx+=wv*(i-cx)*ph;zy+=wv*(j-cy)*ph;}sxv[y*16+x]=make_float2(float(zx.real()),float(zx.imag()));syv[y*16+x]=make_float2(float(zy.real()),float(zy.imag()));}affSx.put(scratchPool,sxv,stream);affSy.put(scratchPool,syv,stream);}
+    for(int p=0;p<3;++p){auto& m=model.planes[p];std::vector<float> a(m.levels.begin(),m.levels.end()),s(m.sigma.begin(),m.sigma.end());xp[p].put(scratchPool,a,stream);fp[p].put(scratchPool,s,stream);int n=m.psdSize;
+        std::vector<const std::vector<double>*> mats;std::vector<float> plv;
+        if(!m.psdByLevel.empty()){for(size_t j=0;j<m.psdByLevel.size();++j){mats.push_back(&m.psdByLevel[j]);plv.push_back(float(m.psdLevels[j]));}}
+        else {mats.push_back(&m.psd);plv.push_back(0.5f);}
+        int J=int(mats.size());psdLv[p].put(scratchPool,plv,stream);
+        std::vector<float> shapeAll(size_t(J)*256),coarseAll(size_t(J)*256);
+        // D2: integrated 16x16 resampling weights W (16 x n), computed once per plane.
+        std::vector<double> Wd2(16*n,0.),tmpd2(16*n,0.);{double r=double(n)/16.;for(int k=0;k<16;++k){double c=k*r,wsum=0.;for(int j=0;j<n;++j){double d=std::fmod(j-c+.5*n,double(n));if(d<0.)d+=n;d-=.5*n;double ov=std::max(0.,std::min(d+.5,.5*r)-std::max(d-.5,-.5*r));Wd2[k*n+j]=ov;wsum+=ov;}for(int j=0;j<n;++j)Wd2[k*n+j]/=wsum;}}
+        // Precompute 128-grid Hann transfer A once per plane.
         int X=p?sx:1,Y=p?sy:1;std::vector<double> A(16*128),S(128*128),tmp(16*128);
         for(int k=0;k<16;++k)for(int j=0;j<128;++j){std::complex<double> z=0.;for(int t=0;t<16;++t)z+=(.5-.5*std::cos(2*PI*t/16))*std::polar(1.,-2*PI*(freq(k,16)-freq(j,128))*t);A[k*128+j]=std::norm(z);}
-        double dc=.25*(ps(1,0)+ps(n-1,0)+ps(0,1)+ps(0,n-1));
-        auto src=[&](int y,int x){y=(y%n+n)%n;x=(x%n+n)%n;return (x||y)?ps(y,x):dc;};
-        for(int y=0;y<128;++y)for(int x=0;x<128;++x){double fy=freq(y,128)/4,fx=freq(x,128)/4,py=fy*Y*n,px=fx*X*n;int iy=int(std::floor(py)),ix=int(std::floor(px));double ty=py-iy,tx=px-ix;double val=(src(iy,ix)*(1-tx)+src(iy,ix+1)*tx)*(1-ty)+(src(iy+1,ix)*(1-tx)+src(iy+1,ix+1)*tx)*ty;double H=low(std::hypot(fy,fx));S[y*128+x]=val*H*H/(16/(X*Y));}
-        for(int k=0;k<16;++k)for(int x=0;x<128;++x){double z=0;for(int y=0;y<128;++y)z+=A[k*128+y]*S[y*128+x];tmp[k*128+x]=z;}
-        for(int y=0;y<16;++y)for(int x=0;x<16;++x){double z=0;for(int j=0;j<128;++j)z+=tmp[y*128+j]*A[x*128+j];coarse[y*16+x]=float(z/(128*128*36.));}cshapes[p].put(scratchPool,coarse,stream);
+        for(int lj=0;lj<J;++lj){const auto& mat=*mats[lj];
+            auto ps=[&](int y,int x){return mat[((y+n/2)%n)*n+(x+n/2)%n];};
+            for(int y=0;y<16;++y)for(int j=0;j<n;++j){double z=0.;for(int i=0;i<n;++i)z+=Wd2[y*n+i]*ps(i,j);tmpd2[y*n+j]=z;}
+            double sum=0.;std::vector<double> sh2(256,0.);
+            for(int y=0;y<16;++y)for(int x=0;x<16;++x){double z=0.;for(int j=0;j<n;++j)z+=tmpd2[y*n+j]*Wd2[x*n+j];sh2[y*16+x]=z;sum+=z;}
+            double mean_s=std::max(sum/256.,1e-12);for(int bi=0;bi<256;++bi)shapeAll[lj*256+bi]=float(sh2[bi]/mean_s);
+            double dc=.25*(ps(1,0)+ps(n-1,0)+ps(0,1)+ps(0,n-1));
+            auto src=[&](int y,int x){y=(y%n+n)%n;x=(x%n+n)%n;return (x||y)?ps(y,x):dc;};
+            for(int y=0;y<128;++y)for(int x=0;x<128;++x){double fy=freq(y,128)/4,fx=freq(x,128)/4,py=fy*Y*n,px=fx*X*n;int iy=int(std::floor(py)),ix=int(std::floor(px));double ty=py-iy,tx=px-ix;double val=(src(iy,ix)*(1-tx)+src(iy,ix+1)*tx)*(1-ty)+(src(iy+1,ix)*(1-tx)+src(iy+1,ix+1)*tx)*ty;double H=low(std::hypot(fy,fx));S[y*128+x]=val*H*H/(16/(X*Y));}
+            for(int k=0;k<16;++k)for(int x=0;x<128;++x){double z=0;for(int y=0;y<128;++y)z+=A[k*128+y]*S[y*128+x];tmp[k*128+x]=z;}
+            for(int y=0;y<16;++y)for(int x=0;x<16;++x){double z=0;for(int j=0;j<128;++j)z+=tmp[y*128+j]*A[x*128+j];coarseAll[lj*256+y*16+x]=float(z/(128*128*36.));}
+        }
+        shapes[p].put(scratchPool,shapeAll,stream);cshapes[p].put(scratchPool,coarseAll,stream);
     }
 }
 
@@ -238,15 +328,24 @@ Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* de
     for(int lvl=levels-1;lvl>=0;--lvl){auto& A=a.pyr[lvl];auto& B=b.pyr[lvl];int by=A.h/block,bx=A.w/block,n=by*bx,r=lvl==levels-1?8:4;Buf<float> init(scratchPool,2*n),cost(scratchPool,size_t((2*r+1)*(2*r+1))*n),out(scratchPool,2*n);if(!fb.p)ck(cudaMemsetAsync(init.p,0,2*n*sizeof(float),stream));else ck((cudaError_t)dl_bm_init(fb.p,init.p,ph,pw,by,bx,float(ph)/by,float(pw)/bx,device,stream));if(block==8)ck((cudaError_t)dl_sad_warp(A.b.p,B.b.p,init.p,cost.p,A.h,A.w,r,device,stream));else ck((cudaError_t)dl_sad(A.b.p,B.b.p,init.p,cost.p,A.h,A.w,block,r,device,stream));ck((cudaError_t)dl_bm_glue(cost.p,init.p,out.p,2*r+1,by,bx,device,stream));fb=std::move(out);ph=by;pw=bx;}
     Buf<float> flow(scratchPool,size_t(2)*a.pyr[0].h*a.pyr[0].w);resize_flow<<<blocks(2*a.pyr[0].h*a.pyr[0].w),256,0,stream>>>(fb.p,flow.p,ph,pw,a.pyr[0].h,a.pyr[0].w,0,1,1);ph=a.pyr[0].h;pw=a.pyr[0].w;
     for(int lvl=2;lvl>=0;--lvl){auto& A=a.pyr[lvl];int n=A.h*A.w;Buf<float> f(scratchPool,2*n);resize_flow<<<blocks(2*n),256,0,stream>>>(flow.p,f.p,ph,pw,A.h,A.w,1,float(A.w-1)/std::max(pw-1,1),float(A.h-1)/std::max(ph-1,1));flow=std::move(f);Buf<float> stats(scratchPool,5*n),upd(scratchPool,2*n),sm(scratchPool,2*n);auto& k=kernel(2.f);for(int j=0;j<4;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));ck((cudaError_t)dl_lk_blur_solve(stats.p,flow.p,k.p,upd.p,A.h,A.w,6,1e-4f,device,stream));ck((cudaError_t)dl_nc_fused(upd.p,a.conf[lvl].b.p,k.p,sm.p,A.h,A.w,6,device,stream));std::swap(flow,sm);}ph=A.h;pw=A.w;}
-    int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1;Buf<float> out(scratchPool,2*nx*ny);tile_vectors<<<blocks(2*nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,h,w,oy,ox,nx,nx*ny);if(dense)*dense=std::move(flow);++pairs;return out;
+    int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1;Buf<float> out(scratchPool,2*nx*ny);tile_vectors<<<blocks(nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,h,w,oy,ox,nx,nx*ny);if(dense)*dense=std::move(flow);++pairs;return out;
 }
 
-Buf<float> Engine::Impl::vars(const Image& image,int p,int oy,int ox,bool coarse){int nx=(image.w+16+ox)/8+1,ny=(image.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),v(scratchPool,size_t(N)*256);means<<<blocks(N),256,0,stream>>>(image.b.p,lvl.p,image.h,image.w,oy,ox,nx,N);variance<<<blocks(size_t(N)*256),256,0,stream>>>(lvl.p,xp[p].p,fp[p].p,int(xp[p].n),(coarse?cshapes[p]:shapes[p]).p,v.p,N);return v;}
+Buf<float> Engine::Impl::vars(const Image& image,int p,int oy,int ox,bool coarse){int nx=(image.w+16+ox)/8+1,ny=(image.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),v(scratchPool,size_t(N)*256);means<<<blocks(N),256,0,stream>>>(image.b.p,lvl.p,image.h,image.w,oy,ox,nx,N);variance<<<blocks(size_t(N)*256),256,0,stream>>>(lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p,v.p,N);return v;}
 Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Image*>& nb,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& level,int p,int oy,int ox,bool coarse){
-    int nx=(ref.w+16+ox)/8+1,ny=(ref.h+16+oy)/8+1,N=nx*ny;Buf<float> var=vars(level,p,oy,ox,coarse),count(scratchPool,size_t(N)*256),tiles(scratchPool,size_t(N)*256);Buf<float2> M(scratchPool,size_t(N)*256);MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());Buf<float> mergeVar;const float* mergeVariance=var.p;float noiseFactor=float(2*(1-model.planes[p].rho));if(coarse){mergeVar.size(scratchPool,size_t(N)*256);coarse_variance<<<blocks(size_t(N)*256),256,0,stream>>>(var.p,mergeVar.p,N*256,float(model.planes[p].rho));mergeVariance=mergeVar.p;noiseFactor=1.f;}if(strength==1.0){t2_main_merge<<<N,256,0,stream>>>(ref.b.p,win.p,mergeVariance,args,noiseFactor,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,coarse?2:0,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx);}else{native_t2_main_merge_scaled<<<N,256,0,stream>>>(ref.b.p,win.p,mergeVariance,args,noiseFactor,strength,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,coarse?2:0,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx);}Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);t2_main_wiener<<<N,256,0,stream>>>(M.p,var.p,count.p,basis.p,pilot.b.p,win.p,tiles.p,ref.h,ref.w,oy,ox,nx);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
+    int nx=(ref.w+16+ox)/8+1,ny=(ref.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),count(scratchPool,size_t(N)*256),tiles(scratchPool,size_t(N)*256);Buf<float2> M(scratchPool,size_t(N)*256);
+    means<<<blocks(N),256,0,stream>>>(level.b.p,lvl.p,level.h,level.w,oy,ox,nx,N);
+    VarModel vm{lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p};
+    MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));if(strength==1.0){t2_main_merge<<<N,256,0,stream>>>(ref.b.p,win.p,nullptr,args,noiseFactor,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,2,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}else{native_t2_main_merge_scaled<<<N,256,0,stream>>>(ref.b.p,win.p,nullptr,args,noiseFactor,strength,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,2,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);t2_main_wiener<<<N,256,0,stream>>>(M.p,nullptr,count.p,basis.p,pilot.b.p,win.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm,vm);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
 
-void Engine::Impl::s1(std::array<Image,3>& res){for(int p=1;p<3;++p){int H=res[p].h,W=res[p].w;Image g(scratchPool,H,W);pool<<<blocks(H*W),256,0,stream>>>(res[0].b.p,g.b.p,res[0].h,res[0].w,H,W);auto guide=g.b.get(H*W,stream);double mean=std::accumulate(guide.begin(),guide.end(),0.)/guide.size();float sig=float(sigma(model.planes[p],mean)*.5),eps=sig*sig,thr=3*sig;Buf<float> e,t;e.put(scratchPool,{eps},stream);t.put(scratchPool,{thr},stream);Image a(scratchPool,H,W),b(scratchPool,H,W),out(scratchPool,H,W);ck((cudaError_t)dl_s1_guided(g.b.p,res[p].b.p,e.p,t.p,a.b.p,b.b.p,out.b.p,H,W,device,stream));res[p]=std::move(out);}}
+void Engine::Impl::s1(std::array<Image,3>& res){
+    int H=res[1].h,W=res[1].w;Image g(scratchPool,H,W);pool<<<blocks(H*W),256,0,stream>>>(res[0].b.p,g.b.p,res[0].h,res[0].w,H,W);
+    Buf<double> sum_dev(scratchPool,1);ck(cudaMemsetAsync(sum_dev.p,0,sizeof(double),stream));
+    int nb=std::min(blocks(H*W),512);sum_f64_reduce<<<nb,256,0,stream>>>(g.b.p,H*W,sum_dev.p);
+    Buf<float> e(scratchPool,1),t(scratchPool,1);Image a(scratchPool,H,W),b(scratchPool,H,W);
+    for(int p=1;p<3;++p){s1_params_from_sum<<<1,1,0,stream>>>(sum_dev.p,H*W,xp[p].p,fp[p].p,int(xp[p].n),e.p,t.p);Image out(scratchPool,H,W);ck((cudaError_t)dl_s1_guided(g.b.p,res[p].b.p,e.p,t.p,a.b.p,b.b.p,out.b.p,H,W,device,stream));res[p]=std::move(out);}
+}
 
 void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox){
     // The frozen boundary estimator returns plain vectors until all sixteen direct pairs exist.
@@ -257,7 +356,7 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
     Buf<float> var=vars(ref.image[0],0,oy,ox,false),lvl(scratchPool,N);Buf<float2> centered(scratchPool,size_t(N)*256),spectra(scratchPool,size_t(N)*256);Buf<double> texture(scratchPool,N);center_tiles<<<N,256,0,stream>>>(ref.image[0].b.p,win.p,centered.p,lvl.p,h,w,oy,ox,nx);t2_fft16_kernel<<<N,256,0,stream>>>(centered.p,spectra.p,N,0);texture_power<<<blocks(N),256,0,stream>>>(spectra.p,var.p,texture.p,N);auto tex=texture.get(N,stream);std::vector<double> vals;for(int j:inner)vals.push_back(tex[j]);double tm=median(vals);std::vector<int> sel;for(int j:inner)if(tex[j]>=tm)sel.push_back(j);
     std::vector<std::vector<float>> V;for(auto& a:v)V.push_back(a.get(2*N,stream));std::array<std::array<double,2>,16> g{};
     static const bool hostFit=std::getenv("T2_NATIVE_HOSTFIT")!=nullptr,fitCheck=std::getenv("T2_NATIVE_FITCHECK")!=nullptr;
-    if(!hostFit)huber_translations_device(scratchPool,stream,v,sel,g);
+    if(!hostFit)huber_translations_device(scratchPool,stream,v,sel,&g);
     if(hostFit||fitCheck){auto gd=g;
     for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax){std::vector<double> y;for(int j:sel)y.push_back(V[k][2*j+ax]);double beta=median(y);std::vector<double> res(y.size()),dev(y.size()),wt(y.size());auto scale=[&](){for(size_t j=0;j<y.size();++j)res[j]=y[j]-beta;double med=median(res);for(size_t j=0;j<y.size();++j)dev[j]=std::abs(res[j]-med);double s=std::max(1e-4,1.4826*median(dev));for(size_t j=0;j<y.size();++j)wt[j]=std::min(1.,1.345*s/std::max(std::abs(res[j]),1e-12));};scale();for(int it=0;it<21;++it){double num=0,den=1e-9;for(size_t j=0;j<y.size();++j){num+=wt[j]*y[j];den+=wt[j];}beta=num/den;scale();}g[k][ax]=beta;}
     if(fitCheck){double m=0;for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)m=std::max(m,std::abs(g[k][ax]-gd[k][ax]));fprintf(stderr,"T2FITCHECK frame=%lld g_maxabs_diff=%.3e\n",(long long)ref.index,m);g=gd;}
@@ -269,7 +368,21 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
     Buf<double> dy,dw,ds,dz(scratchPool,size_t(B)*N);dy.put(scratchPool,Y,stream);dw.put(scratchPool,W,stream);ds.put(scratchPool,S,stream);ck((cudaError_t)dl_t2_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));auto z=dz.get(size_t(B)*N,stream);for(int b=0;b<B;++b){std::vector<double> row(z.begin()+b*N,z.begin()+(b+1)*N);double med=median(row);m[b]=std::max(.05,(std::isfinite(med)?med:1.)/(2*std::log(2.)));for(int j=0;j<N;++j){double scale=(4.685*sig[j])*std::sqrt(m[b]);inv[b*N+j]=1/(scale*scale);}}
     bool domain=true;for(double x:Y)domain&=std::isfinite(x)&&std::abs(x)<=1e6;for(double x:weight)domain&=std::isfinite(x)&&(x==0||(x>=1e-12&&x<=1e6));for(double x:sig)domain&=std::isfinite(x)&&x>=1e-3&&x<=1e6;for(double x:m)domain&=std::isfinite(x)&&x>=.05&&x<=1e20;if(!domain){trace_buffer(dy,Y.size(),"domain-Y.f64",stream);std::ostringstream why;auto range=[&](const char* name,const std::vector<double>& a){auto mm=std::minmax_element(a.begin(),a.end());why<<" "<<name<<"=["<<*mm.first<<","<<*mm.second<<"]";};range("Y",Y);range("W",weight);range("sig",sig);range("m",m);why<<" tex_median="<<tm<<" confidence_a="<<ac;domainNote=why.str();bool safe=true;for(double x:Y)safe&=std::isfinite(x)&&std::isfinite(x*x);for(double x:weight)safe&=std::isfinite(x)&&x>=0;for(double x:sig)safe&=std::isfinite(x)&&x>0;for(double x:m)safe&=std::isfinite(x)&&x>0;for(double x:inv)safe&=std::isfinite(x)&&x>0;if(!safe){++domainErrors;throw std::runtime_error("T2 input outside finite native FP64 fit domain:"+domainNote);}++fp32DomainExits;}
     Buf<double> dinv,dm,sharedW;dinv.put(scratchPool,inv,stream);dm.put(scratchPool,m,stream);sharedW.put(scratchPool,weight,stream);std::vector<std::vector<Buf<float>>> candidates(6);int radii[]={24,12,6,3,2,1};for(int c=0;c<6;++c){int r=radii[c];Buf<double> out(scratchPool,size_t(B)*2*N);if(!domain){if(mode=="box"){Buf<double> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_native_boxfit_fp64(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,6,stream));++fp64BoxFits;}else {std::vector<double> G((2*r+1)*(2*r+1)),seed(size_t(B)*N*2);std::vector<unsigned char> valid(size_t(B)*N);double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=std::exp(-(x*x+y*y)/(2*ss*ss));int error=dl_t2_native_median_seed64_host(Y.data(),W.data(),seed.data(),valid.data(),B,ny,nx,r);if(error)throw std::runtime_error("T2 invalid FP64 median-seed descriptor");Buf<double> dg,beta;dg.put(scratchPool,G,stream);beta.put(scratchPool,seed,stream);Buf<bool> finite(scratchPool,size_t(B)*N);std::unique_ptr<bool[]> hostFinite(new bool[size_t(B)*N]);for(size_t i=0;i<size_t(B)*N;++i)hostFinite[i]=valid[i]!=0;ck(cudaMemcpyAsync(finite.p,hostFinite.get(),sizeof(bool)*B*N,cudaMemcpyHostToDevice,stream));ck((cudaError_t)dl_t2_field_constant(dy.p,dw.p,ds.p,dm.p,dg.p,beta.p,finite.p,out.p,dinv.p,B,2,ny,nx,r,6,1,0.,4.685,stream));ck(cudaStreamSynchronize(stream));++fp64LocalFits;}}else if(mode=="box"){Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,6,stream));}else {std::vector<float> G((2*r+1)*(2*r+1));double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=float(std::exp(-(x*x+y*y)/(2*ss*ss)));Buf<float> dg;dg.put(scratchPool,G,stream);Buf<float4> scratch(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_field_tiled_f32_rs(dy.p,dw.p,ds.p,dm.p,dg.p,dinv.p,out.p,scratch.p,B,ny,nx,r,6,0,4.685,stream));}auto result=out.get(size_t(B)*2*N,stream);for(int b=0;b<B;++b){std::vector<float> cv(2*N);for(int j=0;j<N;++j)for(int ax=0;ax<2;++ax)cv[2*j+ax]=float(result[(b*2+ax)*N+j]+g[targets[b]][ax]);Buf<float> d;d.put(scratchPool,cv,stream);candidates[c].push_back(std::move(d));}}
-    for(int b=0;b<B;++b){int k=targets[b];std::array<std::vector<float>,7> energies;Source& nb=ring[(ref.index+ks[k])%17];for(int c=0;c<7;++c){Buf<float> e(scratchPool,N);score<<<N,256,0,stream>>>(ref.image[0].b.p,nb.image[0].b.p,c==0?v[k].p:candidates[c-1][b].p,win.p,var.p,e.p,h,w,oy,ox,nx);energies[c]=e.get(N,stream);}std::array<std::vector<float>,6> hostCandidates;for(int c=0;c<6;++c)hostCandidates[c]=candidates[c][b].get(2*N,stream);auto chosen=hostCandidates[0];for(int j:inner){float best=energies[0][j];for(int c=1;c<7;++c)best=std::min(best,energies[c][j]);int choice=0;for(int c=1;c<7;++c)if((double(energies[c][j])-double(best))*255<=-2*std::log(.001)){choice=c;break;}if(choice==0){chosen[2*j]=V[k][2*j];chosen[2*j+1]=V[k][2*j+1];}else {const auto& cv=hostCandidates[choice-1];chosen[2*j]=cv[2*j];chosen[2*j+1]=cv[2*j+1];}}v[k].put(scratchPool,chosen,stream);++refined;}
+    {
+        Buf<float> lvl_f(scratchPool,N);means<<<blocks(N),256,0,stream>>>(ref.image[0].b.p,lvl_f.p,h,w,oy,ox,nx,N);
+        VarModel vm_f{lvl_f.p,xp[0].p,fp[0].p,int(xp[0].n),psdLv[0].p,int(psdLv[0].n),shapes[0].p};
+        std::vector<Buf<float>> candFlat(6);CandPtrs cp{};
+        for(int c=0;c<6;++c){candFlat[c].size(scratchPool,size_t(B)*2*N);for(int b=0;b<B;++b)ck(cudaMemcpyAsync(candFlat[c].p+size_t(b)*2*N,candidates[c][b].p,size_t(2)*N*sizeof(float),cudaMemcpyDeviceToDevice,stream));cp.p[c]=candFlat[c].p;}
+        PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
+        Buf<float> E_all(scratchPool,size_t(B)*7*N);
+        score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,nullptr,E_all.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm_f);
+        Buf<unsigned char> dInnerF(scratchPool,N);std::vector<unsigned char> imF(N,0);for(int j:inner)imF[j]=1;
+        ck(cudaMemcpyAsync(dInnerF.p,imF.data(),N,cudaMemcpyHostToDevice,stream));
+        VecPtrs vpF{};for(int k=0;k<16;++k)vpF.p[k]=v[k].p;
+        IntList16 tlF{};for(int b=0;b<B;++b)tlF.k[b]=targets[b];
+        box_select<<<blocks(size_t(B)*N),256,0,stream>>>(cp,vpF,tlF,B,N,E_all.p,dInnerF.p,-2*std::log(.001),nullptr,1);
+        refined+=B;
+    }
 }
 
 #include "t2_box_fit_impl.cuh"
@@ -293,7 +406,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
                 Buf<float> full(scratchPool,size_t(2)*h*w),native(scratchPool,size_t(2)*chromaH*chromaW);
                 resize_flow<<<blocks(2*h*w),256,0,stream>>>(dense[i].p,full.p,h/4,w/4,h,w,0,float(w)/(w/4),float(h)/(h/4));
                 resize_flow<<<blocks(2*chromaH*chromaW),256,0,stream>>>(full.p,native.p,h,w,chromaH,chromaW,0,1.f/sx,1.f/sy);
-                tile_vectors<<<blocks(2 * chromaTiles),256,0,stream>>>(native.p,vectors.p,chromaH,chromaW,chromaH,chromaW,oy,ox,chromaNx,chromaTiles);
+                tile_vectors<<<blocks(chromaTiles),256,0,stream>>>(native.p,vectors.p,chromaH,chromaW,chromaH,chromaW,oy,ox,chromaNx,chromaTiles);
             }
         }
 
@@ -312,7 +425,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
     s1(res);if(mode=="full"){s1(longRes);for(int p=0;p<3;++p){ // Preserve long-main coarse-band selection before coarse replacement.
         int H=res[p].h,W=res[p].w,hp=H+64,wp=W+64;Image delta(scratchPool,H,W);ck(cudaMemcpyAsync(delta.b.p,longRes[p].b.p,H*W*sizeof(float),cudaMemcpyDeviceToDevice,stream));subtract<<<blocks(H*W),256,0,stream>>>(delta.b.p,res[p].b.p,H*W);Buf<float2> spec(scratchPool,size_t(hp)*wp);pad_complex<<<blocks(hp*wp),256,0,stream>>>(delta.b.p,spec.p,H,W,hp,wp,32,32);fft(spec,hp,wp,false);spectral_gain<<<blocks(hp*wp),256,0,stream>>>(spec.p,hp,wp,p?sx:1,p?sy:1,0);fft(spec,hp,wp,true);crop_add<<<blocks(H*W),256,0,stream>>>(res[p].b.p,spec.p,H,W,hp,wp,32,32);
     }}
-    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(2*ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
+    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
 }
 Engine::Engine(int w,int h,int sx,int sy,const std::string& mode,Model model,double strength):p(new Impl(w,h,sx,sy,mode,std::move(model),strength)){if(!std::isfinite(strength)||strength<0)throw std::runtime_error("MCWiener strength must be finite and nonnegative (lab c)");if(w<68||h<68||w%4||h%4)throw std::runtime_error("T2 requires dimensions >=68 and divisible by four");if(mode!="plain"&&mode!="box"&&mode!="full")throw std::runtime_error("T2 unknown mode");}
 Engine::~Engine()=default;
