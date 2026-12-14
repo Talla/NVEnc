@@ -29,6 +29,7 @@ struct MeasureConfig {
     int psd_every = 5;
     double probe_seconds = 3.0;
     double probe_tol = 0.002;
+    double probe_noise_tol = 0.05;
     int probe_margin = 2;
     double fit_fraction = 0.55;
     double fps = 25.0;

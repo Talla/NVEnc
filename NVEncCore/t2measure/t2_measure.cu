@@ -27,6 +27,8 @@ constexpr int kTileBatch = 2048;
 constexpr int kMinBinCount = 2000;
 constexpr int kCorrCrop = 768;
 constexpr int kCorrPad = 32;
+constexpr int kMaxCorrLag = 24;
+constexpr double kCorrMinThr = 0.01;
 
 constexpr int kMinFitFrames = 20;
 constexpr int kMinValFrames = 15;
@@ -181,6 +183,23 @@ __global__ void y_full_sum_kernel(PlaneView v, double* out_sum) {
     }
     double bsum = block_reduce_sum_f64(s);
     if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
+}
+
+__global__ void y_pair_diff_sq_kernel(
+    PlaneView v, const uint8_t* prev_packed, double m_cur, double m_prev, double* out_sum_sq) {
+    double s = 0.0;
+    const int n = v.width * v.height;
+    const double inv_max = 1.0 / double((1u << v.bits) - 1u);
+    const uint16_t* prev_u16 = reinterpret_cast<const uint16_t*>(prev_packed);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const double cur = read_norm(v, i / v.width, i % v.width);
+        const unsigned pcode = (v.bytes == 1) ? static_cast<unsigned>(prev_packed[i]) : static_cast<unsigned>(prev_u16[i]);
+        const double prev = double(pcode) * inv_max;
+        const double d = (cur - m_cur) - (prev - m_prev);
+        s += d * d;
+    }
+    double bsum = block_reduce_sum_f64(s);
+    if (threadIdx.x == 0) atomicAdd(out_sum_sq, bsum);
 }
 
 __global__ void pack_plane_u8_kernel(PlaneView v, uint8_t* out) {
@@ -412,6 +431,44 @@ __global__ void sum_f64_array_kernel(const double* a, int n, double* out_sum) {
     if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
 }
 
+__global__ void sum_f64_crop_kernel(const double* a, int w, int y0, int x0, int ch, int cw, double* out_sum) {
+    double s = 0.0;
+    const size_t c_npix = size_t(ch) * cw;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < c_npix; i += size_t(gridDim.x) * blockDim.x) {
+        const int y = int(i / cw);
+        const int x = int(i % cw);
+        s += a[size_t(y0 + y) * w + (x0 + x)];
+    }
+    double bsum = block_reduce_sum_f64(s);
+    if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
+}
+
+__global__ void full_band_lag_kernel(
+    PlaneView v, double m_t, int y0, int x0, int ch, int cw,
+    int win_t, int active_lags, float* corr_ring, double* out_diff_sq) {
+    const size_t c_npix = size_t(ch) * cw;
+    const int slot_cur = win_t % (kMaxCorrLag + 1);
+    double local_lag[kMaxCorrLag];
+    for (int k = 0; k < active_lags; ++k) local_lag[k] = 0.0;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < c_npix; i += size_t(gridDim.x) * blockDim.x) {
+        const int y = int(i / cw);
+        const int x = int(i % cw);
+        const float cur_f32 = static_cast<float>(read_norm(v, y0 + y, x0 + x) - m_t);
+        const double cur = static_cast<double>(cur_f32);
+        corr_ring[size_t(slot_cur) * c_npix + i] = cur_f32;
+        for (int k = 0; k < active_lags; ++k) {
+            const int slot_prev = (win_t - (k + 1)) % (kMaxCorrLag + 1);
+            const double prev = static_cast<double>(corr_ring[size_t(slot_prev) * c_npix + i]);
+            const double d = cur - prev;
+            local_lag[k] += d * d;
+        }
+    }
+    for (int k = 0; k < active_lags; ++k) {
+        const double bsum = block_reduce_sum_f64(local_lag[k]);
+        if (threadIdx.x == 0) atomicAdd(&out_diff_sq[k], bsum);
+    }
+}
+
 __global__ void nlf_bin_kernel(
     const double* mean_u_y, double mean_m_y, const double* M2_p, const uint8_t* central_p,
     int h_y, int w_y, int h_p, int w_p, int sx, int sy, int n_frames,
@@ -506,21 +563,52 @@ int grid_blocks(size_t n, int cap = 512) {
     return std::max(1, std::min(b, cap));
 }
 
-int settled_skip(const std::vector<double>& means, double tol, int margin) {
+struct SettleResult {
+    int total = 0;
+    int by_mean = 0;
+    int by_noise = 0;
+};
+
+double median_vec(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return (v.size() % 2 == 1)
+        ? v[v.size() / 2]
+        : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+}
+
+SettleResult settled_skip(const std::vector<double>& means, const std::vector<double>& pair_rms,
+                          double tol_mean, double tol_noise, int margin) {
+    SettleResult r;
     const int k = int(means.size());
-    if (k < 8) return 0;
-    std::vector<double> tail(means.begin() + k / 2, means.end());
-    std::sort(tail.begin(), tail.end());
-    const double ref = (tail.size() % 2 == 1)
-        ? tail[tail.size() / 2]
-        : 0.5 * (tail[tail.size() / 2 - 1] + tail[tail.size() / 2]);
-    if (ref <= 0.0) return 0;
-    int last_off = -1;
-    for (int i = 0; i < k; ++i) {
-        if (std::abs(means[i] - ref) > tol * ref) last_off = i;
+    if (k >= 8) {
+        const double ref = median_vec(std::vector<double>(means.begin() + k / 2, means.end()));
+        if (ref > 0.0) {
+            int last_off = -1;
+            for (int i = 0; i < k; ++i) {
+                if (std::abs(means[i] - ref) > tol_mean * ref) last_off = i;
+            }
+            if (last_off >= 0 && last_off < k / 2) {
+                r.by_mean = last_off + 1 + margin;
+            }
+        }
     }
-    if (last_off < 0 || last_off >= k / 2) return 0;
-    return last_off + 1 + margin;
+    const int kp = int(pair_rms.size());
+    if (kp >= 8) {
+        const double ref_n = median_vec(std::vector<double>(pair_rms.begin() + kp / 2, pair_rms.end()));
+        if (ref_n > 0.0) {
+            int last_off = -1;
+            for (int i = 0; i < kp; ++i) {
+                if (std::abs(pair_rms[i] - ref_n) > tol_noise * ref_n) last_off = i;
+            }
+            if (last_off >= 0 && last_off < kp / 2) {
+                // pair_rms[i] compares frames (i, i + 1), so frame i + 2 is the first settled index.
+                r.by_noise = last_off + 2 + margin;
+            }
+        }
+    }
+    r.total = std::max(r.by_mean, r.by_noise);
+    return r;
 }
 
 double soft_lowpass(double f, double edge, double width_oct = 0.5) {
@@ -617,6 +705,8 @@ struct PlaneGeo {
     DevBuf<double> hf_tf, h_pad, h_mean, h_M2;
     DevBuf<float> h_prev;
     DevBuf<cufftDoubleComplex> h_spec;
+    DevBuf<float> corr_ring;
+    DevBuf<double> corr_diff_acc;
     cufftHandle plan_hf_fwd = 0, plan_hf_inv = 0;
     cufftHandle plan_nps_batch = 0, plan_nps_rem = 0;
     int nps_rem = 0;
@@ -709,6 +799,8 @@ struct PlaneGeo {
         h_prev.alloc(size_t(ch) * cw);
         h_mean.alloc(size_t(ch) * cw);
         h_M2.alloc(size_t(ch) * cw);
+        corr_ring.alloc(size_t(kMaxCorrLag + 1) * ch * cw);
+        corr_diff_acc.alloc(kMaxCorrLag);
         fk(cufftPlan2d(&plan_hf_fwd, hp, wp, CUFFT_D2Z));
         fk(cufftPlan2d(&plan_hf_inv, hp, wp, CUFFT_Z2D));
     }
@@ -725,6 +817,8 @@ struct PlaneGeo {
         h_prev.zero(c_npix, stream);
         h_mean.zero(c_npix, stream);
         h_M2.zero(c_npix, stream);
+        corr_ring.zero(size_t(kMaxCorrLag + 1) * c_npix, stream);
+        corr_diff_acc.zero(kMaxCorrLag, stream);
     }
 };
 
@@ -759,10 +853,14 @@ struct Measurer::Impl {
     int probe_max = 0;
     bool probe_done = false;
     std::vector<double> probe_means;
+    std::vector<double> probe_pair_rms;
+    DevBuf<uint8_t> probe_prev_y;
     std::vector<BufferedFrame> probe_buf;
 
     // Schedule after probe
     int skipped = 0;
+    int skipped_by_mean = 0;
+    int skipped_by_noise = 0;
     int usable = 0;
     int fit_n = 0;
     int val_start = 0;
@@ -803,7 +901,7 @@ struct Measurer::Impl {
             frame_bytes_compact += plane_bytes_compact[p];
         }
         const size_t max_host_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-        const int want_probe = (cfg.probe_seconds > 0.0) ? int(std::llround(cfg.probe_seconds * fps)) : 0;
+        const int want_probe = (cfg.probe_seconds > 0.0) ? int(std::llrint(cfg.probe_seconds * fps)) : 0;
         const int cap_by_mem = int(std::max<size_t>(1, max_host_bytes / std::max<size_t>(1, frame_bytes_compact)));
         probe_max = std::min(want_probe, cap_by_mem);
         if (cfg.expected_frames > 0 && cfg.expected_frames < probe_max) {
@@ -862,7 +960,7 @@ struct Measurer::Impl {
     }
 
     void compute_schedule(int64_t total_avail, bool at_eos) {
-        const int max_usable = std::max(1, int(std::llround(cfg.max_seconds * fps)));
+        const int max_usable = std::max(1, int(std::llrint(cfg.max_seconds * fps)));
         if (total_avail > 0) {
             usable = int(std::min<int64_t>(max_usable, std::max<int64_t>(0, total_avail - skipped)));
         } else if (at_eos) {
@@ -870,7 +968,7 @@ struct Measurer::Impl {
         } else {
             usable = max_usable;
         }
-        const int min_frames = std::max(kMinFitFrames, int(std::llround(cfg.min_seconds * fps)));
+        const int min_frames = std::max(kMinFitFrames, int(std::llrint(cfg.min_seconds * fps)));
         if (at_eos || total_avail > 0) {
             if (usable < min_frames) {
                 std::ostringstream oss;
@@ -880,8 +978,8 @@ struct Measurer::Impl {
                 throw std::runtime_error(oss.str());
             }
         }
-        fit_n = int(std::llround(cfg.fit_fraction * usable));
-        const int gap_n = std::max(2, int(std::llround(0.2 * fps)));
+        fit_n = int(std::llrint(cfg.fit_fraction * usable));
+        const int gap_n = std::max(2, int(std::llrint(0.2 * fps)));
         val_start = fit_n + gap_n;
         val_n = usable - val_start;
         if (fit_n < kMinFitFrames && (at_eos || total_avail > 0)) {
@@ -935,8 +1033,14 @@ struct Measurer::Impl {
                 }
             }
 
-            // HF lag-1 crop
+            // Full-band lag differences for carry-over variance correction
             auto& g = geo[p];
+            const int active_lags = std::min(win_t, kMaxCorrLag);
+            full_band_lag_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
+                fv.plane[p], m_t, g.y0, g.x0, g.ch, g.cw,
+                win_t, active_lags, g.corr_ring.ptr, g.corr_diff_acc.ptr);
+
+            // HF lag-1 crop
             fk(cufftSetStream(g.plan_hf_fwd, stream));
             fk(cufftSetStream(g.plan_hf_inv, stream));
             crop_reflect_pad_kernel<<<grid_blocks(size_t(g.hp) * g.wp), 256, 0, stream>>>(
@@ -970,8 +1074,50 @@ struct Measurer::Impl {
         res.frames = n;
         double mean_m[3] = { mean_m_acc[0] / n, mean_m_acc[1] / n, mean_m_acc[2] / n };
 
+        double var_scale_y = 1.0;
         for (int p = 0; p < 3; ++p) {
             auto& g = geo[p];
+            // Full-band carry-over correction for temporal-mean residual: E[s^2] = sigma^2 * (N - c_N) / (N - 1)
+            scalar_d.zero(1, stream);
+            sum_f64_crop_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
+                g.M2_u.ptr, g.w, g.y0, g.x0, g.ch, g.cw, scalar_d.ptr);
+            const double crop_m2_sum = scalar_d.get(1, stream)[0];
+            const size_t c_npix = size_t(g.ch) * g.cw;
+            const double res2_full = crop_m2_sum / (double(n) * double(c_npix));
+            const int max_lag = std::min(kMaxCorrLag, n / 2);
+            double c_n_full = 1.0;
+            if (max_lag >= 1 && res2_full > 0.0) {
+                auto diff_acc = g.corr_diff_acc.get(kMaxCorrLag, stream);
+                std::vector<double> vk_full(max_lag);
+                for (int k = 0; k < max_lag; ++k) {
+                    vk_full[k] = (diff_acc[k] * 0.5) / (double(std::max(n - (k + 1), 1)) * double(c_npix));
+                }
+                double sig2_full = res2_full * double(n) / double(std::max(n - 1, 1));
+                for (int it = 0; it < 16; ++it) {
+                    if (sig2_full <= 0.0) break;
+                    std::vector<double> rhos_full(max_lag);
+                    for (int k = 0; k < max_lag; ++k) {
+                        rhos_full[k] = 1.0 - vk_full[k] / sig2_full;
+                    }
+                    int l_eff = 0;
+                    for (int k = 0; k < max_lag; ++k) {
+                        const double thr = std::max(kCorrMinThr, 4.0 / std::sqrt(double(std::max(1, n - (k + 1))) * double(c_npix)));
+                        if (std::abs(rhos_full[k]) < thr) break;
+                        l_eff = k + 1;
+                    }
+                    double s_rho = 0.0;
+                    for (int k = 0; k < l_eff; ++k) {
+                        s_rho += (1.0 - double(k + 1) / double(n)) * rhos_full[k];
+                    }
+                    c_n_full = 1.0 + 2.0 * s_rho;
+                    sig2_full = res2_full / std::max(1.0 - c_n_full / double(n), 0.1);
+                }
+            }
+            const double denom_n = std::max(double(n) - c_n_full, 0.1 * double(n));
+            const double var_scale = double(std::max(n - 1, 1)) / denom_n;
+            const double nps_scale = double(n) / denom_n;
+            if (p == 0) var_scale_y = var_scale;
+
             nlf_sum_dev.zero(kLevelBins, stream);
             nlf_cnt_dev.zero(kLevelBins, stream);
             scalar_d.zero(2, stream);
@@ -982,10 +1128,11 @@ struct Measurer::Impl {
                 geo[0].h, geo[0].w, g.h, g.w, p ? sx : 1, p ? sy : 1, n,
                 nlf_sum_dev.ptr, nlf_cnt_dev.ptr, scalar_d.ptr + 0, scalar_u64.ptr + 0);
             res.nlf_sum[p] = nlf_sum_dev.get(kLevelBins, stream);
+            for (double& s : res.nlf_sum[p]) s *= var_scale;
             res.nlf_cnt[p] = nlf_cnt_dev.get(kLevelBins, stream);
             auto cvar = scalar_d.get(1, stream);
             auto ccnt = scalar_u64.get(1, stream);
-            res.sigma_central[p] = (ccnt[0] > 0) ? (std::sqrt(cvar[0] / double(ccnt[0])) * 255.0) : 0.0;
+            res.sigma_central[p] = (ccnt[0] > 0) ? (std::sqrt((cvar[0] / double(ccnt[0])) * var_scale) * 255.0) : 0.0;
 
             // NPS
             res.nps[p].assign(kPsdTile * kPsdTile, 0.0);
@@ -1018,7 +1165,7 @@ struct Measurer::Impl {
                     for (int sx_i = 0; sx_i < kPsdTile; ++sx_i) {
                         const int src_y = (sy_i + 16) % kPsdTile;
                         const int src_x = (sx_i + 16) % kPsdTile;
-                        res.nps[p][sy_i * kPsdTile + sx_i] = full[src_y * kPsdTile + src_x];
+                        res.nps[p][sy_i * kPsdTile + sx_i] = full[src_y * kPsdTile + src_x] * nps_scale;
                     }
                 }
             }
@@ -1068,12 +1215,13 @@ struct Measurer::Impl {
             return 0.5 * (double(a) + double(v[k]));
         };
         res.level_median = median_f32(lv_vec);
-        const double p50 = median_f32(sig_vec);
+        const double sqrt_scale_y = std::sqrt(var_scale_y);
+        const double p50 = median_f32(sig_vec) * sqrt_scale_y;
         double p99 = p50;
         if (!sig_vec.empty()) {
             const size_t idx99 = std::min(sig_vec.size() - 1, size_t(std::floor(0.99 * double(sig_vec.size() - 1))));
             std::nth_element(sig_vec.begin(), sig_vec.begin() + idx99, sig_vec.end());
-            p99 = double(sig_vec[idx99]);
+            p99 = double(sig_vec[idx99]) * sqrt_scale_y;
         }
 
         double m_sum = 0.0, m_min = std::numeric_limits<double>::infinity(), m_max = -std::numeric_limits<double>::infinity();
@@ -1149,9 +1297,19 @@ struct Measurer::Impl {
         ensure_init(stream);
         const int64_t t = total_received++;
         if (!probe_done) {
+            const size_t y_npix = size_t(geo[0].h) * geo[0].w;
             scalar_d.zero(1, stream);
-            y_full_sum_kernel<<<grid_blocks(size_t(geo[0].h) * geo[0].w), 256, 0, stream>>>(fv.plane[0], scalar_d.ptr);
-            const double m_y = scalar_d.get(1, stream)[0] / double(size_t(geo[0].h) * geo[0].w);
+            y_full_sum_kernel<<<grid_blocks(y_npix), 256, 0, stream>>>(fv.plane[0], scalar_d.ptr);
+            const double m_y = scalar_d.get(1, stream)[0] / double(y_npix);
+            if (!probe_means.empty()) {
+                scalar_d.zero(1, stream);
+                y_pair_diff_sq_kernel<<<grid_blocks(y_npix), 256, 0, stream>>>(
+                    fv.plane[0], probe_prev_y.ptr, m_y, probe_means.back(), scalar_d.ptr);
+                const double sum_sq = scalar_d.get(1, stream)[0];
+                probe_pair_rms.push_back(std::sqrt(sum_sq / double(y_npix)));
+            } else {
+                probe_prev_y.alloc(plane_bytes_compact[0]);
+            }
             probe_means.push_back(m_y);
 
             size_t off = 0;
@@ -1166,6 +1324,7 @@ struct Measurer::Impl {
                 }
                 off += plane_bytes_compact[p];
             }
+            ck(cudaMemcpyAsync(probe_prev_y.ptr, stage_dev.ptr, plane_bytes_compact[0], cudaMemcpyDeviceToDevice, stream));
             BufferedFrame bf;
             bf.bytes.resize(frame_bytes_compact);
             ck(cudaMemcpyAsync(bf.bytes.data(), stage_dev.ptr, frame_bytes_compact, cudaMemcpyDeviceToHost, stream));
@@ -1173,8 +1332,12 @@ struct Measurer::Impl {
             probe_buf.push_back(std::move(bf));
 
             if (int(probe_means.size()) >= probe_max) {
-                skipped = settled_skip(probe_means, cfg.probe_tol, cfg.probe_margin);
+                auto sr = settled_skip(probe_means, probe_pair_rms, cfg.probe_tol, cfg.probe_noise_tol, cfg.probe_margin);
+                skipped = sr.total;
+                skipped_by_mean = sr.by_mean;
+                skipped_by_noise = sr.by_noise;
                 probe_done = true;
+                probe_prev_y.reset();
                 compute_schedule(cfg.expected_frames, false);
                 replay_probe(stream);
             }
@@ -1190,8 +1353,12 @@ struct Measurer::Impl {
         ensure_init(stream);
 
         if (!probe_done) {
-            skipped = settled_skip(probe_means, cfg.probe_tol, cfg.probe_margin);
+            auto sr = settled_skip(probe_means, probe_pair_rms, cfg.probe_tol, cfg.probe_noise_tol, cfg.probe_margin);
+            skipped = sr.total;
+            skipped_by_mean = sr.by_mean;
+            skipped_by_noise = sr.by_noise;
             probe_done = true;
+            probe_prev_y.reset();
             compute_schedule(total_received, true);
             replay_probe(stream);
         } else {
@@ -1213,7 +1380,10 @@ struct Measurer::Impl {
 
         std::vector<std::string> errors, warnings;
         if (skipped > 0) {
-            warnings.push_back("start transient: first " + std::to_string(skipped) + " frames skipped (brightness not settled)");
+            const char* reason = (skipped_by_mean > 0 && skipped_by_noise > 0)
+                ? "brightness and noise not settled"
+                : (skipped_by_noise > 0 ? "noise not settled" : "brightness not settled");
+            warnings.push_back("start transient: first " + std::to_string(skipped) + " frames skipped (" + reason + ")");
         }
         if (!has_val) {
             warnings.push_back("validation window too short (< " + std::to_string(kMinValFrames) + " frames); repeatability skipped");
@@ -1565,9 +1735,6 @@ nlohmann::json combine_measurements(
             }
             const double mean_rho = rcnt ? round4(rsum / double(rcnt)) : 0.0;
             tc_j[kPlaneNames[p]] = {
-                {"all", {0.0}},
-                {"LF", {0.0}},
-                {"MF", {0.0}},
                 {"HF", {mean_rho}},
             };
         }

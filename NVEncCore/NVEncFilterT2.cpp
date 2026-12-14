@@ -29,7 +29,19 @@ native_t2::Model loadModel(const VppT2& prm) {
         int n=0;
         for(const auto& ord:psdOrder){const auto& a=psds.at(ord.second).at(names[p]);int sz=(int)a.size();if(sz<2)throw std::runtime_error("T2 PSD too small");if(n==0)n=sz;else if(sz!=n)throw std::runtime_error("T2 PSD size mismatch across levels");std::vector<double> mat;mat.reserve(size_t(n)*n);double sum=0;for(const auto& row:a){if((int)row.size()!=n)throw std::runtime_error("T2 PSD must be square");for(const auto& v:row){double x=v.get<double>();if(!std::isfinite(x)||x<0)throw std::runtime_error("T2 invalid PSD energy");mat.push_back(x);sum+=x;}}if(sum<=0)throw std::runtime_error("T2 zero PSD energy");m.psdLevels.push_back(ord.first);m.psdByLevel.push_back(std::move(mat));}
         m.psdSize=n;m.psd=m.psdByLevel[m.psdByLevel.size()/2]; // Keep middle level in psd for compatibility; D1 uses psdByLevel.
-        for(const char* band:{"all","LF","MF","HF"}){const auto& corr=e.at("temporal_corr").at(names[p]).at(band);if(!corr.is_array()||corr.empty())throw std::runtime_error("T2 temporal correlation missing");double x=corr.at(0).get<double>();if(!std::isfinite(x)||x< -1||x>1)throw std::runtime_error("T2 invalid temporal correlation");if(std::string(band)=="HF")m.rho=std::max(0.,std::min(.95,x));}
+        const auto& tc_p = e.at("temporal_corr").at(names[p]);
+        for (const char* band : {"all", "LF", "MF", "HF"}) {
+            const bool required = (std::string(band) == "HF");
+            if (!tc_p.contains(band)) {
+                if (required) throw std::runtime_error("T2 temporal correlation missing");
+                continue;
+            }
+            const auto& corr = tc_p.at(band);
+            if (!corr.is_array() || corr.empty()) throw std::runtime_error("T2 temporal correlation missing");
+            double x = corr.at(0).get<double>();
+            if (!std::isfinite(x) || x < -1 || x > 1) throw std::runtime_error("T2 invalid temporal correlation");
+            if (required) m.rho = std::max(0., std::min(.95, x));
+        }
     }return model;
 }
 std::pair<int,int> sampling(RGY_CSP csp){auto c=RGY_CSP_CHROMA_FORMAT[csp];if(c==RGY_CHROMAFMT_YUV420)return {2,2};if(c==RGY_CHROMAFMT_YUV422)return {2,1};if(c==RGY_CHROMAFMT_YUV444)return {1,1};throw std::runtime_error("T2 supports YUV420/422/444 only");}
