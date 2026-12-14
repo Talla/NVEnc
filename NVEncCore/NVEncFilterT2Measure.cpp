@@ -107,6 +107,13 @@ RGY_ERR NVEncFilterT2Measure::init(shared_ptr<NVEncFilterParam> param, shared_pt
         std::filesystem::path src_p(tchar_to_string(prm->inputFilename));
         cfg.source_path = src_p.string();
         cfg.source_name = src_p.filename().string();
+        cfg.camera = tchar_to_string(prm->t2Measure.camera);
+        cfg.make = tchar_to_string(prm->t2Measure.make);
+        cfg.model = tchar_to_string(prm->t2Measure.model);
+        cfg.detected_make = prm->detectedMake;
+        cfg.detected_make_tag = prm->detectedMakeTag;
+        cfg.detected_model = prm->detectedModel;
+        cfg.detected_model_tag = prm->detectedModelTag;
 
         m_measurer.reset(new t2_measure::Measurer(
             prm->frameIn.width, prm->frameIn.height, ss.first, ss.second, m_bits, chroma, cfg));

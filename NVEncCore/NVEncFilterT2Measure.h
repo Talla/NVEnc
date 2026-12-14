@@ -10,6 +10,10 @@ public:
     int64_t expectedFrames = 0;
     CspColorRange colorRange = RGY_COLORRANGE_UNSPECIFIED;
     tstring inputFilename;
+    std::string detectedMake;
+    std::string detectedMakeTag;
+    std::string detectedModel;
+    std::string detectedModelTag;
     tstring print() const override { return t2Measure.print(); }
 };
 

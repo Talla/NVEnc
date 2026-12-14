@@ -4542,6 +4542,52 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         param->fps = m_encFps;
         param->colorRange = vuiInfo.colorrange;
         param->inputFilename = inputParam->common.inputFilename;
+#if ENABLE_AVSW_READER
+        if (auto pAVCodecReader = std::dynamic_pointer_cast<RGYInputAvcodec>(m_pFileReader)) {
+            if (const auto *fmtCtx = pAVCodecReader->GetInputFormatContext()) {
+                auto find_tag = [&](const std::vector<const char*>& keys, std::string& val_out, std::string& tag_out) {
+                    auto trim_str = [](const char* s) -> std::string {
+                        if (!s) return "";
+                        std::string v(s);
+                        size_t b = 0; while (b < v.size() && (v[b] == ' ' || v[b] == '\t' || v[b] == '\r' || v[b] == '\n')) ++b;
+                        size_t e = v.size(); while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t' || v[e - 1] == '\r' || v[e - 1] == '\n')) --e;
+                        return v.substr(b, e - b);
+                    };
+                    auto check_dict = [&](const AVDictionary* dict, const std::string& prefix) -> bool {
+                        if (!dict) return false;
+                        for (const char* k : keys) {
+                            if (const auto *ent = av_dict_get(dict, k, nullptr, 0)) {
+                                std::string v = trim_str(ent->value);
+                                if (!v.empty()) {
+                                    val_out = v;
+                                    tag_out = prefix + ":" + (ent->key ? ent->key : k);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    if (check_dict(fmtCtx->metadata, "format")) return;
+                    if (const auto *vst = pAVCodecReader->GetInputVideoStream()) {
+                        if (check_dict(vst->metadata, "stream" + std::to_string(vst->index))) return;
+                    }
+                    for (unsigned s = 0; s < fmtCtx->nb_streams; ++s) {
+                        if (fmtCtx->streams[s] && check_dict(fmtCtx->streams[s]->metadata, "stream" + std::to_string(s))) return;
+                    }
+                };
+                const std::vector<const char*> makeKeys = {
+                    "com.apple.quicktime.make", "com.apple.proapps.manufacturer", "\xc2\xa9mak",
+                    "make", "manufacturer", "camera_make", "device_make"
+                };
+                const std::vector<const char*> modelKeys = {
+                    "com.apple.quicktime.model", "com.apple.proapps.modelname", "\xc2\xa9mod",
+                    "model", "modelname", "camera_model", "device_model"
+                };
+                find_tag(makeKeys, param->detectedMake, param->detectedMakeTag);
+                find_tag(modelKeys, param->detectedModel, param->detectedModelTag);
+            }
+        }
+#endif
         int64_t totalIn = m_pFileReader ? m_pFileReader->GetInputFrameInfo().frames : 0;
 #if ENABLE_AVSW_READER
         if (totalIn <= 0) {

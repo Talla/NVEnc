@@ -1404,6 +1404,28 @@ struct Measurer::Impl {
         ClipMeasurement out;
         out.file = cfg.source_name;
         out.path = cfg.source_path;
+        out.detected_make = cfg.detected_make;
+        out.detected_make_tag = cfg.detected_make_tag;
+        out.detected_model = cfg.detected_model;
+        out.detected_model_tag = cfg.detected_model_tag;
+        if (!cfg.make.empty()) {
+            out.make = cfg.make;
+            out.make_source = "user-supplied";
+        } else if (!cfg.detected_make.empty()) {
+            out.make = cfg.detected_make;
+            out.make_source = cfg.detected_make_tag;
+        }
+        if (!cfg.model.empty()) {
+            out.model = cfg.model;
+            out.model_source = "user-supplied";
+        } else if (!cfg.detected_model.empty()) {
+            out.model = cfg.detected_model;
+            out.model_source = cfg.detected_model_tag;
+        }
+        if (!cfg.camera.empty()) {
+            out.camera = cfg.camera;
+            out.camera_source = "user-supplied";
+        }
         out.width = width;
         out.height = height;
         out.bit_depth = bit_depth;
@@ -1587,10 +1609,28 @@ std::tuple<double, double, bool> spectrum_pair(
 } // namespace
 
 nlohmann::json to_json(const ClipMeasurement& m) {
+    auto opt_j = [](const std::string& s) -> nlohmann::json {
+        return s.empty() ? nlohmann::json(nullptr) : nlohmann::json(s);
+    };
     return {
         {"schema", m.schema},
         {"file", m.file},
         {"path", m.path},
+        {"camera", m.camera},
+        {"make", m.make},
+        {"model", m.model},
+        {"camera_metadata", {
+            {"make", opt_j(m.make)},
+            {"make_source", opt_j(m.make_source)},
+            {"model", opt_j(m.model)},
+            {"model_source", opt_j(m.model_source)},
+            {"camera", opt_j(m.camera)},
+            {"camera_source", opt_j(m.camera_source)},
+            {"detected_make", opt_j(m.detected_make)},
+            {"detected_make_tag", opt_j(m.detected_make_tag)},
+            {"detected_model", opt_j(m.detected_model)},
+            {"detected_model_tag", opt_j(m.detected_model_tag)},
+        }},
         {"width", m.width},
         {"height", m.height},
         {"bit_depth", m.bit_depth},
@@ -1613,6 +1653,25 @@ ClipMeasurement from_json(const nlohmann::json& j) {
     ClipMeasurement m;
     m.file = j.at("file").get<std::string>();
     m.path = j.value("path", m.file);
+    m.camera = j.value("camera", "");
+    m.make = j.value("make", "");
+    m.model = j.value("model", "");
+    if (j.contains("camera_metadata") && j.at("camera_metadata").is_object()) {
+        const auto& cm = j.at("camera_metadata");
+        auto opt_s = [&](const char* k) -> std::string {
+            return (cm.contains(k) && cm.at(k).is_string()) ? cm.at(k).get<std::string>() : std::string();
+        };
+        if (m.make.empty()) m.make = opt_s("make");
+        if (m.model.empty()) m.model = opt_s("model");
+        if (m.camera.empty()) m.camera = opt_s("camera");
+        m.make_source = opt_s("make_source");
+        m.model_source = opt_s("model_source");
+        m.camera_source = opt_s("camera_source");
+        m.detected_make = opt_s("detected_make");
+        m.detected_make_tag = opt_s("detected_make_tag");
+        m.detected_model = opt_s("detected_model");
+        m.detected_model_tag = opt_s("detected_model_tag");
+    }
     m.width = j.at("width").get<int>();
     m.height = j.at("height").get<int>();
     m.bit_depth = j.at("bit_depth").get<int>();
@@ -1901,15 +1960,70 @@ nlohmann::json combine_measurements(
         {"sigma_unit", "8-bit code value"},
     };
 
+    auto resolve_id = [&](const char* label, const std::string& override_val, auto getter) -> std::pair<std::string, std::string> {
+        std::vector<std::string> order;
+        std::vector<int> counts;
+        for (const auto& m : measurements) {
+            const std::string v = getter(m);
+            if (v.empty()) continue;
+            auto it = std::find(order.begin(), order.end(), v);
+            if (it == order.end()) {
+                order.push_back(v);
+                counts.push_back(1);
+            } else {
+                ++counts[size_t(it - order.begin())];
+            }
+        }
+        std::string chosen;
+        std::string src;
+        if (!override_val.empty()) {
+            chosen = override_val;
+            src = "user-supplied";
+        } else if (!order.empty()) {
+            size_t best_i = 0;
+            for (size_t i = 1; i < order.size(); ++i) {
+                if (counts[i] > counts[best_i]) best_i = i;
+            }
+            chosen = order[best_i];
+            src = (order.size() > 1) ? "majority" : "measured";
+        }
+        if (order.size() > 1) {
+            std::string vals_list;
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (i) vals_list += ", ";
+                vals_list += order[i];
+            }
+            const char* how = !override_val.empty() ? "user-supplied" : "majority";
+            push_warn("", std::string("clips disagree on camera ") + label + " (" + vals_list + "); using " + how + " '" + chosen + "'");
+        }
+        return { chosen, src };
+    };
+
+    auto [eff_make, make_src] = resolve_id("make", make, [](const ClipMeasurement& m) { return m.make; });
+    auto [eff_model, model_src] = resolve_id("model", model, [](const ClipMeasurement& m) { return m.model; });
+    auto [eff_camera, camera_src] = resolve_id("name", camera, [](const ClipMeasurement& m) { return m.camera; });
+    std::string derived_camera = eff_camera;
+    if (derived_camera.empty() && (!eff_make.empty() || !eff_model.empty())) {
+        if (!eff_make.empty() && !eff_model.empty()) {
+            derived_camera = (eff_model.rfind(eff_make, 0) == 0) ? eff_model : (eff_make + " " + eff_model);
+        } else {
+            derived_camera = eff_make.empty() ? eff_model : eff_make;
+        }
+    }
+
     nlohmann::json doc = existing_doc ? *existing_doc : nlohmann::json{
-        {"camera", camera.empty() ? "Unknown" : camera},
-        {"make", make},
-        {"model", model},
+        {"camera", derived_camera.empty() ? "Unknown" : derived_camera},
+        {"make", eff_make},
+        {"model", eff_model},
         {"picture_profiles", nlohmann::json::object()},
     };
-    if (!camera.empty()) doc["camera"] = camera;
-    if (!make.empty()) doc["make"] = make;
-    if (!model.empty()) doc["model"] = model;
+    if (!eff_camera.empty()) {
+        doc["camera"] = eff_camera;
+    } else if (!derived_camera.empty() && (!doc.contains("camera") || !doc["camera"].is_string() || doc["camera"].get<std::string>().empty() || doc["camera"].get<std::string>() == "Unknown")) {
+        doc["camera"] = derived_camera;
+    }
+    if (!eff_make.empty()) doc["make"] = eff_make;
+    if (!eff_model.empty()) doc["model"] = eff_model;
     if (!doc.contains("picture_profiles") || !doc["picture_profiles"].is_object()) {
         doc["picture_profiles"] = nlohmann::json::object();
     }

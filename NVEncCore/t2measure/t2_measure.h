@@ -37,6 +37,13 @@ struct MeasureConfig {
     bool is_limited_range = false;
     std::string source_name;
     std::string source_path;
+    std::string camera;
+    std::string make;
+    std::string model;
+    std::string detected_make;
+    std::string detected_make_tag;
+    std::string detected_model;
+    std::string detected_model_tag;
 };
 
 struct WindowQA {
@@ -67,6 +74,16 @@ struct ClipMeasurement {
     std::string schema = "mcwiener-clip-meas/1";
     std::string file;
     std::string path;
+    std::string camera;
+    std::string make;
+    std::string model;
+    std::string camera_source;
+    std::string make_source;
+    std::string model_source;
+    std::string detected_make;
+    std::string detected_make_tag;
+    std::string detected_model;
+    std::string detected_model_tag;
     int width = 0;
     int height = 0;
     int bit_depth = 0;

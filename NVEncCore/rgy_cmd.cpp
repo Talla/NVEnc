@@ -18223,10 +18223,14 @@ tstring gen_cmd_help_vpp() {
     str += _T("\n  [denoise] Denoise\n")
         _T("   --vpp-bseam                 Repair AX700 H.264 B-picture seams (progressive 8-bit YUV420).\n")
         _T("   --vpp-mcwiener mode=<plain|box|full>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>]\n")
-        _T("   --vpp-mcwiener measure=<out.json>[,pp=<key>,iso=<entry>,max_seconds=10,psd_every=5,probe_seconds=3]\n")
-        _T("   --vpp-mcwiener combine=<m1.json;m2.json;...|@list.txt>,profile=<path>,pp=<key>,iso=<entry>\n")
+        _T("   --vpp-mcwiener measure=<out.json>[,make=<str>,model=<str>,camera=<str>,pp=<key>,iso=<entry>,max_seconds=10,min_seconds=2,psd_every=5,probe_seconds=3,fit_fraction=0.55]\n")
+        _T("   --vpp-mcwiener combine=<m1.json;m2.json;...|@list.txt>,profile=<path>,pp=<key>,iso=<entry>[,make=<str>,model=<str>,camera=<str>]\n")
         _T("     strength: exact lab c, finite >=0, default1; larger admits more temporal support.\n")
         _T("     strength=0 is not bypass: Wiener/S1 remain; fixed variance multiplier8.\n")
+        _T("     measure= auto-detects camera make/model from container tags (com.apple.quicktime.*, com.apple.proapps.*, ©mak/©mod, make/model);\n")
+        _T("       make=/model=/camera= override detected values and are recorded as user-supplied.\n")
+        _T("     combine= inherits make/model from clip measurements (uses majority and warns on disagreement) unless overridden; pp and iso stay explicit.\n")
+        _T("     Filter (mode=) does not verify that profile camera/make/model matches input footage; any profile may be used with any clip.\n")
         _T("     MCWiener (alias --vpp-t2); extended NLF/PSD/temporal profile required; progressive 8-bit or deeper YUV; encoder depth is applied after filtering.\n");
     str += _T("\n  [denoise] Denoise\n   --vpp-fft3d [<param1>=<value>][,<param2>=<value>][...]\n     FFT-domain spatial and temporal denoising.\n    main: sigma, amount, block_size, overlap, method, sharpen, scutoff\n    params\n");
     str += strsprintf(_T("      sigma=<float> Noise level for the highest frequencies (default: %.2f, range: 0..100)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SIGMA);
