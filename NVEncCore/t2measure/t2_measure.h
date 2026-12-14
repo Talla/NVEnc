@@ -33,8 +33,9 @@ struct MeasureConfig {
     int probe_margin = 2;
     double fit_fraction = 0.55;
     double fps = 25.0;
-    int64_t expected_frames = 0; // 0 = unknown
+    int64_t expected_frames = 0; // 0 = unknown; a hint only, the frames that really arrive decide "too short"
     bool is_limited_range = false;
+    bool range_unspecified = false; // the input did not tag its range; is_limited_range was assumed (tv)
     std::string source_name;
     std::string source_path;
     std::string camera;
@@ -67,6 +68,7 @@ struct WindowResult {
     int nps_tiles[3] = { 0, 0, 0 };
     double hf_rho1[3] = { 0.0, 0.0, 0.0 };
     double sigma_central[3] = { 0.0, 0.0, 0.0 };
+    bool carry_clamped[3] = { false, false, false }; // carry-over correction hit its floor (N - c_N < 10 % of N)
     WindowQA qa;
 };
 
@@ -90,6 +92,7 @@ struct ClipMeasurement {
     std::string chroma;
     double fps = 25.0;
     std::string color_range = "unspecified";
+    std::string color_range_source = "tagged"; // "tagged" or "unspecified->tv" (untagged input assumed limited range)
     int skipped_frames = 0;
     int fit_start = 0;
     int fit_end = 0;
@@ -117,7 +120,8 @@ private:
 };
 
 nlohmann::json to_json(const ClipMeasurement& m);
-ClipMeasurement from_json(const nlohmann::json& j);
+// Throws std::runtime_error("<label>: ...") on a missing key, a wrong type, a wrong array size or a non-finite value.
+ClipMeasurement from_json(const nlohmann::json& j, const std::string& label = "clip measurement");
 
 nlohmann::json combine_measurements(
     const std::vector<ClipMeasurement>& measurements,
@@ -129,6 +133,12 @@ nlohmann::json combine_measurements(
     const std::string& model = "",
     std::vector<std::string>* out_warnings = nullptr);
 
+// Reads and parses a JSON file; errors name the file.
+nlohmann::json read_json_file(const std::string& path, const char* what);
+
+// Writes <path>.tmp in the same directory, then replaces <path> in one step (MoveFileEx REPLACE_EXISTING on Windows,
+// rename elsewhere). A failure leaves the previous file untouched. Concurrent writers to one profile are NOT supported
+// (read-modify-write of the whole file, last writer wins); run measure/combine for one profile one at a time.
 void write_json_atomic(const std::string& path, const nlohmann::json& j);
 
 int run_combine_cli(

@@ -3362,7 +3362,8 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     }
     const auto encCsp = GetEncoderCSP(inputParam);
     // computed after B-seam/T2, which may have changed inputFrame.csp
-    const bool cspConvRequired = inputFrame.csp != encCsp;
+    const bool measureNullSink = inputParam->vpp.t2Measure.enable && inputParam->vpp.t2Measure.nullSink;
+    const bool cspConvRequired = !measureNullSink && inputFrame.csp != encCsp;
     const bool useInputCspForDeint = inputParam->vpp.deintCsp == VppDeintCsp::Input && vpp_deinterlacer_filter_count_wo_vppnv(inputParam) > 0;
     const bool delayCspConvForDeint = useInputCspForDeint && cspConvRequired;
     auto filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
@@ -3471,9 +3472,12 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     }
     //最後のフィルタ (かならず一つはコピーが必要)
     {
-        const auto cropOutCsp = (inputParam->codec_rgy == RGY_CODEC_RAW || inputParam->codec_rgy == RGY_CODEC_AVCODEC) ? GetRawOutCSP(inputParam) : GetEncoderCSP(inputParam);
+        //mcwiener measure with a null sink: nobody reads the output frames, so they stay on the GPU in their own format (no csp conversion, no download)
+        const auto cropOutCsp = measureNullSink ? inputFrame.csp
+            : ((inputParam->codec_rgy == RGY_CODEC_RAW || inputParam->codec_rgy == RGY_CODEC_AVCODEC) ? GetRawOutCSP(inputParam) : GetEncoderCSP(inputParam));
         //インタレ保持の場合、またエンコーダを行わない場合は、CPU側に戻す必要がある
-        const auto outMemType = ((!ENABLE_INTERLACE_FROM_HWMEM && m_stPicStruct != NV_ENC_PIC_STRUCT_FRAME) || !m_dev->encoder()) ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU;
+        const auto outMemType = measureNullSink ? RGY_MEM_TYPE_GPU
+            : (((!ENABLE_INTERLACE_FROM_HWMEM && m_stPicStruct != NV_ENC_PIC_STRUCT_FRAME) || !m_dev->encoder()) ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU);
         // cspとmemtypeが両方一致しなかったら、まずはcspを変換
         if (inputFrame.csp != cropOutCsp && inputFrame.mem_type != outMemType) {
             unique_ptr<NVEncFilter> filterCrop(new NVEncFilterCspCrop());
@@ -4618,6 +4622,10 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
                 if (fin >= tr.start) trimmed += (fin - tr.start + 1);
             }
             expectedFrames = trimmed;
+        }
+        // The frame count of the reader does not follow --seek / --seekto: without a reliable count the measurer learns the length at EOS.
+        if (inputParam->common.seekSec > 0.0 || inputParam->common.seekToSec > 0.0) {
+            expectedFrames = 0;
         }
         param->expectedFrames = expectedFrames;
         param->frameIn = inputFrame; param->frameOut = inputFrame;

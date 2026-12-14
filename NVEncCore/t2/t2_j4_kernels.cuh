@@ -85,7 +85,7 @@ __global__ void t2_fft16_kernel(const float2 *in, float2 *out, int count, int in
 
 struct MainArgs { const float *img[16]; const long long *shift[16]; const float *frac[16]; int k; };
 
-// Same sample selection as t2_extract_c: clamp under an integer shift, mirror index otherwise.
+// Clamp under an integer shift, mirror index otherwise (scaled-strength path; see t2_gather_window_c).
 __device__ __forceinline__ void t2_gather_window(const float *img, const long long *sh, const float *win,
                                                  int tile, int tid, int h, int w, int oy, int ox, int nx, float2 *buf) {
     int y = (tile / nx) * 8 - 16 - oy + (tid >> 4);
@@ -171,18 +171,17 @@ __device__ __forceinline__ void t2_gather_window_c(const float *img, const long 
 }
 
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
-// t2_merge_multi order, write M (optional), n and the inverse-transformed real windowed tile.
-__global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, const float *win, const float *var, MainArgs a,
+// per-neighbour order, write M (optional), n and the inverse-transformed real windowed tile.
+__global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, MainArgs a,
                               float noise_factor, float inv_cnt, float cnt_f, int divide,
-                              const float2 *ws, int centered, float w00,
                               float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
-                              VarModel vm = {}) {
+                              VarModel vm) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float s_vscale, s_pt;
     __shared__ int s_j0, s_j1;
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = T2_TW[tid];
-    if (tid == 0 && !var) {
+    if (tid == 0) {
         float vs, pt; int j0, j1;
         t2_load_var_tile(vm, tile, vs, j0, j1, pt);
         s_vscale = vs; s_pt = pt; s_j0 = j0; s_j1 = j1;
@@ -192,7 +191,7 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, const 
     t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
     float2 r = buf[idx], acc = r;
     float nn = 1.0f;
-    float var_i = var ? var[i] : t2_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
+    float var_i = t2_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     float nv = noise_factor * var_i;
     for (int k = 0; k < a.k; ++k) {
         if (k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
@@ -206,17 +205,14 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, const 
         float angle = (2.0f * 3.14159265358979323846f / 16) *
                       (fx * a.frac[k][2 * tile] + fy * a.frac[k][2 * tile + 1]);
         float s, c; __sincosf(angle, &s, &c);
-        if (centered) {
-            // Exact Hann DFT basis W/W_00 is purely real and nonzero on only 9/256 bins.
-            float wb = t2_hann_basis(tid);
-            if (wb != 0.0f) {
-                float2 z0 = buf[0];
-                float bx = z0.x * wb, by = z0.y * wb;
-                float ex = z.x - bx, ey = z.y - by;
-                z = make_float2(ex * c - ey * s + bx, ex * s + ey * c + by);
-            } else {
-                z = make_float2(z.x * c - z.y * s, z.x * s + z.y * c);
-            }
+        // Centred alignment: anchor the Hann-shaped brightness, ramp the detail only.
+        // Exact Hann DFT basis W/W_00 is purely real and nonzero on only 9/256 bins.
+        float wb = t2_hann_basis(tid);
+        if (wb != 0.0f) {
+            float2 z0 = buf[0];
+            float bx = z0.x * wb, by = z0.y * wb;
+            float ex = z.x - bx, ey = z.y - by;
+            z = make_float2(ex * c - ey * s + bx, ex * s + ey * c + by);
         } else {
             z = make_float2(z.x * c - z.y * s, z.x * s + z.y * c);
         }
@@ -229,9 +225,9 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, const 
     float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
                       : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
     if (M) M[i] = m;
-    // When using fused VarModel (var == nullptr), store cleanup leftover variance (0.625*var_i)/nn directly in n[i]
-    // so t2_main_wiener skips all VarModel/D1 lookups and division.
-    n[i] = var ? nn : ((0.625f * var_i) / nn);
+    // Store the cleanup leftover variance (0.625*var_i)/nn directly in n[i] so t2_main_wiener
+    // skips all VarModel/D1 lookups and the division.
+    n[i] = (0.625f * var_i) / nn;
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
     buf[idx] = m;
     __syncthreads();
@@ -239,15 +235,14 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, const 
     out[i] = buf[idx].x;
 }
 
-// Kernel B: re-tile the pilot, FFT, apply the centered Wiener of t2_wiener_centered, inverse FFT.
+// Kernel B: re-tile the pilot, FFT, apply the centred Wiener, inverse FFT.
 // Optional affine background (coarse Y): reads merged spatial tile from `out` (written by t2_main_merge)
 // and pilot spatial tile before FFT, eliminating any extra IFFT.
-__global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const float *var, const float *n, const float2 *basis,
-                               const float *pilot, const float *win, float *out,
+__global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const float *n,
+                               const float *pilot, float *out,
                                int h, int w, int oy, int ox, int nx,
                                const float2 *aff_sx = nullptr, const float2 *aff_sy = nullptr,
-                               float aff_cx = 8.0f, float aff_cy = 8.0f, float aff_inv_norm = 0.0f,
-                               VarModel vm = {}) {
+                               float aff_cx = 8.0f, float aff_cy = 8.0f, float aff_inv_norm = 0.0f) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float red[4][8];
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
@@ -329,8 +324,8 @@ __global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const 
         bool touches_dc = ((fy <= 1 || fy == 15) && (fx <= 1 || fx == 15));
         power = psum * (touches_dc ? (1.0f / 8.0f) : (1.0f / 9.0f));
     }
-    // Cleanup strength 5: when var == nullptr, n[i] already holds (0.625 * var_i) / nn from t2_main_merge.
-    float cvar = var ? ((0.625f * var[i]) / n[i]) : n[i];
+    // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from t2_main_merge.
+    float cvar = n[i];
     float g = power / fmaxf(power + cvar, 1e-30f);
     float2 m = M[i];
     float ex = m.x - bgx, ey = m.y - bgy;
@@ -359,41 +354,3 @@ __global__ void t2_fold_real(const float *tiles, float *out, int h, int w, int o
     }
     out[i] = value;
 }
-
-EXPORT int dl_t2_fft16(const float2 *in, float2 *out, int count, int inverse, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    t2_fft16_kernel<<<count, 256, 0, (cudaStream_t)stream>>>(in, out, count, inverse);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_t2_main_merge(const float *ref, const float *win, const float *var, const MainArgs *args,
-                            float noise_factor, float inv_cnt, float cnt_f, int divide,
-                            const float2 *ws, int centered, float w00, float2 *M, float *n, float *out,
-                            int tiles, int h, int w, int oy, int ox, int nx, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    t2_main_merge<<<tiles, 256, 0, (cudaStream_t)stream>>>(ref, win, var, *args, noise_factor, inv_cnt, cnt_f,
-                                                           divide, ws, centered, w00, M, n, out, h, w, oy, ox, nx);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_t2_main_wiener(const float2 *M, const float *var, const float *n, const float2 *basis,
-                             const float *pilot, const float *win, float *out, int tiles,
-                             int h, int w, int oy, int ox, int nx, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    t2_main_wiener<<<tiles, 256, 0, (cudaStream_t)stream>>>(M, var, n, basis, pilot, win, out, h, w, oy, ox, nx);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_t2_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx,
-                           int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    t2_fold_real<<<(h * w + 255) / 256, 256, 0, (cudaStream_t)stream>>>(tiles, out, h, w, oy, ox, nx);
-    return (int)cudaGetLastError();
-}
-
-// Additive capability marker: old DLLs must retain the scalar-host fallback.
-EXPORT int dl_t2_main_device_dc() { return 1; }

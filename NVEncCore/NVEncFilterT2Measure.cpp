@@ -1,60 +1,17 @@
 #include "NVEncFilterT2Measure.h"
+#include "NVEncFilterT2View.h"
 #include "convert_csp.h"
 #include "rgy_util.h"
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <utility>
 
 namespace {
 
-std::pair<int, int> sampling_of(RGY_CSP csp, std::string& chroma_str) {
-    auto c = RGY_CSP_CHROMA_FORMAT[csp];
-    if (c == RGY_CHROMAFMT_YUV420) { chroma_str = "420"; return { 2, 2 }; }
-    if (c == RGY_CHROMAFMT_YUV422) { chroma_str = "422"; return { 2, 1 }; }
-    if (c == RGY_CHROMAFMT_YUV444) { chroma_str = "444"; return { 1, 1 }; }
-    throw std::runtime_error("mcwiener measure supports YUV420/422/444 only");
-}
-
-bool is_semi(RGY_CSP c) {
-    return c == RGY_CSP_NV12 || c == RGY_CSP_P010 || c == RGY_CSP_NV16 || c == RGY_CSP_P210;
-}
-
-int nominal_bits(const RGYFrameInfo& frame) {
-    int cspBits = RGY_CSP_BIT_DEPTH[frame.csp];
-    if (cspBits == 16 && frame.bitdepth >= 9 && frame.bitdepth < 16) return frame.bitdepth;
-    return cspBits;
-}
-
-t2_measure::FrameView make_view(const RGYFrameInfo& frame, int bits) {
-    t2_measure::FrameView out{};
-    std::string dummy;
-    auto ss = sampling_of(frame.csp, dummy);
-    const bool sp = is_semi(frame.csp);
-    const int cspBits = RGY_CSP_BIT_DEPTH[frame.csp];
-    const int bytes = cspBits > 8 ? 2 : 1;
-    const int shift = (bytes == 2 && cspBits == 16) ? (16 - bits) : 0;
-    for (int p = 0; p < 3; ++p) {
-        auto plane = getPlane(&frame, (RGY_PLANE)p);
-        void* ptr = plane.ptr[0];
-        size_t pitch = plane.pitch[0];
-        if (sp && p) {
-            auto uv = getPlane(&frame, RGY_PLANE_U);
-            ptr = (void*)((char*)uv.ptr[0] + (p == 2 ? bytes : 0));
-            pitch = uv.pitch[0];
-        }
-        out.plane[p] = {
-            ptr,
-            pitch,
-            frame.width / (p ? ss.first : 1),
-            frame.height / (p ? ss.second : 1),
-            bytes,
-            shift,
-            bits,
-            (sp && p) ? 2 : 1
-        };
-    }
-    return out;
+const char *chroma_name(const std::pair<int, int>& ss) {
+    if (ss.first == 2 && ss.second == 2) return "420";
+    if (ss.first == 2 && ss.second == 1) return "422";
+    return "444";
 }
 
 } // namespace
@@ -91,9 +48,9 @@ RGY_ERR NVEncFilterT2Measure::init(shared_ptr<NVEncFilterParam> param, shared_pt
         if (prm->frameIn.csp != prm->frameOut.csp) {
             throw std::runtime_error("mcwiener measure must preserve input pixel format");
         }
-        std::string chroma;
-        auto ss = sampling_of(prm->frameIn.csp, chroma);
-        m_bits = nominal_bits(prm->frameIn);
+        const auto ss = t2_view::sampling(prm->frameIn.csp);
+        const std::string chroma = chroma_name(ss);
+        m_bits = t2_view::nominal_bits(prm->frameIn);
 
         t2_measure::MeasureConfig cfg;
         cfg.max_seconds = prm->t2Measure.maxSeconds;
@@ -101,9 +58,19 @@ RGY_ERR NVEncFilterT2Measure::init(shared_ptr<NVEncFilterParam> param, shared_pt
         cfg.psd_every = prm->t2Measure.psdEvery;
         cfg.probe_seconds = prm->t2Measure.probeSeconds;
         cfg.fit_fraction = prm->t2Measure.fitFraction;
-        cfg.fps = (prm->fps.is_valid() && prm->fps.d() > 0) ? (double(prm->fps.n()) / double(prm->fps.d())) : 25.0;
+        if (prm->fps.is_valid() && prm->fps.d() > 0) {
+            cfg.fps = double(prm->fps.n()) / double(prm->fps.d());
+        } else {
+            cfg.fps = 25.0;
+            AddMessage(RGY_LOG_WARN, _T("mcwiener measure: the input frame rate is unknown, assuming 25 fps for max_seconds, min_seconds and probe_seconds.\n"));
+        }
         cfg.expected_frames = prm->expectedFrames;
-        cfg.is_limited_range = (prm->colorRange == RGY_COLORRANGE_LIMITED);
+        // An untagged range is read as limited (the video default), not as full range.
+        cfg.range_unspecified = (prm->colorRange == RGY_COLORRANGE_UNSPECIFIED);
+        cfg.is_limited_range = (prm->colorRange != RGY_COLORRANGE_FULL);
+        if (cfg.range_unspecified) {
+            AddMessage(RGY_LOG_WARN, _T("mcwiener measure: the colour range of the input is not tagged, assuming limited range (tv).\n"));
+        }
         std::filesystem::path src_p(tchar_to_string(prm->inputFilename));
         cfg.source_path = src_p.string();
         cfg.source_name = src_p.filename().string();
@@ -139,7 +106,7 @@ RGY_ERR NVEncFilterT2Measure::run_filter(const RGYFrameInfo* input, RGYFrameInfo
             if (cmpFrameInfoCspResolution(input, &prm->frameIn) || interlaced(*input)) {
                 throw std::runtime_error("mcwiener measure input format changed or became interlaced");
             }
-            m_measurer->ingest(make_view(*input, m_bits), stream);
+            m_measurer->ingest(t2_view::make_frame_view<t2_measure::FrameView>(*input, m_bits), stream);
             // NVEncFilter::filter already assigned output[0] = input, *count = 1 via bOutOverwrite.
             return RGY_ERR_NONE;
         }
@@ -148,19 +115,15 @@ RGY_ERR NVEncFilterT2Measure::run_filter(const RGYFrameInfo* input, RGYFrameInfo
         if (!m_finalized) {
             m_finalized = true;
             auto meas = m_measurer->finalize(stream);
-            for (const auto& w : meas.warnings) {
-                AddMessage(RGY_LOG_WARN, _T("mcwiener measure: %s\n"), char_to_tstring(w).c_str());
-            }
             const std::string out_path = tchar_to_string(prm->t2Measure.output);
             if (!prm->t2Measure.pp.empty() && !prm->t2Measure.iso.empty()) {
                 nlohmann::json existing;
                 bool has_existing = false;
                 if (std::filesystem::exists(std::filesystem::path(out_path))) {
-                    std::ifstream f(std::filesystem::path(out_path), std::ios::binary);
-                    if (!f) throw std::runtime_error("cannot open existing profile: " + out_path);
-                    f >> existing;
+                    existing = t2_measure::read_json_file(out_path, "existing profile");
                     has_existing = true;
                 }
+                // combine returns the clip warnings (prefixed with the clip name) together with its own: log them once.
                 std::vector<std::string> comb_warnings;
                 auto doc = t2_measure::combine_measurements(
                     { meas },
@@ -172,14 +135,15 @@ RGY_ERR NVEncFilterT2Measure::run_filter(const RGYFrameInfo* input, RGYFrameInfo
                     tchar_to_string(prm->t2Measure.model),
                     &comb_warnings);
                 for (const auto& w : comb_warnings) {
-                    if (std::find(meas.warnings.begin(), meas.warnings.end(), w) == meas.warnings.end()) {
-                        AddMessage(RGY_LOG_WARN, _T("mcwiener combine: %s\n"), char_to_tstring(w).c_str());
-                    }
+                    AddMessage(RGY_LOG_WARN, _T("mcwiener measure: %s\n"), char_to_tstring(w).c_str());
                 }
                 t2_measure::write_json_atomic(out_path, doc);
                 AddMessage(RGY_LOG_INFO, _T("mcwiener measure: wrote profile entry %s / %s to %s\n"),
                            prm->t2Measure.pp.c_str(), prm->t2Measure.iso.c_str(), prm->t2Measure.output.c_str());
             } else {
+                for (const auto& w : meas.warnings) {
+                    AddMessage(RGY_LOG_WARN, _T("mcwiener measure: %s\n"), char_to_tstring(w).c_str());
+                }
                 t2_measure::write_json_atomic(out_path, t2_measure::to_json(meas));
                 AddMessage(RGY_LOG_INFO, _T("mcwiener measure: wrote clip measurement (%d fit frames, %d val frames, skipped %d) to %s\n"),
                            meas.fit_end - meas.fit_start,

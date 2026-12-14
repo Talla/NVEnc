@@ -1,5 +1,5 @@
 // Native T2 engine. Image buffers are FP32 normalized code values; fit boundaries are FP64.
-// used_by: NVEncFilterT2.cpp, tests/t2_native_test.cu
+// used_by: NVEncFilterT2.cpp, tests/t2_native_test.cpp
 // rules: one caller-owned CUDA stream; immutable owned history; no global mutable state.
 #pragma once
 #include <cuda_runtime.h>
@@ -8,10 +8,10 @@
 #include <vector>
 namespace native_t2 {
 struct PlaneModel {
-    std::vector<double> levels, sigma, psd;
+    std::vector<double> levels, sigma;
     int psdSize = 0;
-    std::vector<double> psdLevels;
-    std::vector<std::vector<double>> psdByLevel;
+    std::vector<double> psdLevels;                    // brightness level of each measured PSD, ascending
+    std::vector<std::vector<double>> psdByLevel;      // psdSize x psdSize, fftshifted, normalised to mean 1
     double rho = 0;
 };
 struct Model { PlaneModel planes[3]; };

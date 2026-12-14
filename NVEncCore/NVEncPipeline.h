@@ -3903,6 +3903,14 @@ public:
                 if (inputFrame.width != expectedFrame.width || inputFrame.height != expectedFrame.height) {
                     PrintMes(RGY_LOG_DEBUG, _T("resolution change detected in CUDA filter input: %dx%d -> %dx%d.\n"),
                         expectedFrame.width, expectedFrame.height, inputFrame.width, inputFrame.height);
+                    //解像度変更をまたげないフィルタ(例: 入力全体で1回の測定を行うmcwiener measure)があれば、drainで測定を確定させる前にエラーにする。
+                    for (const auto& vppFilter : m_vpFilters) {
+                        if (!vppFilter->supportsResolutionChange()) {
+                            PrintMes(RGY_LOG_ERROR, _T("Filter \"%s\" does not support a resolution change in the input (%dx%d -> %dx%d).\n"),
+                                vppFilter->name().c_str(), expectedFrame.width, expectedFrame.height, inputFrame.width, inputFrame.height);
+                            return RGY_ERR_UNSUPPORTED;
+                        }
+                    }
                     //チェーンを組み替える前に、フィルタ内部に溜まっている旧解像度のフレームをすべて吐き出させる。
                     //nullフレームを渡すのがdrain要求で、RGY_ERR_MORE_DATAが返るまで繰り返す(=これ以上出るものがない)。
                     //ここで得られた出力はm_outQeueueに積まれ、組み替え後のフレームより先に下流へ流れる。

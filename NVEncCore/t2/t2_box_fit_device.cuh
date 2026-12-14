@@ -1,7 +1,7 @@
 // Device-side box-mode fit preparation (perf/mcwiener-box-device-fit, 2026-11-23).
 // Included inside namespace native_t2 after Buf/Image. Replaces the host Huber global translation
 // (same definition: lower median (n-1)/2, MAD scale max(1e-4,1.4826*MAD), weights min(1,1.345*s/max(|r|,1e-12)),
-// 21 reweighting iterations, weighted mean summed sequentially in tile order, den starts at 1e-9).
+// 21 reweighting iterations and a denominator offset of 1e-9; sums use a fixed warp reduction).
 struct VecPtrs { const float* p[16]; };
 __global__ void huber_gather(VecPtrs vp,const int* sel,int S,double* y){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
@@ -68,11 +68,10 @@ __global__ void box_inner_tex(const double* tex,int nx,int N,int h,int w,int oy,
     const double nan=__longlong_as_double(0x7ff8000000000000LL);
     inner_tex[j]=ok?tex[j]:nan;
 }
-__global__ void box_select_sel(const double* tex,const unsigned char* inner,const double* tm_ptr,int N,unsigned char* selMask,int* selIdx,int* selCount){
+__global__ void box_select_sel(const double* tex,const unsigned char* inner,const double* tm_ptr,int N,unsigned char* selMask){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;
     unsigned char ok=(inner[j]&&tex[j]>=*tm_ptr)?1:0;
     selMask[j]=ok;
-    if(ok){int pos=atomicAdd(selCount,1);selIdx[pos]=j;}
 }
 static Buf<double> huber_translations_device_gpu(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const int* dsel,int S){
     VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
@@ -185,12 +184,12 @@ __global__ void __launch_bounds__(256) tile_texture_fused(const float* in,const 
         if(tid==0)texture_out[tile]=double(v);
     }
 }
-__global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,const float* var,float* E,int h,int w,int oy,int ox,int nx,int N,int exact,VarModel vm={}){
+__global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,float* E,int h,int w,int oy,int ox,int nx,int N,int exact,VarModel vm){
     __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8],ex[256];
     __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
     const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
     if(tid<15)tw[tid]=T2_TW[tid];
-    if(tid==0&&!var){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
+    if(tid==0){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
     const int fx0=tid&15,fy0=tid>>4;const int fx=fx0>=8?fx0-16:fx0,fy=fy0>=8?fy0-16:fy0;
     const float wtid=win[tid];
     const int ty=tile/nx*8-16-oy+(tid>>4),tx=tile%nx*8-16-ox+(tid&15);
@@ -200,7 +199,7 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
         float mean=score_block_sum(val*wtid,red,ex,exact);
         b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);s0=b[idx];__syncthreads();
     }
-    const float var_i=var?var[tile*256+tid]:t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt);
+    const float var_i=t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt);
     const float vden=2*fmaxf(var_i/8.f,1e-12f);
     for(int bb=0;bb<B;++bb){
         int has_z=0,last_rx=0,last_ry=0;

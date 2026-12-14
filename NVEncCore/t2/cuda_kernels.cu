@@ -45,32 +45,6 @@ __device__ void spline_weights(float t, float *w) {
     w[3] = t3 / 6;
 }
 
-__global__ void spline_sample(const float *coeff, const float *flow, float *out,
-                              int n, int ch, int h, int w) {
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-    int pixels = h * w;
-    if (index >= n * ch * pixels) return;
-    int batch = index / (ch * pixels);
-    int xy = index % pixels, y = xy / w, x = xy % w;
-    float fx = x + flow[batch * 2 * pixels + xy];
-    float fy = y + flow[batch * 2 * pixels + pixels + xy];
-    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-    float wx[4], wy[4], value = 0;
-    spline_weights(fx - x0, wx);
-    spline_weights(fy - y0, wy);
-    int base = index - xy;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int sy = min(max(y0 + j - 1, 0), h - 1);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int sx = min(max(x0 + i - 1, 0), w - 1);
-            value += wy[j] * wx[i] * coeff[base + sy * w + sx];
-        }
-    }
-    out[index] = value;
-}
-
 EXPORT int dl_sad(const float *a, const float *b, const float *init, float *out,
                   int h, int w, int block, int radius, int device, void *stream) {
     cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
@@ -82,16 +56,6 @@ EXPORT int dl_sad(const float *a, const float *b, const float *init, float *out,
     int by = h / block, bx = w / block, nc = (2 * radius + 1) * (2 * radius + 1);
     sad_costs<<<dim3(bx, by, nc), threads, threads * sizeof(float), (cudaStream_t)stream>>>
         (a, b, init, out, h, w, block, radius, by, bx);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_spline(const float *coeff, const float *flow, float *out,
-                     int n, int ch, int h, int w, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    int count = n * ch * h * w;
-    spline_sample<<<(count + 255) / 256, 256, 0, (cudaStream_t)stream>>>
-        (coeff, flow, out, n, ch, h, w);
     return (int)cudaGetLastError();
 }
 
@@ -119,52 +83,9 @@ EXPORT int dl_blur(const float *in, float *tmp, float *out, const float *k,
     return (int)cudaGetLastError();
 }
 
-__global__ void lk_products(const float *a, const float *b, float *out, int h, int w) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x, count = h * w;
-    if (idx >= count) return;
-    int y = idx / w, x = idx % w;
-    int xm = y * w + max(x - 1, 0), xp = y * w + min(x + 1, w - 1);
-    int ym = max(y - 1, 0) * w + x, yp = min(y + 1, h - 1) * w + x;
-    float gx = 0.25f * ((a[xp] - a[xm]) + (b[xp] - b[xm]));
-    float gy = 0.25f * ((a[yp] - a[ym]) + (b[yp] - b[ym]));
-    float residual = b[idx] - a[idx];
-    out[idx] = gx * gx;
-    out[count + idx] = gy * gy;
-    out[2 * count + idx] = gx * gy;
-    out[3 * count + idx] = gx * residual;
-    out[4 * count + idx] = gy * residual;
-}
-
-__global__ void lk_update(const float *stats, const float *flow, float *out,
-                          int count, float lam) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    float xx = stats[i] + lam, yy = stats[count + i] + lam, xy = stats[2 * count + i];
-    float bx = stats[3 * count + i], by = stats[4 * count + i], det = xx * yy - xy * xy;
-    float du = -(yy * bx - xy * by) / det, dv = -(xx * by - xy * bx) / det;
-    out[i] = flow[i] + fminf(fmaxf(du, -1.0f), 1.0f);
-    out[count + i] = flow[count + i] + fminf(fmaxf(dv, -1.0f), 1.0f);
-}
-
-EXPORT int dl_lk_products(const float *a, const float *b, float *out,
-                          int h, int w, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    lk_products<<<(h * w + 255) / 256, 256, 0, (cudaStream_t)stream>>>(a, b, out, h, w);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_lk_update(const float *stats, const float *flow, float *out,
-                        int h, int w, float lam, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    lk_update<<<(h * w + 255) / 256, 256, 0, (cudaStream_t)stream>>>(stats, flow, out, h * w, lam);
-    return (int)cudaGetLastError();
-}
-
 // ======================================================================================
 // fused_motion exports (opt-in, bit-identical to the unfused chains: same expressions and
-// summation order, built with --fmad=false). Additive ABI; the kernels above are unchanged.
+// summation order, built with --fmad=false).
 // ======================================================================================
 
 // SAD, one warp per (8x8 block, candidate). The original block-wide reduction of 64 values
@@ -280,7 +201,7 @@ __device__ float spline_pix(const float *coeff, const float *flow, int x, int y,
     return value;
 }
 
-// warp the target (spline) with a 1-px halo in shared memory and form the five LK products; = spline_sample + lk_products.
+// warp the target (spline) with a 1-px halo in shared memory and form the five LK products.
 __global__ void lk_sp_products(const float *coeff, const float *flow, const float *a, float *out, int h, int w) {
     __shared__ float wbs[(LK_TY + 2) * (LK_TX + 2)];
     int x0 = blockIdx.x * LK_TX, y0 = blockIdx.y * LK_TY, tid = threadIdx.y * LK_TX + threadIdx.x;
@@ -309,7 +230,7 @@ __global__ void lk_sp_products(const float *coeff, const float *flow, const floa
 }
 
 // separable blur (horizontal then vertical, replicate borders, taps in the order of blur_axis) of 5 statistic planes
-// and the 2x2 solve of lk_update; = blur_axis x2 + lk_update.
+// and the 2x2 solve of lk_update.
 __global__ void lk_blur_solve(const float *stats, const float *flow, const float *kern, float *out, int h, int w, int r, float lam) {
     extern __shared__ float tmp[];   // 5 x (16 + 2r) x 32
     const int TY = 16, TX = 32;

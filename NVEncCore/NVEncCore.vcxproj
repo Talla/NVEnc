@@ -2153,10 +2153,12 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
     <ClInclude Include="NVEncFilterDenoiseFFT3D.cuh" />
     <ClInclude Include="NVEncFilterDenoiseFFT3D.h" />
     <ClInclude Include="NVEncFilterT2.h" />
+    <ClInclude Include="NVEncFilterT2View.h" />
     <ClInclude Include="NVEncFilterT2Measure.h" />
     <ClInclude Include="NVEncFilterBSeam.h" />
     <ClInclude Include="bseam\bseam_kernels.h" />
     <ClInclude Include="t2\t2_native.h" />
+    <ClInclude Include="t2\t2_model_loader.h" />
     <ClInclude Include="t2measure\t2_measure.h" />
     <ClInclude Include="NVEncFilterSMDegrain.h" />
     <ClInclude Include="NVEncFilterSMDegrain.cuh" />

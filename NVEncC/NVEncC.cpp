@@ -638,6 +638,31 @@ int _tmain(int argc, TCHAR **argv) {
         return 0;
     }
     if (encPrm.vpp.t2Measure.enable) {
+        // A measurement must see the camera noise: no denoise filter may run in the same session (the measurer is the first
+        // filter, so later denoisers would only waste time on frames that nobody reads).
+        const std::vector<std::pair<bool, const TCHAR *>> denoisers = {
+            { encPrm.vpp.bseam.enable,            _T("--vpp-bseam") },
+            { encPrm.vpp.knn.enable,              _T("--vpp-knn") },
+            { encPrm.vpp.nlmeans.enable,          _T("--vpp-nlmeans") },
+            { encPrm.vpp.pmd.enable,              _T("--vpp-pmd") },
+            { encPrm.vpp.hqdn3d.enable,           _T("--vpp-hqdn3d") },
+            { encPrm.vpp.dct.enable,              _T("--vpp-dct") },
+            { encPrm.vpp.bm3d.enable,             _T("--vpp-bm3d") },
+            { encPrm.vppnv.gaussMaskSize > 0,      _T("--vpp-gauss") },
+            { encPrm.vpp.smooth.enable,           _T("--vpp-smooth") },
+            { encPrm.vpp.msmooth.enable,          _T("--vpp-msmooth") },
+            { encPrm.vpp.fft3d.enable,            _T("--vpp-fft3d") },
+            { encPrm.vpp.convolution3d.enable,    _T("--vpp-convolution3d") },
+            { encPrm.vpp.smdegrain.enable,        _T("--vpp-smdegrain") },
+            { encPrm.vpp.degrain.enable,          _T("--vpp-degrain") },
+            { encPrm.vppnv.nvvfxDenoise.enable,   _T("--vpp-nvvfx-denoise") },
+        };
+        for (const auto& d : denoisers) {
+            if (d.first) {
+                _ftprintf(stderr, _T("--vpp-mcwiener measure= cannot be used together with %s.\n"), d.second);
+                return 1;
+            }
+        }
         const auto outLower = tolowercase(encPrm.common.outputFilename);
         if (outLower.empty() || outLower == _T("nul") || outLower == _T("/dev/null")) {
 #if defined(_WIN32) || defined(_WIN64)

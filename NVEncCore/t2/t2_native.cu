@@ -6,6 +6,8 @@
 // agent: codex-gpt-6 | 2026-11-23 | Reuse CUDA scratch buffers and share chroma motion maps.
 #include "t2_native.h"
 #include <cufft.h>
+#include <cub/device/device_select.cuh>
+#include <thrust/iterator/counting_iterator.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,8 +20,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <cub/block/block_radix_sort.cuh>
-#include <cub/block/block_reduce.cuh>
 // These sources are verbatim copies of the validated lab launchers. See PROVENANCE.md.
 #include "cuda_kernels.cu"
 // Compile-only SM75 integer reduction compatibility. Production Engine still
@@ -138,7 +138,6 @@ constexpr double PI=3.14159265358979323846;
 static double low(double f){double lo=std::pow(2.,-.25)/12.,hi=std::pow(2.,.25)/12.;return f<=lo?1.:f>=hi?0.:.5+.5*std::cos(PI*(std::log2(f)-std::log2(lo))/.5);}
 static double freq(int i,int n){return double(i<(n+1)/2?i:i-n)/n;}
 static double median(std::vector<double> v){v.erase(std::remove_if(v.begin(),v.end(),[](double x){return !std::isfinite(x);}),v.end());if(v.empty())return NAN;size_t k=(v.size()-1)/2;std::nth_element(v.begin(),v.begin()+k,v.end());return v[k];}
-static double sigma(const PlaneModel& m,double x){if(x<=m.levels.front())return m.sigma.front();if(x>=m.levels.back())return m.sigma.back();auto j=std::upper_bound(m.levels.begin(),m.levels.end(),x)-m.levels.begin();double t=(x-m.levels[j-1])/(m.levels[j]-m.levels[j-1]);return m.sigma[j-1]+t*(m.sigma[j]-m.sigma[j-1]);}
 
 __global__ void read_plane(PlaneView v,float *out){int i=blockIdx.x*256+threadIdx.x;if(i>=v.width*v.height)return;const char* row=(const char*)v.ptr+(i/v.width)*v.pitch;int x=(i%v.width)*v.step;unsigned code=v.bytes==1?((const unsigned char*)row)[x]:((const unsigned short*)row)[x];out[i]=float(code>>v.shift)/float((1u<<v.bits)-1);}
 __global__ void write_plane(PlaneView v,const float *in){int i=blockIdx.x*256+threadIdx.x;if(i>=v.width*v.height)return;char* row=(char*)v.ptr+(i/v.width)*v.pitch;int x=(i%v.width)*v.step;float val=fminf(1.f,fmaxf(0.f,in[i]));unsigned code=(unsigned)nearbyintf(val*float((1u<<v.bits)-1));if(v.bytes==1)((unsigned char*)row)[x]=(unsigned char)code;else ((unsigned short*)row)[x]=(unsigned short)(code<<v.shift);}
@@ -174,7 +173,7 @@ __global__ void max_nonneg_reduce(const float* in,int n,unsigned int* out_bits){
 __global__ void divide_by_max_bits(float* p,int n,const unsigned int* max_bits){
     int i=blockIdx.x*256+threadIdx.x;if(i<n){float den=fmaxf(1e-12f,__uint_as_float(*max_bits));p[i]/=den;}
 }
-__global__ void sum_f64_reduce(const float* in,int n,double* out_sum){
+__global__ void sum_f64_reduce(const float* in,int n,double* partials){
     __shared__ double sm[8];
     double s=0.0;
     for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256)s+=double(in[i]);
@@ -187,11 +186,13 @@ __global__ void sum_f64_reduce(const float* in,int n,double* out_sum){
         double v=threadIdx.x<8?sm[threadIdx.x]:0.0;
         #pragma unroll
         for(int off=4;off>0;off>>=1)v+=__shfl_down_sync(0xffffffffu,v,off);
-        if(threadIdx.x==0)atomicAdd(out_sum,v);
+        if(threadIdx.x==0)partials[blockIdx.x]=v;
     }
 }
-__global__ void s1_params_from_sum(const double* sum_ptr,int n,const float* xp,const float* fp,int len,float* eps_out,float* thr_out){
-    double x=(*sum_ptr)/double(n);
+__global__ void s1_params_from_sum(const double* partials,int count,int n,const float* xp,const float* fp,int len,float* eps_out,float* thr_out){
+    double sum=0.0;
+    for(int block=0;block<count;++block)sum+=partials[block];
+    double x=sum/double(n);
     double v=double(fp[0]);
     if(x>=double(xp[len-1]))v=double(fp[len-1]);
     else if(x>double(xp[0])){int j=1;while(j<len&&double(xp[j])<x)++j;double t=(x-double(xp[j-1]))/(double(xp[j])-double(xp[j-1]));v=double(fp[j-1])+t*(double(fp[j])-double(fp[j-1]));}
@@ -199,7 +200,6 @@ __global__ void s1_params_from_sum(const double* sum_ptr,int n,const float* xp,c
     *eps_out=sig*sig;
     *thr_out=3.f*sig;
 }
-__global__ void coarse_variance(const float* var,float* out,int n,float rho){int i=blockIdx.x*256+threadIdx.x;if(i<n)out[i]=(2.f*var[i])*(1.f-rho);}
 __global__ void tile_vectors(const float* flow,float* out,int h,int w,int H,int W,int oy,int ox,int nx,int count){
     int tile=blockIdx.x*256+threadIdx.x;
     if(tile>=count)return;
@@ -255,7 +255,7 @@ struct Engine::Impl {
     int h,w,sx,sy,device; std::string mode; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
-    Buf<float> win; Buf<float2> ws,basis,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
+    Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
@@ -284,15 +284,14 @@ struct Engine::Impl {
 
 void Engine::Impl::constants(){
     if(win.p)return;
-    std::vector<float> window(256);std::vector<float2> spectrum(256),b(256);
+    std::vector<float> window(256);std::vector<float2> spectrum(256);
     for(int y=0;y<16;++y)for(int x=0;x<16;++x)window[y*16+x]=float((.5-.5*std::cos(2*PI*y/16))*(.5-.5*std::cos(2*PI*x/16)));
-    for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> z=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i)z+=double(window[j*16+i])*std::polar(1.,-2*PI*(double(y*j+x*i)/16));spectrum[y*16+x]=make_float2(float(z.real()),float(z.imag()));b[y*16+x]=make_float2(float(z.real()/64),float(z.imag()/64));}
-    win.put(scratchPool,window,stream);ws.put(scratchPool,spectrum,stream);basis.put(scratchPool,b,stream);
+    for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> z=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i)z+=double(window[j*16+i])*std::polar(1.,-2*PI*(double(y*j+x*i)/16));spectrum[y*16+x]=make_float2(float(z.real()),float(z.imag()));}
+    win.put(scratchPool,window,stream);ws.put(scratchPool,spectrum,stream);
     {double wsum=0,cx=0,cy=0,nxn=0;for(int y=0;y<16;++y)for(int x=0;x<16;++x){double wv=window[y*16+x];wsum+=wv;cx+=wv*x;cy+=wv*y;}cx/=wsum;cy/=wsum;for(int y=0;y<16;++y)for(int x=0;x<16;++x)nxn+=double(window[y*16+x])*(x-cx)*(x-cx);affCx=float(cx);affCy=float(cy);affInvNorm=float(1./nxn);std::vector<float2> sxv(256),syv(256);for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> zx=0.,zy=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i){auto ph=std::polar(1.,-2*PI*(double(y*j+x*i)/16));double wv=window[j*16+i];zx+=wv*(i-cx)*ph;zy+=wv*(j-cy)*ph;}sxv[y*16+x]=make_float2(float(zx.real()),float(zx.imag()));syv[y*16+x]=make_float2(float(zy.real()),float(zy.imag()));}affSx.put(scratchPool,sxv,stream);affSy.put(scratchPool,syv,stream);}
     for(int p=0;p<3;++p){auto& m=model.planes[p];std::vector<float> a(m.levels.begin(),m.levels.end()),s(m.sigma.begin(),m.sigma.end());xp[p].put(scratchPool,a,stream);fp[p].put(scratchPool,s,stream);int n=m.psdSize;
         std::vector<const std::vector<double>*> mats;std::vector<float> plv;
-        if(!m.psdByLevel.empty()){for(size_t j=0;j<m.psdByLevel.size();++j){mats.push_back(&m.psdByLevel[j]);plv.push_back(float(m.psdLevels[j]));}}
-        else {mats.push_back(&m.psd);plv.push_back(0.5f);}
+        for(size_t j=0;j<m.psdByLevel.size();++j){mats.push_back(&m.psdByLevel[j]);plv.push_back(float(m.psdLevels[j]));}
         int J=int(mats.size());psdLv[p].put(scratchPool,plv,stream);
         std::vector<float> shapeAll(size_t(J)*256),coarseAll(size_t(J)*256);
         // D2: integrated 16x16 resampling weights W (16 x n), computed once per plane.
@@ -336,15 +335,16 @@ Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Imag
     int nx=(ref.w+16+ox)/8+1,ny=(ref.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),count(scratchPool,size_t(N)*256),tiles(scratchPool,size_t(N)*256);Buf<float2> M(scratchPool,size_t(N)*256);
     means<<<blocks(N),256,0,stream>>>(level.b.p,lvl.p,level.h,level.w,oy,ox,nx,N);
     VarModel vm{lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p};
-    MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));if(strength==1.0){t2_main_merge<<<N,256,0,stream>>>(ref.b.p,win.p,nullptr,args,noiseFactor,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,2,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}else{native_t2_main_merge_scaled<<<N,256,0,stream>>>(ref.b.p,win.p,nullptr,args,noiseFactor,strength,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,2,64,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);t2_main_wiener<<<N,256,0,stream>>>(M.p,nullptr,count.p,basis.p,pilot.b.p,win.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm,vm);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
+    MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));if(strength==1.0){t2_main_merge<<<N,256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}else{native_t2_main_merge_scaled<<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);t2_main_wiener<<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);t2_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
 
 void Engine::Impl::s1(std::array<Image,3>& res){
     int H=res[1].h,W=res[1].w;Image g(scratchPool,H,W);pool<<<blocks(H*W),256,0,stream>>>(res[0].b.p,g.b.p,res[0].h,res[0].w,H,W);
-    Buf<double> sum_dev(scratchPool,1);ck(cudaMemsetAsync(sum_dev.p,0,sizeof(double),stream));
-    int nb=std::min(blocks(H*W),512);sum_f64_reduce<<<nb,256,0,stream>>>(g.b.p,H*W,sum_dev.p);
+    const int nb=std::min(blocks(H*W),512);
+    Buf<double> partials(scratchPool,nb);
+    sum_f64_reduce<<<nb,256,0,stream>>>(g.b.p,H*W,partials.p);
     Buf<float> e(scratchPool,1),t(scratchPool,1);Image a(scratchPool,H,W),b(scratchPool,H,W);
-    for(int p=1;p<3;++p){s1_params_from_sum<<<1,1,0,stream>>>(sum_dev.p,H*W,xp[p].p,fp[p].p,int(xp[p].n),e.p,t.p);Image out(scratchPool,H,W);ck((cudaError_t)dl_s1_guided(g.b.p,res[p].b.p,e.p,t.p,a.b.p,b.b.p,out.b.p,H,W,device,stream));res[p]=std::move(out);}
+    for(int p=1;p<3;++p){s1_params_from_sum<<<1,1,0,stream>>>(partials.p,nb,H*W,xp[p].p,fp[p].p,int(xp[p].n),e.p,t.p);Image out(scratchPool,H,W);ck((cudaError_t)dl_s1_guided(g.b.p,res[p].b.p,e.p,t.p,a.b.p,b.b.p,out.b.p,H,W,device,stream));res[p]=std::move(out);}
 }
 
 void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox){
@@ -375,7 +375,7 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
         for(int c=0;c<6;++c){candFlat[c].size(scratchPool,size_t(B)*2*N);for(int b=0;b<B;++b)ck(cudaMemcpyAsync(candFlat[c].p+size_t(b)*2*N,candidates[c][b].p,size_t(2)*N*sizeof(float),cudaMemcpyDeviceToDevice,stream));cp.p[c]=candFlat[c].p;}
         PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
         Buf<float> E_all(scratchPool,size_t(B)*7*N);
-        score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,nullptr,E_all.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm_f);
+        score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,E_all.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm_f);
         Buf<unsigned char> dInnerF(scratchPool,N);std::vector<unsigned char> imF(N,0);for(int j:inner)imF[j]=1;
         ck(cudaMemcpyAsync(dInnerF.p,imF.data(),N,cudaMemcpyHostToDevice,stream));
         VecPtrs vpF{};for(int k=0;k<16;++k)vpF.p[k]=v[k].p;

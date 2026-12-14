@@ -1,4 +1,13 @@
 #include "t2_measure.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <cufft.h>
 #include <algorithm>
 #include <array>
@@ -8,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <iomanip>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -27,7 +37,10 @@ constexpr int kTileBatch = 2048;
 constexpr int kMinBinCount = 2000;
 constexpr int kCorrCrop = 768;
 constexpr int kCorrPad = 32;
+constexpr const char* kPlaneNames[3] = { "Y", "Cb", "Cr" };
 constexpr int kMaxCorrLag = 24;
+constexpr int kMaxBlocks = 512;        // grid cap of grid_blocks(); one fixed-order partial per block
+constexpr double kCarryFloor = 0.1;     // smallest (N - c_N) / N accepted by the carry-over corrections
 constexpr double kCorrMinThr = 0.01;
 
 constexpr int kMinFitFrames = 20;
@@ -133,8 +146,11 @@ __device__ __forceinline__ double read_norm(const PlaneView& v, int y, int x) {
     return double(code) * inv_max;
 }
 
+// Both reductions reuse one static shared array per call site. The entry barrier keeps a slow warp that still
+// reads sm[0] of the previous call from racing with the next call's writes.
 __device__ __forceinline__ double block_reduce_sum_f64(double val) {
     __shared__ double sm[8];
+    __syncthreads();
     for (int off = 16; off > 0; off >>= 1) {
         val += __shfl_down_sync(0xffffffffu, val, off);
     }
@@ -156,6 +172,7 @@ __device__ __forceinline__ double block_reduce_sum_f64(double val) {
 
 __device__ __forceinline__ unsigned long long block_reduce_sum_u64(unsigned long long val) {
     __shared__ unsigned long long sm[8];
+    __syncthreads();
     for (int off = 16; off > 0; off >>= 1) {
         val += __shfl_down_sync(0xffffffffu, val, off);
     }
@@ -175,18 +192,27 @@ __device__ __forceinline__ unsigned long long block_reduce_sum_u64(unsigned long
     return sm[0];
 }
 
-__global__ void y_full_sum_kernel(PlaneView v, double* out_sum) {
+// Fixed-order second stage for the per-block partials: thread s sums part[s * kMaxBlocks + b] for b < nblocks in
+// block order, so every double sum is reproducible (no floating-point atomics). acc != 0 adds to out (cross-frame sums).
+__global__ void reduce_partials_kernel(const double* part, int nblocks, double* out, int acc) {
+    const double* row = part + size_t(threadIdx.x) * kMaxBlocks;
+    double s = 0.0;
+    for (int b = 0; b < nblocks; ++b) s += row[b];
+    out[threadIdx.x] = acc ? out[threadIdx.x] + s : s;
+}
+
+__global__ void y_full_sum_kernel(PlaneView v, double* part) {
     double s = 0.0;
     const int n = v.width * v.height;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         s += read_norm(v, i / v.width, i % v.width);
     }
     double bsum = block_reduce_sum_f64(s);
-    if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
+    if (threadIdx.x == 0) part[blockIdx.x] = bsum;
 }
 
 __global__ void y_pair_diff_sq_kernel(
-    PlaneView v, const uint8_t* prev_packed, double m_cur, double m_prev, double* out_sum_sq) {
+    PlaneView v, const uint8_t* prev_packed, double m_cur, double m_prev, double* part) {
     double s = 0.0;
     const int n = v.width * v.height;
     const double inv_max = 1.0 / double((1u << v.bits) - 1u);
@@ -199,7 +225,7 @@ __global__ void y_pair_diff_sq_kernel(
         s += d * d;
     }
     double bsum = block_reduce_sum_f64(s);
-    if (threadIdx.x == 0) atomicAdd(out_sum_sq, bsum);
+    if (threadIdx.x == 0) part[blockIdx.x] = bsum;
 }
 
 __global__ void pack_plane_u8_kernel(PlaneView v, uint8_t* out) {
@@ -219,8 +245,7 @@ __global__ void pack_plane_u16_kernel(PlaneView v, uint16_t* out) {
 __global__ void y_qa_central_sum_kernel(
     PlaneView v, const uint8_t* central_mask,
     unsigned top_code, unsigned bot_code,
-    double* out_full_sum, double* out_central_sum,
-    unsigned long long* out_clip_cnt, unsigned long long* out_crush_cnt) {
+    double* part, unsigned long long* out_clip_cnt, unsigned long long* out_crush_cnt) {
     double fs = 0.0, cs = 0.0;
     unsigned long long cc = 0, cr = 0;
     const int n = v.width * v.height;
@@ -238,14 +263,14 @@ __global__ void y_qa_central_sum_kernel(
     unsigned long long bcc = block_reduce_sum_u64(cc);
     unsigned long long bcr = block_reduce_sum_u64(cr);
     if (threadIdx.x == 0) {
-        atomicAdd(out_full_sum, bfs);
-        atomicAdd(out_central_sum, bcs);
+        part[blockIdx.x] = bfs;                 // slot 0: full-frame sum
+        part[kMaxBlocks + blockIdx.x] = bcs;    // slot 1: central sum
         atomicAdd(out_clip_cnt, bcc);
         atomicAdd(out_crush_cnt, bcr);
     }
 }
 
-__global__ void plane_central_sum_kernel(PlaneView v, const uint8_t* central_mask, double* out_central_sum) {
+__global__ void plane_central_sum_kernel(PlaneView v, const uint8_t* central_mask, double* part) {
     double cs = 0.0;
     const int n = v.width * v.height;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
@@ -254,7 +279,7 @@ __global__ void plane_central_sum_kernel(PlaneView v, const uint8_t* central_mas
         }
     }
     double bcs = block_reduce_sum_f64(cs);
-    if (threadIdx.x == 0) atomicAdd(out_central_sum, bcs);
+    if (threadIdx.x == 0) part[blockIdx.x] = bcs;
 }
 
 __global__ void welford_update_kernel(PlaneView v, double m_t, double* mean_u, double* M2_u, int n_frames) {
@@ -395,7 +420,7 @@ __global__ void apply_hf_tf_kernel(cufftDoubleComplex* spec, const double* tf, i
 
 __global__ void extract_hf_and_stats_kernel(
     const double* pad_out, int wp, int pad_y, int pad_x, int ch, int cw, double inv_area,
-    float* h_prev, double* h_mean, double* h_M2, double* out_diff_sq_sum, int t_idx) {
+    float* h_prev, double* h_mean, double* h_M2, double* part, int t_idx) {
     double diff_sum = 0.0;
     const int n = ch * cw;
     const double inv_n = 1.0 / double(t_idx + 1);
@@ -418,20 +443,20 @@ __global__ void extract_hf_and_stats_kernel(
     }
     if (t_idx > 0) {
         double bsum = block_reduce_sum_f64(diff_sum);
-        if (threadIdx.x == 0) atomicAdd(out_diff_sq_sum, bsum);
+        if (threadIdx.x == 0) part[blockIdx.x] = bsum;
     }
 }
 
-__global__ void sum_f64_array_kernel(const double* a, int n, double* out_sum) {
+__global__ void sum_f64_array_kernel(const double* a, int n, double* part) {
     double s = 0.0;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         s += a[i];
     }
     double bsum = block_reduce_sum_f64(s);
-    if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
+    if (threadIdx.x == 0) part[blockIdx.x] = bsum;
 }
 
-__global__ void sum_f64_crop_kernel(const double* a, int w, int y0, int x0, int ch, int cw, double* out_sum) {
+__global__ void sum_f64_crop_kernel(const double* a, int w, int y0, int x0, int ch, int cw, double* part) {
     double s = 0.0;
     const size_t c_npix = size_t(ch) * cw;
     for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < c_npix; i += size_t(gridDim.x) * blockDim.x) {
@@ -440,12 +465,12 @@ __global__ void sum_f64_crop_kernel(const double* a, int w, int y0, int x0, int 
         s += a[size_t(y0 + y) * w + (x0 + x)];
     }
     double bsum = block_reduce_sum_f64(s);
-    if (threadIdx.x == 0) atomicAdd(out_sum, bsum);
+    if (threadIdx.x == 0) part[blockIdx.x] = bsum;
 }
 
 __global__ void full_band_lag_kernel(
     PlaneView v, double m_t, int y0, int x0, int ch, int cw,
-    int win_t, int active_lags, float* corr_ring, double* out_diff_sq) {
+    int win_t, int active_lags, float* corr_ring, double* part) {
     const size_t c_npix = size_t(ch) * cw;
     const int slot_cur = win_t % (kMaxCorrLag + 1);
     double local_lag[kMaxCorrLag];
@@ -465,17 +490,23 @@ __global__ void full_band_lag_kernel(
     }
     for (int k = 0; k < active_lags; ++k) {
         const double bsum = block_reduce_sum_f64(local_lag[k]);
-        if (threadIdx.x == 0) atomicAdd(&out_diff_sq[k], bsum);
+        if (threadIdx.x == 0) part[size_t(k) * kMaxBlocks + blockIdx.x] = bsum;
     }
 }
 
+// Per-level-bin variance statistics. Deterministic: the pixels of one 256-pixel round are binned into shared
+// memory first, then thread b (< kLevelBins) adds the entries of its bin in pixel order; the per-block bin sums go
+// to part_nlf[bin * kMaxBlocks + block] and are summed in block order by reduce_partials_kernel.
+// Requires blockDim.x == 256.
 __global__ void nlf_bin_kernel(
     const double* mean_u_y, double mean_m_y, const double* M2_p, const uint8_t* central_p,
     int h_y, int w_y, int h_p, int w_p, int sx, int sy, int n_frames,
-    double* out_nlf_sum, unsigned long long* out_nlf_cnt,
-    double* out_central_var_sum, unsigned long long* out_central_cnt) {
+    double* part_nlf, unsigned long long* out_nlf_cnt,
+    double* part_cvar, unsigned long long* out_central_cnt) {
     __shared__ double s_sum[kLevelBins];
     __shared__ unsigned long long s_cnt[kLevelBins];
+    __shared__ int s_bin[256];
+    __shared__ double s_val[256];
     if (threadIdx.x < kLevelBins) {
         s_sum[threadIdx.x] = 0.0;
         s_cnt[threadIdx.x] = 0ull;
@@ -487,50 +518,66 @@ __global__ void nlf_bin_kernel(
     const int n = h_p * w_p;
     const double inv_nm1 = 1.0 / double(max(n_frames - 1, 1));
     const double inv_sub = 1.0 / double(sx * sy);
+    const int stride = gridDim.x * blockDim.x;
 
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        if (!central_p[i]) continue;
-        const int y = i / w_p;
-        const int x = i % w_p;
-        double lv = 0.0;
-        if (sx == 1 && sy == 1) {
-            lv = mean_u_y[y * w_y + x] + mean_m_y;
-        } else {
-            double acc = 0.0;
-            for (int dy = 0; dy < sy; ++dy) {
-                for (int dx = 0; dx < sx; ++dx) {
-                    acc += mean_u_y[(y * sy + dy) * w_y + (x * sx + dx)];
+    for (int base = blockIdx.x * blockDim.x; base < n; base += stride) {
+        const int i = base + threadIdx.x;
+        int bin = -1;
+        double var_px = 0.0;
+        if (i < n && central_p[i]) {
+            const int y = i / w_p;
+            const int x = i % w_p;
+            double lv = 0.0;
+            if (sx == 1 && sy == 1) {
+                lv = mean_u_y[y * w_y + x] + mean_m_y;
+            } else {
+                double acc = 0.0;
+                for (int dy = 0; dy < sy; ++dy) {
+                    for (int dx = 0; dx < sx; ++dx) {
+                        acc += mean_u_y[(y * sy + dy) * w_y + (x * sx + dx)];
+                    }
+                }
+                lv = acc * inv_sub + mean_m_y;
+            }
+            bin = static_cast<int>(floor(lv * double(kLevelBins)));
+            if (bin < 0) bin = 0;
+            if (bin >= kLevelBins) bin = kLevelBins - 1;
+            var_px = M2_p[i] * inv_nm1;
+            cvar += var_px;
+            ++ccnt;
+        }
+        s_bin[threadIdx.x] = bin;
+        s_val[threadIdx.x] = var_px;
+        __syncthreads();
+        if (threadIdx.x < kLevelBins) {
+            double a = s_sum[threadIdx.x];
+            unsigned long long c = s_cnt[threadIdx.x];
+            for (int j = 0; j < 256; ++j) {
+                if (s_bin[j] == int(threadIdx.x)) {
+                    a += s_val[j];
+                    ++c;
                 }
             }
-            lv = acc * inv_sub + mean_m_y;
+            s_sum[threadIdx.x] = a;
+            s_cnt[threadIdx.x] = c;
         }
-        int bin = static_cast<int>(floor(lv * double(kLevelBins)));
-        if (bin < 0) bin = 0;
-        if (bin >= kLevelBins) bin = kLevelBins - 1;
-        const double var_px = M2_p[i] * inv_nm1;
-        atomicAdd(&s_sum[bin], var_px);
-        atomicAdd(&s_cnt[bin], 1ull);
-        cvar += var_px;
-        ++ccnt;
+        __syncthreads();
     }
-    __syncthreads();
     if (threadIdx.x < kLevelBins) {
-        if (s_cnt[threadIdx.x] > 0) {
-            atomicAdd(&out_nlf_sum[threadIdx.x], s_sum[threadIdx.x]);
-            atomicAdd(&out_nlf_cnt[threadIdx.x], s_cnt[threadIdx.x]);
-        }
+        part_nlf[size_t(threadIdx.x) * kMaxBlocks + blockIdx.x] = s_sum[threadIdx.x];
+        if (s_cnt[threadIdx.x] > 0) atomicAdd(&out_nlf_cnt[threadIdx.x], s_cnt[threadIdx.x]);
     }
     double bcvar = block_reduce_sum_f64(cvar);
     unsigned long long bccnt = block_reduce_sum_u64(ccnt);
     if (threadIdx.x == 0) {
-        atomicAdd(out_central_var_sum, bcvar);
+        part_cvar[blockIdx.x] = bcvar;
         atomicAdd(out_central_cnt, bccnt);
     }
 }
 
 __global__ void y_flatness_hp17_kernel(
     const double* mean_u_y, double mean_m_y, const double* M2_y, const uint8_t* central_y,
-    int h, int w, int n_frames, double* out_hp17_sq_sum, float* out_central_levels, float* out_central_sigmas,
+    int h, int w, int n_frames, double* part, float* out_central_levels, float* out_central_sigmas,
     const int* central_indices, int n_central) {
     double hp_sq = 0.0;
     const double inv_nm1 = 1.0 / double(max(n_frames - 1, 1));
@@ -553,7 +600,7 @@ __global__ void y_flatness_hp17_kernel(
         out_central_sigmas[k] = static_cast<float>(sqrt(M2_y[idx] * inv_nm1) * 255.0);
     }
     double bsum = block_reduce_sum_f64(hp_sq);
-    if (threadIdx.x == 0) atomicAdd(out_hp17_sq_sum, bsum);
+    if (threadIdx.x == 0) part[blockIdx.x] = bsum;
 }
 
 // -------------------- Host math helpers --------------------
@@ -841,6 +888,7 @@ struct Measurer::Impl {
     DevBuf<double> tile_real_scratch;
     DevBuf<cufftDoubleComplex> tile_fft_scratch;
     DevBuf<double> scalar_d;
+    DevBuf<double> part_dev, nlf_part_dev;   // per-block partials of the fixed-order reductions
     DevBuf<unsigned long long> scalar_u64;
     DevBuf<double> nlf_sum_dev;
     DevBuf<unsigned long long> nlf_cnt_dev;
@@ -901,12 +949,21 @@ struct Measurer::Impl {
             frame_bytes_compact += plane_bytes_compact[p];
         }
         const size_t max_host_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
-        const int want_probe = (cfg.probe_seconds > 0.0) ? int(std::llrint(cfg.probe_seconds * fps)) : 0;
-        const int cap_by_mem = int(std::max<size_t>(1, max_host_bytes / std::max<size_t>(1, frame_bytes_compact)));
-        probe_max = std::min(want_probe, cap_by_mem);
-        if (cfg.expected_frames > 0 && cfg.expected_frames < probe_max) {
-            probe_max = int(cfg.expected_frames);
+        int want_probe = (cfg.probe_seconds > 0.0) ? int(std::llrint(cfg.probe_seconds * fps)) : 0;
+        if (cfg.expected_frames > 0 && cfg.expected_frames < want_probe) {
+            want_probe = int(cfg.expected_frames);
         }
+        const size_t probe_bytes = size_t(want_probe) * frame_bytes_compact;
+        if (probe_bytes > max_host_bytes) {
+            const double max_s = double(max_host_bytes / std::max<size_t>(1, frame_bytes_compact)) / fps;
+            std::ostringstream oss;
+            oss << "the start-transient probe would buffer " << want_probe << " frames (" << std::fixed << std::setprecision(1)
+                << double(probe_bytes) / (1024.0 * 1024.0 * 1024.0) << " GiB host memory) at " << width << "x" << height
+                << ", above the " << double(max_host_bytes) / (1024.0 * 1024.0 * 1024.0) << " GiB limit; use probe_seconds<="
+                << std::setprecision(2) << max_s << " (or probe_seconds=0 to disable the probe)";
+            throw std::runtime_error(oss.str());
+        }
+        probe_max = want_probe;
         if (probe_max == 0) {
             probe_done = true;
             compute_schedule(cfg.expected_frames, false);
@@ -917,6 +974,13 @@ struct Measurer::Impl {
         if (inited) return;
         for (int p = 0; p < 3; ++p) {
             geo[p].init(height / (p ? sy : 1), width / (p ? sx : 1), p ? sx : 1, p ? sy : 1, stream);
+        }
+        for (int p = 0; p < 3; ++p) {
+            if (geo[p].corners_host.empty()) {
+                throw std::runtime_error(std::string("t2_measure: plane ") + kPlaneNames[p] + " (" + std::to_string(geo[p].w) + "x" +
+                                         std::to_string(geo[p].h) + ") has no " + std::to_string(kPsdTile) + "x" + std::to_string(kPsdTile) +
+                                         " noise-spectrum tile inside its central region; the frame is too small to measure");
+            }
         }
         std::vector<double> w1(kPsdTile), hann(kPsdTile * kPsdTile);
         for (int i = 0; i < kPsdTile; ++i) w1[i] = 0.5 - 0.5 * std::cos(2.0 * kPi * i / double(kPsdTile));
@@ -939,6 +1003,8 @@ struct Measurer::Impl {
             tile_fft_scratch.alloc(batch_tiles * kPsdHalfBins);
         }
         scalar_d.alloc(4);
+        part_dev.alloc(size_t(kLevelBins) * kMaxBlocks);
+        nlf_part_dev.alloc(size_t(kLevelBins) * kMaxBlocks);
         scalar_u64.alloc(4);
         nlf_sum_dev.alloc(kLevelBins);
         nlf_cnt_dev.alloc(kLevelBins);
@@ -947,6 +1013,11 @@ struct Measurer::Impl {
         stage_dev.alloc(frame_bytes_compact);
         reset_window(stream);
         inited = true;
+    }
+
+    // Second stage of a fixed-order reduction: out[s] (+)= sum over blocks of part_dev[s][b].
+    void reduce(int nblocks, int nslots, double* out, bool acc, cudaStream_t stream) {
+        reduce_partials_kernel<<<1, nslots, 0, stream>>>(part_dev.ptr, nblocks, out, acc ? 1 : 0);
     }
 
     void reset_window(cudaStream_t stream) {
@@ -959,17 +1030,14 @@ struct Measurer::Impl {
         qa_crush_acc = 0.0;
     }
 
+    // Plans the fit / validation windows. total_avail is only a hint from the container (frame count of the input
+    // after trim): it may shorten the plan, but it never produces a "too short" error by itself. Only the number of
+    // frames that really arrived (at_eos) decides that.
     void compute_schedule(int64_t total_avail, bool at_eos) {
         const int max_usable = std::max(1, int(std::llrint(cfg.max_seconds * fps)));
-        if (total_avail > 0) {
-            usable = int(std::min<int64_t>(max_usable, std::max<int64_t>(0, total_avail - skipped)));
-        } else if (at_eos) {
-            usable = int(std::min<int64_t>(max_usable, std::max<int64_t>(0, total_received - skipped)));
-        } else {
-            usable = max_usable;
-        }
         const int min_frames = std::max(kMinFitFrames, int(std::llrint(cfg.min_seconds * fps)));
-        if (at_eos || total_avail > 0) {
+        if (at_eos) {
+            usable = int(std::min<int64_t>(max_usable, std::max<int64_t>(0, total_received - skipped)));
             if (usable < min_frames) {
                 std::ostringstream oss;
                 oss << (cfg.source_name.empty() ? "clip" : cfg.source_name)
@@ -977,12 +1045,20 @@ struct Measurer::Impl {
                     << "s < " << cfg.min_seconds << "s minimum after skipping " << skipped << " transient frames)";
                 throw std::runtime_error(oss.str());
             }
+        } else {
+            usable = max_usable;
+            if (total_avail > 0) {
+                const int64_t hint = std::max<int64_t>(0, total_avail - skipped);
+                // A hint below the minimum is not trusted: the real length is checked at EOS.
+                if (hint >= min_frames) usable = int(std::min<int64_t>(max_usable, hint));
+            }
         }
         fit_n = int(std::llrint(cfg.fit_fraction * usable));
+        fit_n = std::max(fit_n, std::min(kMinFitFrames, usable));
         const int gap_n = std::max(2, int(std::llrint(0.2 * fps)));
         val_start = fit_n + gap_n;
         val_n = usable - val_start;
-        if (fit_n < kMinFitFrames && (at_eos || total_avail > 0)) {
+        if (fit_n < kMinFitFrames && at_eos) {
             throw std::runtime_error("fit window too short (< 20 frames)");
         }
     }
@@ -990,13 +1066,18 @@ struct Measurer::Impl {
     void accumulate_frame(const FrameView& fv, cudaStream_t stream) {
         scalar_d.zero(4, stream);
         scalar_u64.zero(4, stream);
-        y_qa_central_sum_kernel<<<grid_blocks(size_t(geo[0].h) * geo[0].w), 256, 0, stream>>>(
-            fv.plane[0], geo[0].central_dev.ptr, top_code, bot_code,
-            scalar_d.ptr + 0, scalar_d.ptr + 1, scalar_u64.ptr + 0, scalar_u64.ptr + 1);
-        plane_central_sum_kernel<<<grid_blocks(size_t(geo[1].h) * geo[1].w), 256, 0, stream>>>(
-            fv.plane[1], geo[1].central_dev.ptr, scalar_d.ptr + 2);
-        plane_central_sum_kernel<<<grid_blocks(size_t(geo[2].h) * geo[2].w), 256, 0, stream>>>(
-            fv.plane[2], geo[2].central_dev.ptr, scalar_d.ptr + 3);
+        {
+            const int nb = grid_blocks(size_t(geo[0].h) * geo[0].w);
+            y_qa_central_sum_kernel<<<nb, 256, 0, stream>>>(
+                fv.plane[0], geo[0].central_dev.ptr, top_code, bot_code,
+                part_dev.ptr, scalar_u64.ptr + 0, scalar_u64.ptr + 1);
+            reduce(nb, 2, scalar_d.ptr + 0, false, stream);
+        }
+        for (int p = 1; p < 3; ++p) {
+            const int nb = grid_blocks(size_t(geo[p].h) * geo[p].w);
+            plane_central_sum_kernel<<<nb, 256, 0, stream>>>(fv.plane[p], geo[p].central_dev.ptr, part_dev.ptr);
+            reduce(nb, 1, scalar_d.ptr + 1 + p, false, stream);
+        }
 
         auto sums = scalar_d.get(4, stream);
         auto cnts = scalar_u64.get(2, stream);
@@ -1036,9 +1117,11 @@ struct Measurer::Impl {
             // Full-band lag differences for carry-over variance correction
             auto& g = geo[p];
             const int active_lags = std::min(win_t, kMaxCorrLag);
-            full_band_lag_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
+            const int nb_crop = grid_blocks(size_t(g.ch) * g.cw);
+            full_band_lag_kernel<<<nb_crop, 256, 0, stream>>>(
                 fv.plane[p], m_t, g.y0, g.x0, g.ch, g.cw,
-                win_t, active_lags, g.corr_ring.ptr, g.corr_diff_acc.ptr);
+                win_t, active_lags, g.corr_ring.ptr, part_dev.ptr);
+            if (active_lags > 0) reduce(nb_crop, active_lags, g.corr_diff_acc.ptr, true, stream);
 
             // HF lag-1 crop
             fk(cufftSetStream(g.plan_hf_fwd, stream));
@@ -1049,9 +1132,10 @@ struct Measurer::Impl {
             const int spec_n = g.hp * (g.wp / 2 + 1);
             apply_hf_tf_kernel<<<grid_blocks(spec_n, 2048), 256, 0, stream>>>(g.h_spec.ptr, g.hf_tf.ptr, spec_n);
             fk(cufftExecZ2D(g.plan_hf_inv, g.h_spec.ptr, g.h_pad.ptr));
-            extract_hf_and_stats_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
+            extract_hf_and_stats_kernel<<<nb_crop, 256, 0, stream>>>(
                 g.h_pad.ptr, g.wp, g.pad_y, g.pad_x, g.ch, g.cw, 1.0 / double(g.hp * g.wp),
-                g.h_prev.ptr, g.h_mean.ptr, g.h_M2.ptr, scalar_d.ptr + p, win_t);
+                g.h_prev.ptr, g.h_mean.ptr, g.h_M2.ptr, part_dev.ptr, win_t);
+            if (win_t > 0) reduce(nb_crop, 1, scalar_d.ptr + p, false, stream);
         }
         if (win_t > 0) {
             auto diffs = scalar_d.get(3, stream);
@@ -1078,9 +1162,11 @@ struct Measurer::Impl {
         for (int p = 0; p < 3; ++p) {
             auto& g = geo[p];
             // Full-band carry-over correction for temporal-mean residual: E[s^2] = sigma^2 * (N - c_N) / (N - 1)
-            scalar_d.zero(1, stream);
-            sum_f64_crop_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
-                g.M2_u.ptr, g.w, g.y0, g.x0, g.ch, g.cw, scalar_d.ptr);
+            {
+                const int nb = grid_blocks(size_t(g.ch) * g.cw);
+                sum_f64_crop_kernel<<<nb, 256, 0, stream>>>(g.M2_u.ptr, g.w, g.y0, g.x0, g.ch, g.cw, part_dev.ptr);
+                reduce(nb, 1, scalar_d.ptr, false, stream);
+            }
             const double crop_m2_sum = scalar_d.get(1, stream)[0];
             const size_t c_npix = size_t(g.ch) * g.cw;
             const double res2_full = crop_m2_sum / (double(n) * double(c_npix));
@@ -1110,10 +1196,11 @@ struct Measurer::Impl {
                         s_rho += (1.0 - double(k + 1) / double(n)) * rhos_full[k];
                     }
                     c_n_full = 1.0 + 2.0 * s_rho;
-                    sig2_full = res2_full / std::max(1.0 - c_n_full / double(n), 0.1);
+                    sig2_full = res2_full / std::max(1.0 - c_n_full / double(n), kCarryFloor);
                 }
             }
-            const double denom_n = std::max(double(n) - c_n_full, 0.1 * double(n));
+            const bool full_clamped = (double(n) - c_n_full) < kCarryFloor * double(n);
+            const double denom_n = std::max(double(n) - c_n_full, kCarryFloor * double(n));
             const double var_scale = double(std::max(n - 1, 1)) / denom_n;
             const double nps_scale = double(n) / denom_n;
             if (p == 0) var_scale_y = var_scale;
@@ -1123,10 +1210,15 @@ struct Measurer::Impl {
             scalar_d.zero(2, stream);
             scalar_u64.zero(1, stream);
 
-            nlf_bin_kernel<<<grid_blocks(size_t(g.h) * g.w), 256, 0, stream>>>(
-                geo[0].mean_u.ptr, mean_m[0], g.M2_u.ptr, g.central_dev.ptr,
-                geo[0].h, geo[0].w, g.h, g.w, p ? sx : 1, p ? sy : 1, n,
-                nlf_sum_dev.ptr, nlf_cnt_dev.ptr, scalar_d.ptr + 0, scalar_u64.ptr + 0);
+            {
+                const int nb = grid_blocks(size_t(g.h) * g.w);
+                nlf_bin_kernel<<<nb, 256, 0, stream>>>(
+                    geo[0].mean_u.ptr, mean_m[0], g.M2_u.ptr, g.central_dev.ptr,
+                    geo[0].h, geo[0].w, g.h, g.w, p ? sx : 1, p ? sy : 1, n,
+                    nlf_part_dev.ptr, nlf_cnt_dev.ptr, part_dev.ptr, scalar_u64.ptr + 0);
+                reduce_partials_kernel<<<1, kLevelBins, 0, stream>>>(nlf_part_dev.ptr, nb, nlf_sum_dev.ptr, 0);
+                reduce(nb, 1, scalar_d.ptr + 0, false, stream);
+            }
             res.nlf_sum[p] = nlf_sum_dev.get(kLevelBins, stream);
             for (double& s : res.nlf_sum[p]) s *= var_scale;
             res.nlf_cnt[p] = nlf_cnt_dev.get(kLevelBins, stream);
@@ -1171,14 +1263,17 @@ struct Measurer::Impl {
             }
 
             // HF lag-1 temporal correlation
-            scalar_d.zero(1, stream);
-            sum_f64_array_kernel<<<grid_blocks(size_t(g.ch) * g.cw), 256, 0, stream>>>(
-                g.h_M2.ptr, g.ch * g.cw, scalar_d.ptr);
+            {
+                const int nb = grid_blocks(size_t(g.ch) * g.cw);
+                sum_f64_array_kernel<<<nb, 256, 0, stream>>>(g.h_M2.ptr, g.ch * g.cw, part_dev.ptr);
+                reduce(nb, 1, scalar_d.ptr, false, stream);
+            }
             auto hm2_sum = scalar_d.get(1, stream);
             const double res2 = hm2_sum[0] / (double(n) * double(size_t(g.ch) * g.cw));
             const double vk = hf_diff_acc[p] / double(std::max(n - 1, 1));
             double sig2 = res2 * double(n) / double(std::max(n - 1, 1));
             double rho = 0.0;
+            bool hf_clamped = false;
             // Exact AR(1) sample-mean variance correction:
             // Var(xbar)/sigma^2 * n = (1+r)/(1-r) - 2*r*(1-r^n)/(n*(1-r)^2)
             for (int it = 0; it < 8; ++it) {
@@ -1190,18 +1285,23 @@ struct Measurer::Impl {
                     const double omr = 1.0 - r;
                     c_n = (1.0 + r) / omr - (2.0 * r * (1.0 - std::pow(r, double(n)))) / (double(n) * omr * omr);
                 }
-                sig2 = res2 / std::max(1.0 - c_n / double(n), 1e-3);
+                hf_clamped = (1.0 - c_n / double(n)) < kCarryFloor;
+                sig2 = res2 / std::max(1.0 - c_n / double(n), kCarryFloor);
             }
             res.hf_rho1[p] = (sig2 > 0.0 && std::isfinite(rho)) ? rho : 0.0;
+            res.carry_clamped[p] = full_clamped || hf_clamped;
         }
 
         // Y flatness & central percentiles
-        scalar_d.zero(1, stream);
-        y_flatness_hp17_kernel<<<grid_blocks(geo[0].n_central), 256, 0, stream>>>(
-            geo[0].mean_u.ptr, mean_m[0], geo[0].M2_u.ptr, geo[0].central_dev.ptr,
-            geo[0].h, geo[0].w, n, scalar_d.ptr,
-            y_central_levels_dev.ptr, y_central_sigmas_dev.ptr,
-            geo[0].central_indices_dev.ptr, geo[0].n_central);
+        {
+            const int nb = grid_blocks(geo[0].n_central);
+            y_flatness_hp17_kernel<<<nb, 256, 0, stream>>>(
+                geo[0].mean_u.ptr, mean_m[0], geo[0].M2_u.ptr, geo[0].central_dev.ptr,
+                geo[0].h, geo[0].w, n, part_dev.ptr,
+                y_central_levels_dev.ptr, y_central_sigmas_dev.ptr,
+                geo[0].central_indices_dev.ptr, geo[0].n_central);
+            reduce(nb, 1, scalar_d.ptr, false, stream);
+        }
         const double hp_sq = scalar_d.get(1, stream)[0];
         auto lv_vec = y_central_levels_dev.get(geo[0].n_central, stream);
         auto sig_vec = y_central_sigmas_dev.get(geo[0].n_central, stream);
@@ -1298,13 +1398,14 @@ struct Measurer::Impl {
         const int64_t t = total_received++;
         if (!probe_done) {
             const size_t y_npix = size_t(geo[0].h) * geo[0].w;
-            scalar_d.zero(1, stream);
-            y_full_sum_kernel<<<grid_blocks(y_npix), 256, 0, stream>>>(fv.plane[0], scalar_d.ptr);
+            const int nb_y = grid_blocks(y_npix);
+            y_full_sum_kernel<<<nb_y, 256, 0, stream>>>(fv.plane[0], part_dev.ptr);
+            reduce(nb_y, 1, scalar_d.ptr, false, stream);
             const double m_y = scalar_d.get(1, stream)[0] / double(y_npix);
             if (!probe_means.empty()) {
-                scalar_d.zero(1, stream);
-                y_pair_diff_sq_kernel<<<grid_blocks(y_npix), 256, 0, stream>>>(
-                    fv.plane[0], probe_prev_y.ptr, m_y, probe_means.back(), scalar_d.ptr);
+                y_pair_diff_sq_kernel<<<nb_y, 256, 0, stream>>>(
+                    fv.plane[0], probe_prev_y.ptr, m_y, probe_means.back(), part_dev.ptr);
+                reduce(nb_y, 1, scalar_d.ptr, false, stream);
                 const double sum_sq = scalar_d.get(1, stream)[0];
                 probe_pair_rms.push_back(std::sqrt(sum_sq / double(y_npix)));
             } else {
@@ -1369,7 +1470,10 @@ struct Measurer::Impl {
                     fit_res = finish_window(stream);
                     has_fit = true;
                 } else {
-                    throw std::runtime_error("t2_measure: fit window did not receive minimum frames before EOS");
+                    throw std::runtime_error((cfg.source_name.empty() ? std::string("clip") : cfg.source_name) +
+                                             ": too short (the stream ended after " + std::to_string(total_received) +
+                                             " frames, " + std::to_string(skipped) + " skipped as start transient; the fit window needs at least " +
+                                             std::to_string(kMinFitFrames) + ")");
                 }
             } else if (!has_val && win_t >= kMinValFrames) {
                 val_n = win_t;
@@ -1388,6 +1492,21 @@ struct Measurer::Impl {
         if (!has_val) {
             warnings.push_back("validation window too short (< " + std::to_string(kMinValFrames) + " frames); repeatability skipped");
         }
+        if (cfg.range_unspecified) {
+            warnings.push_back("colour range is not tagged in the input; assumed limited range (tv)");
+        }
+        auto carry_warning = [&](const WindowResult& w, const char* which) {
+            std::string planes;
+            for (int p = 0; p < 3; ++p) {
+                if (w.carry_clamped[p]) planes += std::string(planes.empty() ? "" : ",") + kPlaneNames[p];
+            }
+            if (!planes.empty()) {
+                warnings.push_back(std::string("carry-over correction hit its floor in the ") + which + " window (plane " + planes +
+                                   "; N - c_N < " + std::to_string(int(kCarryFloor * 100.0)) + " pct of N): the noise level of this window is uncertain");
+            }
+        };
+        carry_warning(fit_res, "fit");
+        if (has_val) carry_warning(val_res, "validation");
         check_qa(fit_res.qa, fit_res.level_median, fit_res.sigma_central[0], errors, warnings);
         if (has_val) {
             check_qa(val_res.qa, val_res.level_median, val_res.sigma_central[0], errors, warnings);
@@ -1432,6 +1551,7 @@ struct Measurer::Impl {
         out.chroma = chroma;
         out.fps = fps;
         out.color_range = cfg.is_limited_range ? "tv" : "pc";
+        out.color_range_source = cfg.range_unspecified ? "unspecified->tv" : "tagged";
         out.skipped_frames = skipped;
         out.fit_start = skipped;
         out.fit_end = skipped + fit_res.frames;
@@ -1468,8 +1588,6 @@ ClipMeasurement Measurer::finalize(cudaStream_t stream) {
 // -------------------- JSON serialization & combine --------------------
 
 namespace {
-
-const char* kPlaneNames[3] = { "Y", "Cb", "Cr" };
 
 nlohmann::json window_to_json(const WindowResult& w) {
     nlohmann::json nlf_sum = nlohmann::json::object(), nlf_cnt = nlohmann::json::object();
@@ -1513,21 +1631,44 @@ nlohmann::json window_to_json(const WindowResult& w) {
     };
 }
 
-WindowResult window_from_json(const nlohmann::json& j) {
+WindowResult window_from_json(const nlohmann::json& j, const std::string& what) {
+    auto fail = [&](const std::string& msg) { throw std::runtime_error(what + ": " + msg); };
+    auto finite_nonneg = [&](double v, const std::string& name) {
+        if (!std::isfinite(v) || v < 0.0) fail(name + " must be a finite non-negative number");
+    };
     WindowResult w;
     w.frames = j.at("frames").get<int>();
+    if (w.frames < 1) fail("frames must be >= 1");
     w.level_median = j.at("level_median").get<double>();
+    if (!std::isfinite(w.level_median)) fail("level_median is not finite");
     for (int p = 0; p < 3; ++p) {
-        const char* nm = kPlaneNames[p];
-        w.nlf_sum[p] = j.at("nlf_sum").at(nm).get<std::vector<double>>();
-        w.nlf_cnt[p] = j.at("nlf_cnt").at(nm).get<std::vector<uint64_t>>();
+        const std::string nm = kPlaneNames[p];
+        const auto sum = j.at("nlf_sum").at(nm).get<std::vector<double>>();
+        const auto cnt = j.at("nlf_cnt").at(nm).get<std::vector<double>>();
+        if (sum.size() != size_t(kLevelBins)) fail("nlf_sum." + nm + " has " + std::to_string(sum.size()) + " entries, expected " + std::to_string(kLevelBins));
+        if (cnt.size() != size_t(kLevelBins)) fail("nlf_cnt." + nm + " has " + std::to_string(cnt.size()) + " entries, expected " + std::to_string(kLevelBins));
+        for (int b = 0; b < kLevelBins; ++b) {
+            finite_nonneg(sum[b], "nlf_sum." + nm);
+            finite_nonneg(cnt[b], "nlf_cnt." + nm);
+        }
+        w.nlf_sum[p] = sum;
+        w.nlf_cnt[p].assign(cnt.begin(), cnt.end());
         w.nps_tiles[p] = j.at("nps_tiles").at(nm).get<int>();
+        if (w.nps_tiles[p] < 0) fail("nps_tiles." + nm + " is negative");
         w.hf_rho1[p] = j.at("hf_rho1").at(nm).get<double>();
+        if (!std::isfinite(w.hf_rho1[p])) fail("hf_rho1." + nm + " is not finite");
         w.sigma_central[p] = j.at("sigma_central").at(nm).get<double>();
+        finite_nonneg(w.sigma_central[p], "sigma_central." + nm);
         const auto& mat = j.at("nps").at(nm);
+        if (!mat.is_array() || mat.size() != size_t(kPsdTile)) fail("nps." + nm + " must have " + std::to_string(kPsdTile) + " rows");
         w.nps[p].reserve(kPsdTile * kPsdTile);
         for (const auto& row : mat) {
-            for (const auto& v : row) w.nps[p].push_back(v.get<double>());
+            if (!row.is_array() || row.size() != size_t(kPsdTile)) fail("nps." + nm + " rows must have " + std::to_string(kPsdTile) + " values");
+            for (const auto& v : row) {
+                const double x = v.get<double>();
+                finite_nonneg(x, "nps." + nm);
+                w.nps[p].push_back(x);
+            }
         }
     }
     if (j.contains("qa")) {
@@ -1637,6 +1778,7 @@ nlohmann::json to_json(const ClipMeasurement& m) {
         {"chroma", m.chroma},
         {"fps", m.fps},
         {"color_range", m.color_range},
+        {"color_range_source", m.color_range_source},
         {"skipped_frames", m.skipped_frames},
         {"fit_range", {m.fit_start, m.fit_end}},
         {"val_range", m.has_val ? nlohmann::json::array({m.val_start, m.val_end}) : nlohmann::json(nullptr)},
@@ -1646,50 +1788,64 @@ nlohmann::json to_json(const ClipMeasurement& m) {
     };
 }
 
-ClipMeasurement from_json(const nlohmann::json& j) {
-    if (j.value("schema", "") != "mcwiener-clip-meas/1") {
-        throw std::runtime_error("unsupported clip measurement schema");
+ClipMeasurement from_json(const nlohmann::json& j, const std::string& label) {
+    try {
+        if (!j.is_object()) throw std::runtime_error(label + ": not a JSON object");
+        if (j.value("schema", "") != "mcwiener-clip-meas/1") {
+            throw std::runtime_error(label + ": unsupported clip measurement schema");
+        }
+        ClipMeasurement m;
+        m.file = j.at("file").get<std::string>();
+        m.path = j.value("path", m.file);
+        m.camera = j.value("camera", "");
+        m.make = j.value("make", "");
+        m.model = j.value("model", "");
+        if (j.contains("camera_metadata") && j.at("camera_metadata").is_object()) {
+            const auto& cm = j.at("camera_metadata");
+            auto opt_s = [&](const char* k) -> std::string {
+                return (cm.contains(k) && cm.at(k).is_string()) ? cm.at(k).get<std::string>() : std::string();
+            };
+            if (m.make.empty()) m.make = opt_s("make");
+            if (m.model.empty()) m.model = opt_s("model");
+            if (m.camera.empty()) m.camera = opt_s("camera");
+            m.make_source = opt_s("make_source");
+            m.model_source = opt_s("model_source");
+            m.camera_source = opt_s("camera_source");
+            m.detected_make = opt_s("detected_make");
+            m.detected_make_tag = opt_s("detected_make_tag");
+            m.detected_model = opt_s("detected_model");
+            m.detected_model_tag = opt_s("detected_model_tag");
+        }
+        m.width = j.at("width").get<int>();
+        m.height = j.at("height").get<int>();
+        m.bit_depth = j.at("bit_depth").get<int>();
+        m.chroma = j.at("chroma").get<std::string>();
+        m.fps = j.at("fps").get<double>();
+        if (m.width < 1 || m.height < 1) throw std::runtime_error(label + ": invalid frame size");
+        if (m.bit_depth < 8 || m.bit_depth > 16) throw std::runtime_error(label + ": invalid bit_depth " + std::to_string(m.bit_depth));
+        if (m.chroma != "420" && m.chroma != "422" && m.chroma != "444") throw std::runtime_error(label + ": unsupported chroma format '" + m.chroma + "'");
+        if (!std::isfinite(m.fps) || m.fps <= 0.0) throw std::runtime_error(label + ": invalid fps");
+        m.color_range = j.value("color_range", "unspecified");
+        m.color_range_source = j.value("color_range_source", "tagged");
+        m.skipped_frames = j.at("skipped_frames").get<int>();
+        const auto& fr = j.at("fit_range");
+        if (!fr.is_array() || fr.size() != 2) throw std::runtime_error(label + ": fit_range must be [start, end]");
+        m.fit_start = fr.at(0).get<int>();
+        m.fit_end = fr.at(1).get<int>();
+        m.fit = window_from_json(j.at("fit"), label + " fit");
+        if (j.contains("val") && !j.at("val").is_null()) {
+            m.has_val = true;
+            const auto& vr = j.at("val_range");
+            if (!vr.is_array() || vr.size() != 2) throw std::runtime_error(label + ": val_range must be [start, end]");
+            m.val_start = vr.at(0).get<int>();
+            m.val_end = vr.at(1).get<int>();
+            m.val = window_from_json(j.at("val"), label + " val");
+        }
+        if (j.contains("warnings")) m.warnings = j.at("warnings").get<std::vector<std::string>>();
+        return m;
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error(label + ": " + e.what());
     }
-    ClipMeasurement m;
-    m.file = j.at("file").get<std::string>();
-    m.path = j.value("path", m.file);
-    m.camera = j.value("camera", "");
-    m.make = j.value("make", "");
-    m.model = j.value("model", "");
-    if (j.contains("camera_metadata") && j.at("camera_metadata").is_object()) {
-        const auto& cm = j.at("camera_metadata");
-        auto opt_s = [&](const char* k) -> std::string {
-            return (cm.contains(k) && cm.at(k).is_string()) ? cm.at(k).get<std::string>() : std::string();
-        };
-        if (m.make.empty()) m.make = opt_s("make");
-        if (m.model.empty()) m.model = opt_s("model");
-        if (m.camera.empty()) m.camera = opt_s("camera");
-        m.make_source = opt_s("make_source");
-        m.model_source = opt_s("model_source");
-        m.camera_source = opt_s("camera_source");
-        m.detected_make = opt_s("detected_make");
-        m.detected_make_tag = opt_s("detected_make_tag");
-        m.detected_model = opt_s("detected_model");
-        m.detected_model_tag = opt_s("detected_model_tag");
-    }
-    m.width = j.at("width").get<int>();
-    m.height = j.at("height").get<int>();
-    m.bit_depth = j.at("bit_depth").get<int>();
-    m.chroma = j.at("chroma").get<std::string>();
-    m.fps = j.at("fps").get<double>();
-    m.color_range = j.value("color_range", "unspecified");
-    m.skipped_frames = j.at("skipped_frames").get<int>();
-    m.fit_start = j.at("fit_range").at(0).get<int>();
-    m.fit_end = j.at("fit_range").at(1).get<int>();
-    m.fit = window_from_json(j.at("fit"));
-    if (j.contains("val") && !j.at("val").is_null()) {
-        m.has_val = true;
-        m.val_start = j.at("val_range").at(0).get<int>();
-        m.val_end = j.at("val_range").at(1).get<int>();
-        m.val = window_from_json(j.at("val"));
-    }
-    if (j.contains("warnings")) m.warnings = j.at("warnings").get<std::vector<std::string>>();
-    return m;
 }
 
 nlohmann::json combine_measurements(
@@ -1960,7 +2116,7 @@ nlohmann::json combine_measurements(
         {"sigma_unit", "8-bit code value"},
     };
 
-    auto resolve_id = [&](const char* label, const std::string& override_val, auto getter) -> std::pair<std::string, std::string> {
+    auto resolve_id = [&](const char* label, const std::string& override_val, auto getter) -> std::string {
         std::vector<std::string> order;
         std::vector<int> counts;
         for (const auto& m : measurements) {
@@ -1975,17 +2131,14 @@ nlohmann::json combine_measurements(
             }
         }
         std::string chosen;
-        std::string src;
         if (!override_val.empty()) {
             chosen = override_val;
-            src = "user-supplied";
         } else if (!order.empty()) {
             size_t best_i = 0;
             for (size_t i = 1; i < order.size(); ++i) {
                 if (counts[i] > counts[best_i]) best_i = i;
             }
             chosen = order[best_i];
-            src = (order.size() > 1) ? "majority" : "measured";
         }
         if (order.size() > 1) {
             std::string vals_list;
@@ -1996,12 +2149,12 @@ nlohmann::json combine_measurements(
             const char* how = !override_val.empty() ? "user-supplied" : "majority";
             push_warn("", std::string("clips disagree on camera ") + label + " (" + vals_list + "); using " + how + " '" + chosen + "'");
         }
-        return { chosen, src };
+        return chosen;
     };
 
-    auto [eff_make, make_src] = resolve_id("make", make, [](const ClipMeasurement& m) { return m.make; });
-    auto [eff_model, model_src] = resolve_id("model", model, [](const ClipMeasurement& m) { return m.model; });
-    auto [eff_camera, camera_src] = resolve_id("name", camera, [](const ClipMeasurement& m) { return m.camera; });
+    const std::string eff_make = resolve_id("make", make, [](const ClipMeasurement& m) { return m.make; });
+    const std::string eff_model = resolve_id("model", model, [](const ClipMeasurement& m) { return m.model; });
+    const std::string eff_camera = resolve_id("name", camera, [](const ClipMeasurement& m) { return m.camera; });
     std::string derived_camera = eff_camera;
     if (derived_camera.empty() && (!eff_make.empty() || !eff_model.empty())) {
         if (!eff_make.empty() && !eff_model.empty()) {
@@ -2017,13 +2170,24 @@ nlohmann::json combine_measurements(
         {"model", eff_model},
         {"picture_profiles", nlohmann::json::object()},
     };
+    // An existing profile keeps its camera identity unless the new clips name another one; say so when that happens.
+    auto update_identity = [&](const char* key, const std::string& value) {
+        if (value.empty()) return;
+        if (doc.contains(key) && doc[key].is_string()) {
+            const std::string old = doc[key].get<std::string>();
+            if (!old.empty() && old != value) {
+                push_warn("", std::string("existing profile ") + key + " '" + old + "' replaced by '" + value + "'");
+            }
+        }
+        doc[key] = value;
+    };
+    update_identity("make", eff_make);
+    update_identity("model", eff_model);
     if (!eff_camera.empty()) {
-        doc["camera"] = eff_camera;
+        update_identity("camera", eff_camera);
     } else if (!derived_camera.empty() && (!doc.contains("camera") || !doc["camera"].is_string() || doc["camera"].get<std::string>().empty() || doc["camera"].get<std::string>() == "Unknown")) {
         doc["camera"] = derived_camera;
     }
-    if (!eff_make.empty()) doc["make"] = eff_make;
-    if (!eff_model.empty()) doc["model"] = eff_model;
     if (!doc.contains("picture_profiles") || !doc["picture_profiles"].is_object()) {
         doc["picture_profiles"] = nlohmann::json::object();
     }
@@ -2043,6 +2207,8 @@ nlohmann::json combine_measurements(
             {"fit_range", {m.fit_start, m.fit_end}},
             {"val_range", m.has_val ? nlohmann::json::array({m.val_start, m.val_end}) : nlohmann::json(nullptr)},
             {"level_median", round4(m.fit.level_median)},
+            {"color_range", m.color_range},
+            {"color_range_source", m.color_range_source},
         });
     }
     np[iso]["extended"] = std::move(extended);
@@ -2055,25 +2221,46 @@ nlohmann::json combine_measurements(
     return doc;
 }
 
+nlohmann::json read_json_file(const std::string& path, const char* what) {
+    std::ifstream f(std::filesystem::path(path), std::ios::binary);
+    if (!f) throw std::runtime_error(std::string("cannot open ") + what + ": " + path);
+    try {
+        nlohmann::json j;
+        f >> j;
+        return j;
+    } catch (const nlohmann::json::exception& e) {
+        throw std::runtime_error(path + ": not valid JSON (" + e.what() + ")");
+    }
+}
+
 void write_json_atomic(const std::string& path, const nlohmann::json& j) {
     namespace fs = std::filesystem;
-    fs::path p(path);
+    const fs::path p(path);
     if (p.has_parent_path()) fs::create_directories(p.parent_path());
+    // The temp file lives in the target directory so the final replace never crosses a volume.
     fs::path tmp = p;
     tmp += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) throw std::runtime_error("cannot open output JSON for writing: " + tmp.string());
-        f << j.dump(2) << "\n";
-        if (!f.good()) throw std::runtime_error("failed writing JSON: " + tmp.string());
-    }
-    std::error_code ec;
-    fs::rename(tmp, p, ec);
-    if (ec) {
-        fs::remove(p, ec);
-        ec.clear();
+    try {
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) throw std::runtime_error("cannot open output JSON for writing: " + tmp.string());
+            f << j.dump(2) << "\n";
+            f.flush();
+            if (!f.good()) throw std::runtime_error("failed writing JSON: " + tmp.string());
+        }
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("failed replacing JSON " + p.string() + " (Windows error " + std::to_string(GetLastError()) + ")");
+        }
+#else
+        std::error_code ec;
         fs::rename(tmp, p, ec);
         if (ec) throw std::runtime_error("failed replacing JSON " + p.string() + ": " + ec.message());
+#endif
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(tmp, ec);   // never leave a half-written temp file behind; the target stays as it was
+        throw;
     }
 }
 
@@ -2091,18 +2278,12 @@ int run_combine_cli(
         std::vector<ClipMeasurement> list;
         list.reserve(input_paths.size());
         for (const auto& ip : input_paths) {
-            std::ifstream f(std::filesystem::path(ip), std::ios::binary);
-            if (!f) throw std::runtime_error("cannot open measurement file: " + ip);
-            nlohmann::json j;
-            f >> j;
-            list.push_back(from_json(j));
+            list.push_back(from_json(read_json_file(ip, "measurement file"), ip));
         }
         nlohmann::json existing;
         bool has_existing = false;
         if (std::filesystem::exists(std::filesystem::path(profile_path))) {
-            std::ifstream f(std::filesystem::path(profile_path), std::ios::binary);
-            if (!f) throw std::runtime_error("cannot open existing profile file: " + profile_path);
-            f >> existing;
+            existing = read_json_file(profile_path, "existing profile");
             has_existing = true;
         }
         auto doc = combine_measurements(list, pp, iso, has_existing ? &existing : nullptr, camera, make, model, out_warnings);

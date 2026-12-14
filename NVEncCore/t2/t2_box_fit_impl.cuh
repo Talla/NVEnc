@@ -1,6 +1,7 @@
 // Box-mode fit with device-resident preparation and candidate selection (perf/mcwiener-box-device-fit).
 // Returns false (no state changed except scratch) when the FP32 domain check fails, so the legacy path can take the FP64 route.
-// level 2: device prep, host candidate selection; level >=3: device candidate selection; level >=4: reserved for the new score kernel.
+// level 2: device prep, host candidate selection; level 3: device candidate selection with the per-pair score kernel;
+// level >=4 (default): device candidate selection with the fused score_multi kernel.
 static void fit_hash_report(std::vector<Buf<float>>& v,const std::vector<int>& targets,int N,int64_t index,cudaStream_t stream){
     static const bool on=std::getenv("T2_NATIVE_FITHASH")!=nullptr;if(!on)return;
     for(int k:targets){auto x=v[k].get(2*N,stream);unsigned long long hsh=1469598103934665603ULL;for(float f:x){unsigned u;memcpy(&u,&f,4);hsh=(hsh^u)*1099511628211ULL;}fprintf(stderr,"T2FITHASH frame=%lld k=%d %016llx\n",(long long)index,k,hsh);}
@@ -15,8 +16,13 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     Buf<int> dSelIdx(scratchPool,N),dSelCount(scratchPool,1);
     box_inner_tex<<<blocks(N),256,0,stream>>>(texture.p,nx,N,h,w,oy,ox,dInner.p,innerTex.p);
     ck((cudaError_t)dl_t2_row_median(innerTex.p,dTm.p,1,N,N,1,1,stream));
-    ck(cudaMemsetAsync(dSelCount.p,0,sizeof(int),stream));
-    box_select_sel<<<blocks(N),256,0,stream>>>(texture.p,dInner.p,dTm.p,N,dSel.p,dSelIdx.p,dSelCount.p);
+    box_select_sel<<<blocks(N),256,0,stream>>>(texture.p,dInner.p,dTm.p,N,dSel.p);
+    // Preserve tile order so Huber's FP64 reduction is repeatable.
+    const thrust::counting_iterator<int> tileIndices(0);
+    size_t selectBytes = 0;
+    ck(cub::DeviceSelect::Flagged(nullptr,selectBytes,tileIndices,dSel.p,dSelIdx.p,dSelCount.p,N,stream));
+    Buf<unsigned char> selectScratch(scratchPool,selectBytes);
+    ck(cub::DeviceSelect::Flagged(selectScratch.p,selectBytes,tileIndices,dSel.p,dSelIdx.p,dSelCount.p,N,stream));
     int S=dSelCount.get(1,stream)[0];
     if(S<=0)return false;
     Buf<double> dg=huber_translations_device_gpu(scratchPool,stream,v,dSelIdx.p,S);
@@ -57,7 +63,7 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     CandPtrs cp;for(int c=0;c<6;++c)cp.p[c]=cand[c].p;
     if(level>=4){
         PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
-        score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,nullptr,E.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm);
+        score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,E.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm);
     }else{
         Buf<float> var=vars(ref.image[0],0,oy,ox,false);
         for(int b=0;b<B;++b){int k=targets[b];Source& nb=ring[(ref.index+ks[k])%17];
