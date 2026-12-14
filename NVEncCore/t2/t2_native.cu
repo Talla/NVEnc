@@ -16,10 +16,8 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
-#include <fstream>
 #include <cstdlib>
 #include <cstdio>
-#include <cstring>
 // These sources are verbatim copies of the validated lab launchers. See PROVENANCE.md.
 #include "cuda_kernels.cu"
 // Compile-only SM75 integer reduction compatibility. Production Engine still
@@ -133,7 +131,6 @@ private:
 struct Image { int h=0,w=0; Buf<float> b; Image()=default; Image(ScratchPool& pool,int hh,int ww):h(hh),w(ww),b(pool,size_t(hh)*ww){} };
 #include "t2_box_fit_device.cuh"
 static int blocks(size_t n){return int((n+255)/256);}
-template<class T> static void trace_buffer(const Buf<T>& b,size_t n,const std::string& name,cudaStream_t stream){const char* dir=std::getenv("T2_NATIVE_TRACE");if(!dir)return;auto v=b.get(n,stream);std::ofstream f(std::string(dir)+"/"+name,std::ios::binary);if(!f)throw std::runtime_error("T2 diagnostic trace path unavailable");f.write((const char*)v.data(),v.size()*sizeof(T));}
 constexpr double PI=3.14159265358979323846;
 static double low(double f){double lo=std::pow(2.,-.25)/12.,hi=std::pow(2.,.25)/12.;return f<=lo?1.:f>=hi?0.:.5+.5*std::cos(PI*(std::log2(f)-std::log2(lo))/.5);}
 static double freq(int i,int n){return double(i<(n+1)/2?i:i-n)/n;}
@@ -278,7 +275,7 @@ struct Engine::Impl {
     Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse);
     void s1(std::array<Image,3>& res);
     void fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox);
-    bool fit_box_device(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox,int level);
+    bool fit_box_device(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox);
     void render(int64_t index,int64_t received,const FrameView& out);
 };
 
@@ -350,23 +347,50 @@ void Engine::Impl::s1(std::array<Image,3>& res){
 void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox){
     // The frozen boundary estimator returns plain vectors until all sixteen direct pairs exist.
     if(mode=="plain"||ks.size()!=16)return;
-    static const int fixLevel=std::getenv("T2_NATIVE_FIXLEVEL")?std::atoi(std::getenv("T2_NATIVE_FIXLEVEL")):4;
-    if(fixLevel>=2&&mode=="box"&&fit_box_device(v,ks,ref,oy,ox,fixLevel))return;
+    if (mode == "box" && fit_box_device(v,ks,ref,oy,ox)) return;
     int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1,N=nx*ny;std::vector<int> inner;for(int j=0;j<N;++j){int x=j%nx*8-8-ox,y=j/nx*8-8-oy;if(x>=32&&w-x>=32&&y>=32&&h-y>=32)inner.push_back(j);}if(inner.empty()){++domainErrors;throw std::runtime_error("T2 fit has no interior tiles");}
     Buf<float> var=vars(ref.image[0],0,oy,ox,false),lvl(scratchPool,N);Buf<float2> centered(scratchPool,size_t(N)*256),spectra(scratchPool,size_t(N)*256);Buf<double> texture(scratchPool,N);center_tiles<<<N,256,0,stream>>>(ref.image[0].b.p,win.p,centered.p,lvl.p,h,w,oy,ox,nx);t2_fft16_kernel<<<N,256,0,stream>>>(centered.p,spectra.p,N,0);texture_power<<<blocks(N),256,0,stream>>>(spectra.p,var.p,texture.p,N);auto tex=texture.get(N,stream);std::vector<double> vals;for(int j:inner)vals.push_back(tex[j]);double tm=median(vals);std::vector<int> sel;for(int j:inner)if(tex[j]>=tm)sel.push_back(j);
     std::vector<std::vector<float>> V;for(auto& a:v)V.push_back(a.get(2*N,stream));std::array<std::array<double,2>,16> g{};
-    static const bool hostFit=std::getenv("T2_NATIVE_HOSTFIT")!=nullptr,fitCheck=std::getenv("T2_NATIVE_FITCHECK")!=nullptr;
-    if(!hostFit)huber_translations_device(scratchPool,stream,v,sel,&g);
-    if(hostFit||fitCheck){auto gd=g;
-    for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax){std::vector<double> y;for(int j:sel)y.push_back(V[k][2*j+ax]);double beta=median(y);std::vector<double> res(y.size()),dev(y.size()),wt(y.size());auto scale=[&](){for(size_t j=0;j<y.size();++j)res[j]=y[j]-beta;double med=median(res);for(size_t j=0;j<y.size();++j)dev[j]=std::abs(res[j]-med);double s=std::max(1e-4,1.4826*median(dev));for(size_t j=0;j<y.size();++j)wt[j]=std::min(1.,1.345*s/std::max(std::abs(res[j]),1e-12));};scale();for(int it=0;it<21;++it){double num=0,den=1e-9;for(size_t j=0;j<y.size();++j){num+=wt[j]*y[j];den+=wt[j];}beta=num/den;scale();}g[k][ax]=beta;}
-    if(fitCheck){double m=0;for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)m=std::max(m,std::abs(g[k][ax]-gd[k][ax]));fprintf(stderr,"T2FITCHECK frame=%lld g_maxabs_diff=%.3e\n",(long long)ref.index,m);g=gd;}
+    static const bool fitCheck=std::getenv("T2_NATIVE_FITCHECK")!=nullptr;
+    huber_translations_device(scratchPool,stream,v,sel,&g);
+    if (fitCheck) {
+        double maxDiff = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            for (int axis = 0; axis < 2; ++axis) {
+                std::vector<double> y;
+                for (int tile : sel) y.push_back(V[k][2 * tile + axis]);
+                double beta = median(y);
+                std::vector<double> residual(y.size()), deviation(y.size()), weights(y.size());
+                auto updateWeights = [&]() {
+                    for (size_t j = 0; j < y.size(); ++j) residual[j] = y[j] - beta;
+                    const double center = median(residual);
+                    for (size_t j = 0; j < y.size(); ++j) deviation[j] = std::abs(residual[j] - center);
+                    const double scale = std::max(1e-4, 1.4826 * median(deviation));
+                    for (size_t j = 0; j < y.size(); ++j) {
+                        weights[j] = std::min(1.0, 1.345 * scale / std::max(std::abs(residual[j]), 1e-12));
+                    }
+                };
+                updateWeights();
+                for (int it = 0; it < 21; ++it) {
+                    double numerator = 0.0, denominator = 1e-9;
+                    for (size_t j = 0; j < y.size(); ++j) {
+                        numerator += weights[j] * y[j];
+                        denominator += weights[j];
+                    }
+                    beta = numerator / denominator;
+                    updateWeights();
+                }
+                maxDiff = std::max(maxDiff, std::abs(beta - g[k][axis]));
+            }
+        }
+        fprintf(stderr, "T2FITCHECK frame=%lld g_maxabs_diff=%.3e\n", (long long)ref.index, maxDiff);
     }
     // Symmetric full16 quadratic design has diagonal odd part and a 2x2 even block.
     double K=16,sum2=0,sum4=0;for(int k:ks){sum2+=k*k;sum4+=double(k)*k*k*k;}double det=K*sum4-sum2*sum2;std::vector<double> s2(N),s2c(N),weight(N),sig(N);for(int j=0;j<N;++j){double rss=0;for(int ax=0;ax<2;++ax){double b0=0,b1=0,b2=0;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax];b0+=z;b1+=ks[i]*z;b2+=ks[i]*ks[i]*z;}double c=(sum4*b0-sum2*b2)/det,u=b1/sum2,a=(K*b2-sum2*b0)/det;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax]-c-u*ks[i]-a*ks[i]*ks[i];rss+=z*z;}}s2[j]=rss/26;}
     vals.clear();for(int j:sel)if(tex[j]>0)vals.push_back(s2[j]*tex[j]);double ac;if(!vals.empty())ac=median(vals);else {std::vector<double> a,b;for(int j:inner){a.push_back(s2[j]);b.push_back(std::max(1.,tex[j]));}ac=median(a)*median(b);}vals.clear();for(int j:sel)vals.push_back(tex[j]);double floor=.05*std::max(1e-9,median(vals));for(int j=0;j<N;++j){s2c[j]=std::max(1e-6,(26*std::max(1e-6,s2[j])+8*ac/std::max(floor,tex[j]))/34);sig[j]=std::sqrt(s2c[j]);}for(int j:inner)weight[j]=1/s2c[j];
     std::vector<int> targets;for(int i=0;i<16;++i)if(mode=="full"||std::abs(ks[i])<=2)targets.push_back(i);int B=int(targets.size());std::vector<double> Y(size_t(B)*2*N),W(size_t(B)*N),S(size_t(B)*N),m(B),inv(size_t(B)*N);for(int b=0;b<B;++b){int k=targets[b];for(int j=0;j<N;++j){for(int ax=0;ax<2;++ax)Y[(b*2+ax)*N+j]=double(V[k][2*j+ax])-g[k][ax];W[b*N+j]=weight[j];S[b*N+j]=sig[j];}}
     Buf<double> dy,dw,ds,dz(scratchPool,size_t(B)*N);dy.put(scratchPool,Y,stream);dw.put(scratchPool,W,stream);ds.put(scratchPool,S,stream);ck((cudaError_t)dl_t2_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));auto z=dz.get(size_t(B)*N,stream);for(int b=0;b<B;++b){std::vector<double> row(z.begin()+b*N,z.begin()+(b+1)*N);double med=median(row);m[b]=std::max(.05,(std::isfinite(med)?med:1.)/(2*std::log(2.)));for(int j=0;j<N;++j){double scale=(4.685*sig[j])*std::sqrt(m[b]);inv[b*N+j]=1/(scale*scale);}}
-    bool domain=true;for(double x:Y)domain&=std::isfinite(x)&&std::abs(x)<=1e6;for(double x:weight)domain&=std::isfinite(x)&&(x==0||(x>=1e-12&&x<=1e6));for(double x:sig)domain&=std::isfinite(x)&&x>=1e-3&&x<=1e6;for(double x:m)domain&=std::isfinite(x)&&x>=.05&&x<=1e20;if(!domain){trace_buffer(dy,Y.size(),"domain-Y.f64",stream);std::ostringstream why;auto range=[&](const char* name,const std::vector<double>& a){auto mm=std::minmax_element(a.begin(),a.end());why<<" "<<name<<"=["<<*mm.first<<","<<*mm.second<<"]";};range("Y",Y);range("W",weight);range("sig",sig);range("m",m);why<<" tex_median="<<tm<<" confidence_a="<<ac;domainNote=why.str();bool safe=true;for(double x:Y)safe&=std::isfinite(x)&&std::isfinite(x*x);for(double x:weight)safe&=std::isfinite(x)&&x>=0;for(double x:sig)safe&=std::isfinite(x)&&x>0;for(double x:m)safe&=std::isfinite(x)&&x>0;for(double x:inv)safe&=std::isfinite(x)&&x>0;if(!safe){++domainErrors;throw std::runtime_error("T2 input outside finite native FP64 fit domain:"+domainNote);}++fp32DomainExits;}
+    bool domain=true;for(double x:Y)domain&=std::isfinite(x)&&std::abs(x)<=1e6;for(double x:weight)domain&=std::isfinite(x)&&(x==0||(x>=1e-12&&x<=1e6));for(double x:sig)domain&=std::isfinite(x)&&x>=1e-3&&x<=1e6;for(double x:m)domain&=std::isfinite(x)&&x>=.05&&x<=1e20;if(!domain){std::ostringstream why;auto range=[&](const char* name,const std::vector<double>& a){auto mm=std::minmax_element(a.begin(),a.end());why<<" "<<name<<"=["<<*mm.first<<","<<*mm.second<<"]";};range("Y",Y);range("W",weight);range("sig",sig);range("m",m);why<<" tex_median="<<tm<<" confidence_a="<<ac;domainNote=why.str();bool safe=true;for(double x:Y)safe&=std::isfinite(x)&&std::isfinite(x*x);for(double x:weight)safe&=std::isfinite(x)&&x>=0;for(double x:sig)safe&=std::isfinite(x)&&x>0;for(double x:m)safe&=std::isfinite(x)&&x>0;for(double x:inv)safe&=std::isfinite(x)&&x>0;if(!safe){++domainErrors;throw std::runtime_error("T2 input outside finite native FP64 fit domain:"+domainNote);}++fp32DomainExits;}
     Buf<double> dinv,dm,sharedW;dinv.put(scratchPool,inv,stream);dm.put(scratchPool,m,stream);sharedW.put(scratchPool,weight,stream);std::vector<std::vector<Buf<float>>> candidates(6);int radii[]={24,12,6,3,2,1};for(int c=0;c<6;++c){int r=radii[c];Buf<double> out(scratchPool,size_t(B)*2*N);if(!domain){if(mode=="box"){Buf<double> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_native_boxfit_fp64(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,6,stream));++fp64BoxFits;}else {std::vector<double> G((2*r+1)*(2*r+1)),seed(size_t(B)*N*2);std::vector<unsigned char> valid(size_t(B)*N);double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=std::exp(-(x*x+y*y)/(2*ss*ss));int error=dl_t2_native_median_seed64_host(Y.data(),W.data(),seed.data(),valid.data(),B,ny,nx,r);if(error)throw std::runtime_error("T2 invalid FP64 median-seed descriptor");Buf<double> dg,beta;dg.put(scratchPool,G,stream);beta.put(scratchPool,seed,stream);Buf<bool> finite(scratchPool,size_t(B)*N);std::unique_ptr<bool[]> hostFinite(new bool[size_t(B)*N]);for(size_t i=0;i<size_t(B)*N;++i)hostFinite[i]=valid[i]!=0;ck(cudaMemcpyAsync(finite.p,hostFinite.get(),sizeof(bool)*B*N,cudaMemcpyHostToDevice,stream));ck((cudaError_t)dl_t2_field_constant(dy.p,dw.p,ds.p,dm.p,dg.p,beta.p,finite.p,out.p,dinv.p,B,2,ny,nx,r,6,1,0.,4.685,stream));ck(cudaStreamSynchronize(stream));++fp64LocalFits;}}else if(mode=="box"){Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,6,stream));}else {std::vector<float> G((2*r+1)*(2*r+1));double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=float(std::exp(-(x*x+y*y)/(2*ss*ss)));Buf<float> dg;dg.put(scratchPool,G,stream);Buf<float4> scratch(scratchPool,size_t(B)*N);ck((cudaError_t)dl_t2_field_tiled_f32_rs(dy.p,dw.p,ds.p,dm.p,dg.p,dinv.p,out.p,scratch.p,B,ny,nx,r,6,0,4.685,stream));}auto result=out.get(size_t(B)*2*N,stream);for(int b=0;b<B;++b){std::vector<float> cv(2*N);for(int j=0;j<N;++j)for(int ax=0;ax<2;++ax)cv[2*j+ax]=float(result[(b*2+ax)*N+j]+g[targets[b]][ax]);Buf<float> d;d.put(scratchPool,cv,stream);candidates[c].push_back(std::move(d));}}
     {
         Buf<float> lvl_f(scratchPool,N);means<<<blocks(N),256,0,stream>>>(ref.image[0].b.p,lvl_f.p,h,w,oy,ox,nx,N);
@@ -386,7 +410,7 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
 }
 
 #include "t2_box_fit_impl.cuh"
-void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("T2 stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("T2 stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back()));}if(index==4){for(int i=0;i<int(ks.size());++i){trace_buffer(v[i],v[i].n,"vectors-"+std::to_string(ks[i])+".f32",stream);trace_buffer(dense[i],dense[i].n,"flow-"+std::to_string(ks[i])+".f32",stream);}}fit(v,ks,ref,oy,ox);if(index==8){for(int i=0;i<int(ks.size());++i)trace_buffer(v[i],v[i].n,"fitted-"+std::to_string(ks[i])+".f32",stream);}std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res,longRes;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
+void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("T2 stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("T2 stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back()));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res,longRes;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
     const bool fullWindow = mode == "full";
     {
         // Both chroma planes have the same sampling, grid and motion vectors.
