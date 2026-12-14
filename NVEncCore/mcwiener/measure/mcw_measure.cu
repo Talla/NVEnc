@@ -1,4 +1,4 @@
-#include "t2_measure.h"
+#include "mcw_measure.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -22,7 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace t2_measure {
+namespace mcw::measure {
 
 namespace {
 
@@ -67,11 +67,11 @@ constexpr double kCoverHi = 0.70;
 constexpr double kLevelSame = 0.03;
 
 inline void ck(cudaError_t e) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string("t2_measure CUDA error: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("mcw_measure CUDA error: ") + cudaGetErrorString(e));
 }
 
 inline void fk(cufftResult e) {
-    if (e != CUFFT_SUCCESS) throw std::runtime_error("t2_measure cuFFT error " + std::to_string(int(e)));
+    if (e != CUFFT_SUCCESS) throw std::runtime_error("mcw_measure cuFFT error " + std::to_string(int(e)));
 }
 
 template <class T>
@@ -679,7 +679,7 @@ void validate_frame(const FrameView& v, int w, int h, int sx, int sy) {
         if (!a.ptr || a.width != pw || a.height != ph || (a.bytes != 1 && a.bytes != 2) ||
             (a.step != 1 && a.step != 2) || a.bits < 1 || a.bits > 16 || a.shift < 0 ||
             a.bits + a.shift > a.bytes * 8 || a.pitch < size_t(pw) * a.bytes * a.step) {
-            throw std::runtime_error("t2_measure: invalid plane descriptor");
+            throw std::runtime_error("mcw_measure: invalid plane descriptor");
         }
     }
 }
@@ -977,7 +977,7 @@ struct Measurer::Impl {
         }
         for (int p = 0; p < 3; ++p) {
             if (geo[p].corners_host.empty()) {
-                throw std::runtime_error(std::string("t2_measure: plane ") + kPlaneNames[p] + " (" + std::to_string(geo[p].w) + "x" +
+                throw std::runtime_error(std::string("mcw_measure: plane ") + kPlaneNames[p] + " (" + std::to_string(geo[p].w) + "x" +
                                          std::to_string(geo[p].h) + ") has no " + std::to_string(kPsdTile) + "x" + std::to_string(kPsdTile) +
                                          " noise-spectrum tile inside its central region; the frame is too small to measure");
             }
@@ -1448,9 +1448,9 @@ struct Measurer::Impl {
     }
 
     ClipMeasurement finalize(cudaStream_t stream) {
-        if (finalized) throw std::runtime_error("t2_measure: finalize called twice");
+        if (finalized) throw std::runtime_error("mcw_measure: finalize called twice");
         finalized = true;
-        if (total_received == 0) throw std::runtime_error("t2_measure: decoded 0 frames");
+        if (total_received == 0) throw std::runtime_error("mcw_measure: decoded 0 frames");
         ensure_init(stream);
 
         if (!probe_done) {
@@ -1568,10 +1568,10 @@ struct Measurer::Impl {
 Measurer::Measurer(int width, int height, int sx, int sy, int bit_depth, const std::string& chroma, const MeasureConfig& cfg)
     : p(new Impl(width, height, sx, sy, bit_depth, chroma, cfg)) {
     if (width < 68 || height < 68 || (width % 4) || (height % 4)) {
-        throw std::runtime_error("t2_measure: dimensions must be >= 68 and divisible by 4");
+        throw std::runtime_error("mcw_measure: dimensions must be >= 68 and divisible by 4");
     }
     if (!((sx == 2 && sy == 2) || (sx == 2 && sy == 1) || (sx == 1 && sy == 1))) {
-        throw std::runtime_error("t2_measure: supports YUV420/422/444 only");
+        throw std::runtime_error("mcw_measure: supports YUV420/422/444 only");
     }
 }
 
@@ -2295,4 +2295,4 @@ int run_combine_cli(
     }
 }
 
-} // namespace t2_measure
+} // namespace mcw::measure

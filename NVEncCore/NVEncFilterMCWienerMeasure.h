@@ -1,11 +1,11 @@
 #pragma once
 #include "NVEncFilter.h"
 #include "rgy_prm.h"
-#include "t2measure/t2_measure.h"
+#include "mcwiener/measure/mcw_measure.h"
 
-class NVEncFilterParamT2Measure : public NVEncFilterParam {
+class NVEncFilterParamMCWienerMeasure : public NVEncFilterParam {
 public:
-    VppT2Measure t2Measure;
+    VppMCWMeasure mcwMeasure;
     rgy_rational<int> fps;
     int64_t expectedFrames = 0;
     CspColorRange colorRange = RGY_COLORRANGE_UNSPECIFIED;
@@ -14,13 +14,13 @@ public:
     std::string detectedMakeTag;
     std::string detectedModel;
     std::string detectedModelTag;
-    tstring print() const override { return t2Measure.print(); }
+    tstring print() const override { return mcwMeasure.print(); }
 };
 
-class NVEncFilterT2Measure : public NVEncFilter {
+class NVEncFilterMCWienerMeasure : public NVEncFilter {
 public:
-    NVEncFilterT2Measure();
-    ~NVEncFilterT2Measure();
+    NVEncFilterMCWienerMeasure();
+    ~NVEncFilterMCWienerMeasure();
     RGY_ERR init(shared_ptr<NVEncFilterParam> param, shared_ptr<RGYLog> log) override;
     uint64_t errorCount() const { return m_errors; }
     // One measurement covers the whole input: the pipeline must not drain (finalize) it for a resolution change.
@@ -29,7 +29,7 @@ protected:
     RGY_ERR run_filter(const RGYFrameInfo* input, RGYFrameInfo** output, int* count, cudaStream_t stream) override;
     void close() override;
 private:
-    std::unique_ptr<t2_measure::Measurer> m_measurer;
+    std::unique_ptr<mcw::measure::Measurer> m_measurer;
     int m_bits;
     bool m_finalized;
     uint64_t m_errors;

@@ -1,5 +1,5 @@
 // Device-side box-mode fit preparation (perf/mcwiener-box-device-fit, 2026-11-23).
-// Included inside namespace native_t2 after Buf/Image. Replaces the host Huber global translation
+// Included inside namespace mcw after Buf/Image. Replaces the host Huber global translation
 // (same definition: lower median (n-1)/2, MAD scale max(1e-4,1.4826*MAD), weights min(1,1.345*s/max(|r|,1e-12)),
 // 21 reweighting iterations and a denominator offset of 1e-9; sums use a fixed warp reduction).
 struct VecPtrs { const float* p[16]; };
@@ -49,10 +49,10 @@ static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stre
     Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
     const int nb=int((32LL*S+255)/256);
     huber_gather<<<nb,256,0,stream>>>(vp,dsel.p,S,y.p);
-    ck((cudaError_t)dl_t2_row_median(y.p,beta.p,32,S,S,1,1,stream));
+    ck((cudaError_t)dl_mcw_row_median(y.p,beta.p,32,S,S,1,1,stream));
     // MAD = median(|y - median(y)|) is invariant under beta shifts: median(y - beta) = median(y) - beta.
     huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
-    ck((cudaError_t)dl_t2_row_median(dev.p,mad.p,32,S,S,1,1,stream));
+    ck((cudaError_t)dl_mcw_row_median(dev.p,mad.p,32,S,S,1,1,stream));
     for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
     if(g_out){auto b=beta.get(32,stream);for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)(*g_out)[k][ax]=b[2*k+ax];}
     return beta;
@@ -78,9 +78,9 @@ static Buf<double> huber_translations_device_gpu(ScratchPool& pool,cudaStream_t 
     Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
     const int nb=int((32LL*S+255)/256);
     huber_gather<<<nb,256,0,stream>>>(vp,dsel,S,y.p);
-    ck((cudaError_t)dl_t2_row_median(y.p,beta.p,32,S,S,1,1,stream));
+    ck((cudaError_t)dl_mcw_row_median(y.p,beta.p,32,S,S,1,1,stream));
     huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
-    ck((cudaError_t)dl_t2_row_median(dev.p,mad.p,32,S,S,1,1,stream));
+    ck((cudaError_t)dl_mcw_row_median(dev.p,mad.p,32,S,S,1,1,stream));
     for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
     return beta;
 }
@@ -154,8 +154,8 @@ __global__ void __launch_bounds__(256) tile_texture_fused(const float* in,const 
     __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8];
     __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
     const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
-    if(tid<15)tw[tid]=T2_TW[tid];
-    if(tid==0){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
+    if(tid<15)tw[tid]=MCW_TW[tid];
+    if(tid==0){float vs,pt;int j0,j1;mcw_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
     int y=mirror_index(tile/nx*8-16-oy+(tid>>4),h),x=mirror_index(tile%nx*8-16-ox+(tid&15),w);
     float val=in[y*w+x],wtid=win[tid];
     float m=val*wtid;
@@ -168,10 +168,10 @@ __global__ void __launch_bounds__(256) tile_texture_fused(const float* in,const 
     for(int k=0;k<8;++k)mean+=red[k];
     b[idx]=make_float2((val-mean/64.f)*wtid,0.f);
     __syncthreads();
-    t2_fft16_shared(b,tmp,tw,0,1.f);
+    mcw_fft16_shared(b,tmp,tw,0,1.f);
     float2 sp=b[idx];
     float z=tid?(sp.x*sp.x+sp.y*sp.y):0.f;
-    float var_i=tid?(t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt)*0.125f):0.f;
+    float var_i=tid?(mcw_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt)*0.125f):0.f;
     float diff=z-var_i;
     #pragma unroll
     for(int o=16;o>0;o>>=1)diff+=__shfl_down_sync(0xffffffffu,diff,o);
@@ -188,8 +188,8 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
     __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8],ex[256];
     __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
     const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
-    if(tid<15)tw[tid]=T2_TW[tid];
-    if(tid==0){float vs,pt;int j0,j1;t2_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
+    if(tid<15)tw[tid]=MCW_TW[tid];
+    if(tid==0){float vs,pt;int j0,j1;mcw_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
     const int fx0=tid&15,fy0=tid>>4;const int fx=fx0>=8?fx0-16:fx0,fy=fy0>=8?fy0-16:fy0;
     const float wtid=win[tid];
     const int ty=tile/nx*8-16-oy+(tid>>4),tx=tile%nx*8-16-ox+(tid&15);
@@ -197,9 +197,9 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
     {
         int y=max(-96,min(h+95,ty)),x=max(-96,min(w+95,tx));float val=ref[mirror_index(y,h)*w+mirror_index(x,w)];
         float mean=score_block_sum(val*wtid,red,ex,exact);
-        b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);s0=b[idx];__syncthreads();
+        b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();mcw_fft16_shared(b,tmp,tw,0,1);s0=b[idx];__syncthreads();
     }
-    const float var_i=t2_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt);
+    const float var_i=mcw_eval_var_bin(vm.shape,tid,s_vscale,s_j0,s_j1,s_pt);
     const float vden=2*fmaxf(var_i/8.f,1e-12f);
     for(int bb=0;bb<B;++bb){
         int has_z=0,last_rx=0,last_ry=0;
@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
             if(!has_z||irx!=last_rx||iry!=last_ry){
                 int y=max(-96,min(h+95,ty+iry)),x=max(-96,min(w+95,tx+irx));float val=pp.nb[bb][mirror_index(y,h)*w+mirror_index(x,w)];
                 float mean=score_block_sum(val*wtid,red,ex,exact);
-                b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();t2_fft16_shared(b,tmp,tw,0,1);z_cached=b[idx];__syncthreads();
+                b[idx]=make_float2((val-mean/64.f)*wtid,0);__syncthreads();mcw_fft16_shared(b,tmp,tw,0,1);z_cached=b[idx];__syncthreads();
                 last_rx=irx;last_ry=iry;has_z=1;
             }
             float2 z=z_cached;

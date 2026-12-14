@@ -87,8 +87,8 @@
 #include "NVEncFilterSmooth.h"
 #include "NVEncFilterDenoiseFFT3D.h"
 #include "NVEncFilterSMDegrain.h"
-#include "NVEncFilterT2.h"
-#include "NVEncFilterT2Measure.h"
+#include "NVEncFilterMCWiener.h"
+#include "NVEncFilterMCWienerMeasure.h"
 #include "NVEncFilterBSeam.h"
 #include "NVEncFilterMsmooth.h"
 #include "NVEncFilterNvvfx.h"
@@ -586,7 +586,7 @@ RGY_ERR NVEncCore::InitInput(InEncodeVideoParam *inputParam, DeviceCodecCsp& HWD
 
     //入力モジュールが、エンコーダに返すべき色空間をセット
     const bool bOutputHighBitDepth = encodeIsHighBitDepth(inputParam);
-    if (inputParam->lossless || inputParam->vpp.t2.enable || inputParam->vpp.t2Measure.enable || inputParam->vpp.bseam.enable
+    if (inputParam->lossless || inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable || inputParam->vpp.bseam.enable
         || (RGY_CSP_CHROMA_FORMAT[inputParam->outputCsp] == RGY_CHROMAFMT_RGB || RGY_CSP_CHROMA_FORMAT[inputParam->outputCsp] == RGY_CHROMAFMT_RGB_PACKED)
         || rgy_csp_has_alpha(inputParam->outputCsp)
         || inputParam->vpp.colorspace.enable) {
@@ -1742,7 +1742,7 @@ bool NVEncCore::enableCuvidResize(const InEncodeVideoParam *inputParam) const {
             || inputParam->vpp.hqdn3d.enable
             || inputParam->vpp.dct.enable
             || inputParam->vpp.smooth.enable
-            || inputParam->vpp.t2.enable
+            || inputParam->vpp.mcw.enable
             || inputParam->vpp.bseam.enable
             || inputParam->vpp.fft3d.enable
             || inputParam->vpp.msmooth.enable
@@ -3227,7 +3227,7 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     inputFrame.height = inputParam->input.srcHeight;
     inputFrame.csp = inputParam->input.csp;
     inputFrame.picstruct = inputParam->input.picstruct;
-    if(inputParam->vpp.t2.enable || inputParam->vpp.t2Measure.enable)inputFrame.bitdepth=inputParam->input.bitdepth;
+    if(inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable)inputFrame.bitdepth=inputParam->input.bitdepth;
     const int croppedWidth = inputFrame.width - inputParam->input.crop.e.left - inputParam->input.crop.e.right;
     const int croppedHeight = inputFrame.height - inputParam->input.crop.e.bottom - inputParam->input.crop.e.up;
     if (!cropRequired) {
@@ -3346,23 +3346,23 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     const sInputCrop *inputCrop = (cropRequired) ? &inputParam->input.crop : nullptr;
     const auto resize = std::make_pair(resizeWidth, resizeHeight);
     std::vector<std::unique_ptr<NVEncFilter>> vppCUDAFilters;
-    // T2 consumes the original native sampling/code domain. The subsequent
+    // MCWiener consumes the original native sampling/code domain. The subsequent
     // conversion filters negotiate the encoder's chroma and bit depth.
     if (inputParam->vpp.bseam.enable) {
         auto err = AddFilterCUDA(vppCUDAFilters, inputFrame, VppType::CL_BSEAM, inputParam, inputCrop, resize, VuiFiltered);
         if (err != RGY_ERR_NONE) return err;
     }
-    if(inputParam->vpp.t2.enable) {
-        auto err=AddFilterCUDA(vppCUDAFilters,inputFrame,VppType::CL_T2,inputParam,inputCrop,resize,VuiFiltered);
+    if(inputParam->vpp.mcw.enable) {
+        auto err=AddFilterCUDA(vppCUDAFilters,inputFrame,VppType::CL_MCW,inputParam,inputCrop,resize,VuiFiltered);
         if(err!=RGY_ERR_NONE)return err;
     }
-    if (inputParam->vpp.t2Measure.enable) {
-        auto err = AddFilterCUDA(vppCUDAFilters, inputFrame, VppType::CL_T2_MEASURE, inputParam, inputCrop, resize, VuiFiltered);
+    if (inputParam->vpp.mcwMeasure.enable) {
+        auto err = AddFilterCUDA(vppCUDAFilters, inputFrame, VppType::CL_MCW_MEASURE, inputParam, inputCrop, resize, VuiFiltered);
         if (err != RGY_ERR_NONE) return err;
     }
     const auto encCsp = GetEncoderCSP(inputParam);
-    // computed after B-seam/T2, which may have changed inputFrame.csp
-    const bool measureNullSink = inputParam->vpp.t2Measure.enable && inputParam->vpp.t2Measure.nullSink;
+    // computed after B-seam/MCWiener, which may have changed inputFrame.csp
+    const bool measureNullSink = inputParam->vpp.mcwMeasure.enable && inputParam->vpp.mcwMeasure.nullSink;
     const bool cspConvRequired = !measureNullSink && inputFrame.csp != encCsp;
     const bool useInputCspForDeint = inputParam->vpp.deintCsp == VppDeintCsp::Input && vpp_deinterlacer_filter_count_wo_vppnv(inputParam) > 0;
     const bool delayCspConvForDeint = useInputCspForDeint && cspConvRequired;
@@ -3381,7 +3381,7 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     auto filterCsp = normalizeFilterCsp(encCsp);
     auto firstFilterCsp = (useInputCspForDeint) ? normalizeFilterCsp(inputFrame.csp) : filterCsp;
     // MCWiener/B-seam alone on an input already in the encoder csp: no conversion round trip.
-    if((inputParam->vpp.t2.enable || inputParam->vpp.t2Measure.enable || inputParam->vpp.bseam.enable) && filterPipeline.empty() && inputFrame.csp==encCsp) filterCsp=encCsp;
+    if((inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable || inputParam->vpp.bseam.enable) && filterPipeline.empty() && inputFrame.csp==encCsp) filterCsp=encCsp;
     if (inputParam->vpp.afs.enable && RGY_CSP_CHROMA_FORMAT[inputFrame.csp] == RGY_CHROMAFMT_YUV444) {
         firstFilterCsp = (RGY_CSP_BIT_DEPTH[inputFrame.csp] > 8) ? RGY_CSP_YUV444_16 : RGY_CSP_YUV444;
         if (!delayCspConvForDeint) {
@@ -4528,10 +4528,10 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         cufilters.push_back(std::move(filter));
         return RGY_ERR_NONE;
     }
-    if (vppType == VppType::CL_T2) {
-        unique_ptr<NVEncFilter> filter(new NVEncFilterT2());
-        shared_ptr<NVEncFilterParamT2> param(new NVEncFilterParamT2());
-        param->t2 = inputParam->vpp.t2;
+    if (vppType == VppType::CL_MCW) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMCWiener());
+        shared_ptr<NVEncFilterParamMCWiener> param(new NVEncFilterParamMCWiener());
+        param->mcw = inputParam->vpp.mcw;
         param->frameIn = inputFrame; param->frameOut = inputFrame;
         param->baseFps = m_encFps; param->bOutOverwrite = false;
         NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
@@ -4539,10 +4539,10 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         m_pLastFilterParam=param; inputFrame=param->frameOut;
         cufilters.push_back(std::move(filter)); return RGY_ERR_NONE;
     }
-    if (vppType == VppType::CL_T2_MEASURE) {
-        unique_ptr<NVEncFilter> filter(new NVEncFilterT2Measure());
-        shared_ptr<NVEncFilterParamT2Measure> param(new NVEncFilterParamT2Measure());
-        param->t2Measure = inputParam->vpp.t2Measure;
+    if (vppType == VppType::CL_MCW_MEASURE) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMCWienerMeasure());
+        shared_ptr<NVEncFilterParamMCWienerMeasure> param(new NVEncFilterParamMCWienerMeasure());
+        param->mcwMeasure = inputParam->vpp.mcwMeasure;
         param->fps = m_encFps;
         param->colorRange = vuiInfo.colorrange;
         param->inputFilename = inputParam->common.inputFilename;
@@ -6059,7 +6059,7 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
         PrintMes(RGY_LOG_DEBUG, _T("Set Process priority: %s.\n"), rgy_thread_priority_mode_to_str(priority));
     }
 
-    m_measureNullSink = inputParam->vpp.t2Measure.enable && inputParam->vpp.t2Measure.nullSink;
+    m_measureNullSink = inputParam->vpp.mcwMeasure.enable && inputParam->vpp.mcwMeasure.nullSink;
     m_nAVSyncMode = inputParam->common.AVSyncMode;
     m_nProcSpeedLimit = inputParam->ctrl.procSpeedLimit;
     m_taskPerfMonitor = inputParam->ctrl.taskPerfMonitor;
@@ -6953,7 +6953,7 @@ RGY_ERR NVEncCore::Encode() {
     }
     for (const auto& vppblock : m_vpFilters) {
         for (const auto& filter : vppblock.vppnv) {
-            if (auto meas = dynamic_cast<const NVEncFilterT2Measure *>(filter.get())) {
+            if (auto meas = dynamic_cast<const NVEncFilterMCWienerMeasure *>(filter.get())) {
                 if (meas->errorCount() > 0) {
                     err = RGY_ERR_INVALID_DATA_TYPE;
                 }

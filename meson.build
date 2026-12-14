@@ -1040,8 +1040,8 @@ else
     'NVEncCore/NVEncFilterCurves.cpp',
     'NVEncCore/NVEncFilterCustom.cpp',
     'NVEncCore/NVEncFilterDelogo.cpp',
-    'NVEncCore/NVEncFilterT2.cpp',
-    'NVEncCore/NVEncFilterT2Measure.cpp',
+    'NVEncCore/NVEncFilterMCWiener.cpp',
+    'NVEncCore/NVEncFilterMCWienerMeasure.cpp',
     'NVEncCore/NVEncFilterBSeam.cpp',
     'NVEncCore/NVEncFilterDegrain.cpp',
     'NVEncCore/NVEncFilterDegrainCommon.cpp',
@@ -1263,15 +1263,15 @@ cuda_args += cuda_include_args
 
 # MCWiener uses the validated integer warp-reduction launchers (SM86+),
 # without changing the architecture/fast-math policy of other filters.
-t2_native_lib = static_library('mcwiener_native',
-  'NVEncCore/t2/t2_native.cu',
+mcw_native_lib = static_library('mcwiener_native',
+  'NVEncCore/mcwiener/mcw_native.cu',
   cuda_args: ['-gencode=arch=compute_86,code=compute_86', '--fmad=false', '--cudart=static', '-std=c++17'] + cuda_include_args,
   include_directories: common_include_dirs,
 )
 
 # MCWiener noise-profile measurer (measure= / combine=): plain FP64 reductions and cuFFT, no SM86 requirement.
-t2_measure_lib = static_library('mcwiener_measure',
-  'NVEncCore/t2measure/t2_measure.cu',
+mcw_measure_lib = static_library('mcwiener_measure',
+  'NVEncCore/mcwiener/measure/mcw_measure.cu',
   cuda_args: gpu_code_gen + ['--fmad=false', '--cudart=static', '-std=c++17'] + cuda_include_args,
   include_directories: common_include_dirs,
 )
@@ -1356,7 +1356,7 @@ executable(nvenc_probe ? 'nvencc-probe' : 'nvencc',
   link_args: ['-Wno-deprecated-gpu-targets'] + (nvenc_probe ? ['-static-libstdc++', '-static-libgcc'] : []),
   include_directories: common_include_dirs,
   dependencies: all_deps,
-  link_with: simd_libs + [t2_native_lib, t2_measure_lib, bseam_native_lib],
+  link_with: simd_libs + [mcw_native_lib, mcw_measure_lib, bseam_native_lib],
   install: true,
 )
 

@@ -48,7 +48,7 @@
 #include "NVEncParam.h"
 #include "NVEncUtil.h"
 #include "NVEncFilterAfs.h"
-#include "t2measure/t2_measure.h"
+#include "mcwiener/measure/mcw_measure.h"
 #include "NVEncCmd.h"
 #include "rgy_cmd_selftest.h"
 #include "rgy_help_selftest_cases.h"
@@ -614,19 +614,19 @@ int _tmain(int argc, TCHAR **argv) {
         }
     }
 
-    if (encPrm.vpp.t2Measure.combineEnable) {
+    if (encPrm.vpp.mcwMeasure.combineEnable) {
         std::vector<std::string> inputs;
-        for (const auto& p : encPrm.vpp.t2Measure.combineInputs) inputs.push_back(tchar_to_string(p));
+        for (const auto& p : encPrm.vpp.mcwMeasure.combineInputs) inputs.push_back(tchar_to_string(p));
         std::vector<std::string> warnings;
         std::string err;
-        int rc = t2_measure::run_combine_cli(
+        int rc = mcw::measure::run_combine_cli(
             inputs,
-            tchar_to_string(encPrm.vpp.t2Measure.output),
-            tchar_to_string(encPrm.vpp.t2Measure.pp),
-            tchar_to_string(encPrm.vpp.t2Measure.iso),
-            tchar_to_string(encPrm.vpp.t2Measure.camera),
-            tchar_to_string(encPrm.vpp.t2Measure.make),
-            tchar_to_string(encPrm.vpp.t2Measure.model),
+            tchar_to_string(encPrm.vpp.mcwMeasure.output),
+            tchar_to_string(encPrm.vpp.mcwMeasure.pp),
+            tchar_to_string(encPrm.vpp.mcwMeasure.iso),
+            tchar_to_string(encPrm.vpp.mcwMeasure.camera),
+            tchar_to_string(encPrm.vpp.mcwMeasure.make),
+            tchar_to_string(encPrm.vpp.mcwMeasure.model),
             &warnings, &err);
         for (const auto& w : warnings) {
             _ftprintf(stderr, _T("mcwiener combine warning: %s\n"), char_to_tstring(w).c_str());
@@ -637,7 +637,7 @@ int _tmain(int argc, TCHAR **argv) {
         }
         return 0;
     }
-    if (encPrm.vpp.t2Measure.enable) {
+    if (encPrm.vpp.mcwMeasure.enable) {
         // A measurement must see the camera noise: no denoise filter may run in the same session (the measurer is the first
         // filter, so later denoisers would only waste time on frames that nobody reads).
         const std::vector<std::pair<bool, const TCHAR *>> denoisers = {
@@ -672,7 +672,7 @@ int _tmain(int argc, TCHAR **argv) {
 #endif
             encPrm.codec_rgy = RGY_CODEC_RAW;
             encPrm.common.muxOutputFormat = _T("raw");
-            encPrm.vpp.t2Measure.nullSink = true;
+            encPrm.vpp.mcwMeasure.nullSink = true;
         }
     }
 

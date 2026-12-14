@@ -38,10 +38,10 @@ __global__ void sad_costs(const float *a, const float *b, const float *init,
 }
 
 __device__ void spline_weights(float t, float *w) {
-    float t2 = t * t, t3 = t2 * t;
+    float tSquared = t * t, t3 = tSquared * t;
     w[0] = (1 - t) * (1 - t) * (1 - t) / 6;
-    w[1] = (3 * t3 - 6 * t2 + 4) / 6;
-    w[2] = (-3 * t3 + 3 * t2 + 3 * t + 1) / 6;
+    w[1] = (3 * t3 - 6 * tSquared + 4) / 6;
+    w[2] = (-3 * t3 + 3 * tSquared + 3 * t + 1) / 6;
     w[3] = t3 / 6;
 }
 

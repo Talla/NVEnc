@@ -1,6 +1,6 @@
-// MCWiener nondefault lab-c ratio path; used_by: t2_native.cu
+// MCWiener nondefault lab-c ratio path; used_by: mcw_native.cu
 // rules: stock J4 body except explicitly scaled merge ratio; default path unchanged.
-__global__ void native_t2_main_merge_scaled(const float *ref, const float *win, MainArgs a,
+__global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainArgs a,
                               float noise_factor, double strength, float inv_cnt, float cnt_f, int divide,
                               const float2 *ws,
                               float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
@@ -11,18 +11,18 @@ __global__ void native_t2_main_merge_scaled(const float *ref, const float *win, 
     __shared__ float s_vscale, s_pt;
     __shared__ int s_j0, s_j1;
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
-    if (tid < 15) tw[tid] = T2_TW[tid];
+    if (tid < 15) tw[tid] = MCW_TW[tid];
     if (tid == 0) {
         float vs, pt; int j0, j1;
-        t2_load_var_tile(vm, tile, vs, j0, j1, pt);
+        mcw_load_var_tile(vm, tile, vs, j0, j1, pt);
         s_vscale = vs; s_pt = pt; s_j0 = j0; s_j1 = j1;
     }
-    t2_gather_window(ref, nullptr, win, tile, tid, h, w, oy, ox, nx, buf);
+    mcw_gather_window(ref, nullptr, win, tile, tid, h, w, oy, ox, nx, buf);
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
+    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
     float2 r = buf[idx], acc = r;
     float nn = 1.0f;
-    float var_i = t2_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
+    float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     double base_nv = double(noise_factor) * double(var_i);
     double noise = base_nv * strength;
     double e_sub = base_nv * 0.125;
@@ -31,9 +31,9 @@ __global__ void native_t2_main_merge_scaled(const float *ref, const float *win, 
     if (fy >= 8) fy -= 16;
     for (int k = 0; k < a.k; ++k) {
         if (k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
-        t2_gather_window(a.img[k], a.shift[k], win, tile, tid, h, w, oy, ox, nx, buf);
+        mcw_gather_window(a.img[k], a.shift[k], win, tile, tid, h, w, oy, ox, nx, buf);
         __syncthreads();
-        t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
+        mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
         float2 z = buf[idx], z0 = buf[0];
         float angle = (2.0f * 3.14159265358979323846f / 16) *
                       (fx * a.frac[k][2 * tile] + fy * a.frac[k][2 * tile + 1]);
@@ -63,7 +63,7 @@ __global__ void native_t2_main_merge_scaled(const float *ref, const float *win, 
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
     buf[idx] = m;
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
     out[i] = buf[idx].x;
 }
 

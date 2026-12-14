@@ -1,5 +1,5 @@
-// Standalone test harness for t2_measure::Measurer & combine_measurements.
-#include "../NVEncCore/t2measure/t2_measure.h"
+// Standalone test harness for mcw::measure::Measurer & combine_measurements.
+#include "../NVEncCore/mcwiener/measure/mcw_measure.h"
 #include <cuda_runtime.h>
 #include <fstream>
 #include <iostream>
@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
             for (int i = 5; i < argc; ++i) inputs.push_back(argv[i]);
             std::vector<std::string> warnings;
             std::string err;
-            int rc = t2_measure::run_combine_cli(inputs, prof, pp, iso, "SIM", "SIM", "SIM", &warnings, &err);
+            int rc = mcw::measure::run_combine_cli(inputs, prof, pp, iso, "SIM", "SIM", "SIM", &warnings, &err);
             for (const auto& w : warnings) std::cerr << "WARN: " << w << "\n";
             if (rc != 0) throw std::runtime_error(err);
             return 0;
@@ -58,14 +58,14 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         ck(cudaStreamCreate(&stream), "cudaStreamCreate");
 
-        t2_measure::MeasureConfig cfg;
+        mcw::measure::MeasureConfig cfg;
         cfg.fps = fps;
         cfg.expected_frames = nframes;
         cfg.is_limited_range = limited;
         cfg.source_name = raw_path;
         cfg.source_path = raw_path;
 
-        t2_measure::Measurer meas(w, h, sx, sy, bits, chroma, cfg);
+        mcw::measure::Measurer meas(w, h, sx, sy, bits, chroma, cfg);
 
         void* d_y = nullptr;
         void* d_u = nullptr;
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
             }
             ck(cudaStreamSynchronize(stream), "sync upload");
 
-            t2_measure::FrameView fv{};
+            mcw::measure::FrameView fv{};
             fv.plane[0] = { d_y, p_y, w, h, bytes, shift, bits, 1 };
             if (semi_high) {
                 fv.plane[1] = { d_u, p_u, cw, ch, bytes, shift, bits, 2 };
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
         }
 
         auto res = meas.finalize(stream);
-        t2_measure::write_json_atomic(out_json, t2_measure::to_json(res));
+        mcw::measure::write_json_atomic(out_json, mcw::measure::to_json(res));
 
         cudaFree(d_y);
         cudaFree(d_u);

@@ -224,8 +224,8 @@ enum class VppType : int {
     CL_DENOISE_SMOOTH,
     CL_DENOISE_FFT3D,
     CL_SMDEGRAIN,
-    CL_T2,
-    CL_T2_MEASURE,
+    CL_MCW,
+    CL_MCW_MEASURE,
     CL_BSEAM,
     CL_DEGRAIN,
     CL_DEGRAIN_ANALYZE,
@@ -2969,16 +2969,16 @@ struct VppBSeam {
     bool enable = false;
 };
 
-struct VppT2 {
+struct VppMCW {
     bool enable = false;
     tstring mode = _T("box"), profile, pp, iso;
     double strength = 1.0; // Exact lab c: temporal disagreement-variance coefficient.
-    bool operator==(const VppT2& x) const { return enable==x.enable && mode==x.mode && profile==x.profile && pp==x.pp && iso==x.iso && strength==x.strength; }
-    bool operator!=(const VppT2& x) const { return !(*this==x); }
+    bool operator==(const VppMCW& x) const { return enable==x.enable && mode==x.mode && profile==x.profile && pp==x.pp && iso==x.iso && strength==x.strength; }
+    bool operator!=(const VppMCW& x) const { return !(*this==x); }
     tstring print() const { return strsprintf(_T("mcwiener: mode=%s, profile=%s, pp=%s, iso=%s, strength=%.17g"), mode.c_str(),profile.c_str(),pp.c_str(),iso.c_str(),strength); }
 };
 
-struct VppT2Measure {
+struct VppMCWMeasure {
     bool enable = false;
     bool combineEnable = false;
     bool nullSink = false;
@@ -2989,7 +2989,7 @@ struct VppT2Measure {
     int psdEvery = 5;
     double probeSeconds = 3.0;
     double fitFraction = 0.55;
-    bool operator==(const VppT2Measure& x) const {
+    bool operator==(const VppMCWMeasure& x) const {
         return enable == x.enable && combineEnable == x.combineEnable && nullSink == x.nullSink
             && output == x.output && pp == x.pp && iso == x.iso
             && camera == x.camera && make == x.make && model == x.model
@@ -2998,7 +2998,7 @@ struct VppT2Measure {
             && psdEvery == x.psdEvery && probeSeconds == x.probeSeconds
             && fitFraction == x.fitFraction;
     }
-    bool operator!=(const VppT2Measure& x) const { return !(*this == x); }
+    bool operator!=(const VppMCWMeasure& x) const { return !(*this == x); }
     tstring print() const {
         if (combineEnable) {
             return strsprintf(_T("mcwiener combine: profile=%s, pp=%s, iso=%s, inputs=%zu"),
@@ -4216,8 +4216,8 @@ struct RGYParamVpp {
     VppSmooth smooth;
     VppDenoiseFFT3D fft3d;
     VppSMDegrain smdegrain;
-    VppT2 t2;
-    VppT2Measure t2Measure;
+    VppMCW mcw;
+    VppMCWMeasure mcwMeasure;
     VppBSeam bseam;
     VppDegrain degrain;
     VppDegrain degrainAnalyze;

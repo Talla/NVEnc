@@ -6,7 +6,7 @@
 #include <vector>
 #include "../../json/json.hpp"
 
-namespace t2_measure {
+namespace mcw::measure {
 
 struct PlaneView {
     void* ptr = nullptr;
@@ -152,4 +152,4 @@ int run_combine_cli(
     std::vector<std::string>* out_warnings = nullptr,
     std::string* out_error = nullptr);
 
-} // namespace t2_measure
+} // namespace mcw::measure

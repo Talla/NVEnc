@@ -1,4 +1,4 @@
-// Experimental T2 deg0/P2 FP64 IRLS: direct neighbors, original Torch median.
+// Experimental MCWiener deg0/P2 FP64 IRLS: direct neighbors, original Torch median.
 // No fast math, preserve sqrt/divide/square Tukey expression. Reduction order
 // differs from Torch einsum and requires explicit candidate/output validation.
 #include <cuda_runtime.h>
@@ -53,7 +53,7 @@ __global__ void field_constant(const double* Y,const double* W,const double* S,
  }
  if(threadIdx.x==0){out[(b*P)*N+pos]=good&&finite[center]?bx:Y[(b*P)*N+pos];out[(b*P+1)*N+pos]=good&&finite[center]?by:Y[(b*P+1)*N+pos];}
 }
-extern "C" DL_EXPORT int dl_t2_field_constant(const double* Y,const double* W,const double* S,
+extern "C" DL_EXPORT int dl_mcw_field_constant(const double* Y,const double* W,const double* S,
  const double* M,const double* G,const double* init,const bool* finite,double* out,const double* inverse,
  int B,int P,int ny,int nx,int r,int iters,int algebra,double prior,double c,void* stream){
  if(algebra)field_constant<true><<<B*ny*nx,128,0,(cudaStream_t)stream>>>(Y,W,S,M,G,init,finite,out,inverse,B,P,ny,nx,r,iters,prior,c);
@@ -334,7 +334,7 @@ static int launch_tiled(const double* Y,const double* W,const double* S,const do
 }
 
 // field_backend "tiled_fp32": same kernels with the FP32 weight base float(W)*float(G32) (G32 = float Gaussian table). Additive export.
-extern "C" DL_EXPORT int dl_t2_field_tiled_f32(const double* Y,const double* W,const double* S,const double* M,const float* G32,
+extern "C" DL_EXPORT int dl_mcw_field_tiled_f32(const double* Y,const double* W,const double* S,const double* M,const float* G32,
  const double* inverse,double* out,void* medbuf_,int B,int ny,int nx,int r,int iters,double prior,double c,void* stream){
  if(B<1||ny<1||nx<1||iters==0||B>65535)return int(cudaErrorInvalidValue);
  cudaStream_t s=(cudaStream_t)stream;float4* medbuf=(float4*)medbuf_;
@@ -355,10 +355,10 @@ extern "C" DL_EXPORT int dl_t2_field_tiled_f32(const double* Y,const double* W,c
 }
 
 // field_backend "tiled_fp32" with median_select "radix": radius 24 median initializer by shared-memory radix select
-// (bit-identical to dl_t2_field_tiled_f32); every other radius forwards unchanged. Additive export.
-extern "C" DL_EXPORT int dl_t2_field_tiled_f32_rs(const double* Y,const double* W,const double* S,const double* M,const float* G32,
+// (bit-identical to dl_mcw_field_tiled_f32); every other radius forwards unchanged. Additive export.
+extern "C" DL_EXPORT int dl_mcw_field_tiled_f32_rs(const double* Y,const double* W,const double* S,const double* M,const float* G32,
  const double* inverse,double* out,void* medbuf_,int B,int ny,int nx,int r,int iters,double prior,double c,void* stream){
- if(r!=24)return dl_t2_field_tiled_f32(Y,W,S,M,G32,inverse,out,medbuf_,B,ny,nx,r,iters,prior,c,stream);
+ if(r!=24)return dl_mcw_field_tiled_f32(Y,W,S,M,G32,inverse,out,medbuf_,B,ny,nx,r,iters,prior,c,stream);
  if(B<1||ny<1||nx<1||iters==0||B>65535||!medbuf_)return int(cudaErrorInvalidValue);
  cudaStream_t s=(cudaStream_t)stream;float4* medbuf=(float4*)medbuf_;
  int e=launch_one<1,false,24,8,8,16,true,true>(Y,W,S,M,nullptr,inverse,out,medbuf,B,ny,nx,iters,prior,c,s,G32);
@@ -392,7 +392,7 @@ __global__ void scale_z2_kernel(const double* Y,const double* W,const double* S,
  z2[b*N+pos]=res;
 }
 
-extern "C" DL_EXPORT int dl_t2_scale_z2(const double* Y,const double* W,const double* S,double* z2,int B,int ny,int nx,void* stream){
+extern "C" DL_EXPORT int dl_mcw_scale_z2(const double* Y,const double* W,const double* S,double* z2,int B,int ny,int nx,void* stream){
  if(B<1||ny<1||nx<1||B>65535)return int(cudaErrorInvalidValue);
  dim3 blk(16,16),grid((nx+15)/16,(ny+15)/16,B);
  scale_z2_kernel<<<grid,blk,0,(cudaStream_t)stream>>>(Y,W,S,z2,ny,nx);
@@ -439,7 +439,7 @@ __global__ void row_median_kernel(const double* x,double* out,int n,long long rs
  if(threadIdx.x==0)out[blockIdx.x]=dl_key2d(prefix);
 }
 
-extern "C" DL_EXPORT int dl_t2_row_median(const double* x,double* out,int rows,int n,long long rs,long long cs,int nanmode,void* stream){
+extern "C" DL_EXPORT int dl_mcw_row_median(const double* x,double* out,int rows,int n,long long rs,long long cs,int nanmode,void* stream){
  if(rows<1||n<1||rows>65535)return int(cudaErrorInvalidValue);
  row_median_kernel<<<rows,512,0,(cudaStream_t)stream>>>(x,out,n,rs,cs,nanmode);
  return int(cudaGetLastError());
@@ -487,7 +487,7 @@ __global__ void boxfit_cols_update(const float* H,const double* Y,float* prev,un
   }
  }
 }
-extern "C" DL_EXPORT int dl_t2_boxfit_f32(const double* Y,const double* W,const double* inv,double* out,float* scratch,unsigned char* good,
+extern "C" DL_EXPORT int dl_mcw_boxfit_f32(const double* Y,const double* W,const double* inv,double* out,float* scratch,unsigned char* good,
  int B,int ny,int nx,int r,int iters,void* stream){
  if(B<1||ny<1||nx<1||r<0||r>24||iters<1)return int(cudaErrorInvalidValue);
  cudaStream_t s=(cudaStream_t)stream;const long long N=(long long)ny*nx;

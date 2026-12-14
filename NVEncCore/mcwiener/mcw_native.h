@@ -1,12 +1,12 @@
-// Native T2 engine. Image buffers are FP32 normalized code values; fit boundaries are FP64.
-// used_by: NVEncFilterT2.cpp, tests/t2_native_test.cpp
+// Native MCWiener engine. Image buffers are FP32 normalized code values; fit boundaries are FP64.
+// used_by: NVEncFilterMCWiener.cpp, tests/mcw_native_test.cpp
 // rules: one caller-owned CUDA stream; immutable owned history; no global mutable state.
 #pragma once
 #include <cuda_runtime.h>
 #include <memory>
 #include <string>
 #include <vector>
-namespace native_t2 {
+namespace mcw {
 struct PlaneModel {
     std::vector<double> levels, sigma;
     int psdSize = 0;

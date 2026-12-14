@@ -9,7 +9,7 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     Buf<unsigned char> dInner(scratchPool,N),dSel(scratchPool,N);
     Buf<int> dSelIdx(scratchPool,N),dSelCount(scratchPool,1);
     box_inner_tex<<<blocks(N),256,0,stream>>>(texture.p,nx,N,h,w,oy,ox,dInner.p,innerTex.p);
-    ck((cudaError_t)dl_t2_row_median(innerTex.p,dTm.p,1,N,N,1,1,stream));
+    ck((cudaError_t)dl_mcw_row_median(innerTex.p,dTm.p,1,N,N,1,1,stream));
     box_select_sel<<<blocks(N),256,0,stream>>>(texture.p,dInner.p,dTm.p,N,dSel.p);
     // Preserve tile order so Huber's FP64 reduction is repeatable.
     const thrust::counting_iterator<int> tileIndices(0);
@@ -25,29 +25,29 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     Buf<double> s2(scratchPool,N),ta(scratchPool,N),va(scratchPool,N),fa(scratchPool,N),fb(scratchPool,N),meds(scratchPool,4);
     box_s2<<<blocks(N),256,0,stream>>>(vp,kl,dg.p,N,K,sum2,sum4,det,s2.p);
     box_mark<<<blocks(N),256,0,stream>>>(texture.p,s2.p,dSel.p,dInner.p,N,ta.p,va.p,fa.p,fb.p);
-    double* arrs[4]={va.p,fa.p,fb.p,ta.p};for(int a=0;a<4;++a)ck((cudaError_t)dl_t2_row_median(arrs[a],meds.p+a,1,N,N,1,1,stream));
+    double* arrs[4]={va.p,fa.p,fb.p,ta.p};for(int a=0;a<4;++a)ck((cudaError_t)dl_mcw_row_median(arrs[a],meds.p+a,1,N,N,1,1,stream));
     auto mv=meds.get(4,stream);double ac=std::isnan(mv[0])?mv[1]*mv[2]:mv[0],floorv=.05*std::max(1e-9,mv[3]);
     std::vector<int> targets;for(int i=0;i<16;++i)if(std::abs(ks[i])<=2)targets.push_back(i);int B=int(targets.size());IntList16 tl{};for(int b=0;b<B;++b)tl.k[b]=targets[b];
     Buf<double> dy(scratchPool,size_t(B)*2*N),dw(scratchPool,size_t(B)*N),ds(scratchPool,size_t(B)*N),sharedW(scratchPool,N),dz(scratchPool,size_t(B)*N),mm(scratchPool,B),mmed(scratchPool,B),dinv(scratchPool,size_t(B)*N);Buf<int> flag(scratchPool,1);
     ck(cudaMemsetAsync(flag.p,0,sizeof(int),stream));
     box_prep<<<blocks(N),256,0,stream>>>(vp,tl,B,dg.p,texture.p,s2.p,dInner.p,N,ac,floorv,dy.p,dw.p,ds.p,sharedW.p,flag.p);
-    ck((cudaError_t)dl_t2_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));
-    ck((cudaError_t)dl_t2_row_median(dz.p,mmed.p,B,N,N,1,1,stream));
+    ck((cudaError_t)dl_mcw_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));
+    ck((cudaError_t)dl_mcw_row_median(dz.p,mmed.p,B,N,N,1,1,stream));
     box_m<<<1,32,0,stream>>>(mmed.p,B,2*std::log(2.),mm.p,flag.p);
     box_inv<<<blocks(B*N),256,0,stream>>>(ds.p,mm.p,B,N,dinv.p);
     if(flag.get(1,stream)[0])return false;
     const int radii[]={24,12,6,3,2,1};std::vector<Buf<float>> cand(6);
     for(int c=0;c<6;++c){
         Buf<double> out(scratchPool,size_t(B)*2*N);Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);
-        ck((cudaError_t)dl_t2_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,radii[c],6,stream));
+        ck((cudaError_t)dl_mcw_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,radii[c],6,stream));
         cand[c].size(scratchPool,size_t(B)*2*N);box_cand<<<blocks(B*N),256,0,stream>>>(out.p,dg.p,tl,B,N,cand[c].p);
     }
     Buf<float> E(scratchPool,size_t(B)*7*N);
     CandPtrs cp;for(int c=0;c<6;++c)cp.p[c]=cand[c].p;
     PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
-    score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,E.p,h,w,oy,ox,nx,N,std::getenv("T2_NATIVE_SCORE_EXACT")?1:0,vm);
+    score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,E.p,h,w,oy,ox,nx,N,std::getenv("MCW_SCORE_EXACT")?1:0,vm);
     const double thr=-2*std::log(.001);
-    static const bool scoreCheck=std::getenv("T2_NATIVE_FITCHECK")!=nullptr;
+    static const bool scoreCheck=std::getenv("MCW_FITCHECK")!=nullptr;
     if(scoreCheck){ // compare choices of the new score against the legacy score on the same inputs, apply the new ones
         Buf<float> var=vars(ref.image[0],0,oy,ox,false);
         Buf<float> E0(scratchPool,size_t(B)*7*N);Buf<unsigned char> chA(scratchPool,size_t(B)*N),chB(scratchPool,size_t(B)*N);
@@ -57,7 +57,7 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
         box_select<<<blocks(B*N),256,0,stream>>>(cp,vp,tl,B,N,E.p,dInner.p,thr,chB.p,0);
         auto a=chA.get(size_t(B)*N,stream),c2=chB.get(size_t(B)*N,stream);size_t mism=0,tot=0;auto im=dInner.get(N,stream);for(int b=0;b<B;++b)for(int j=0;j<N;++j)if(im[j]){++tot;mism+=a[size_t(b)*N+j]!=c2[size_t(b)*N+j];}
         auto eA=E0.get(size_t(B)*7*N,stream),eB=E.get(size_t(B)*7*N,stream);double maxrel=0;for(size_t i=0;i<eA.size();++i)maxrel=std::max(maxrel,double(std::abs(eA[i]-eB[i]))/std::max(1e-6,double(std::abs(eA[i]))));
-        fprintf(stderr,"T2SCORECHECK frame=%lld tiles=%zu choice_mismatch=%zu energy_max_rel_diff=%.3e\n",(long long)ref.index,tot,mism,maxrel);
+        fprintf(stderr,"MCW_SCORECHECK frame=%lld tiles=%zu choice_mismatch=%zu energy_max_rel_diff=%.3e\n",(long long)ref.index,tot,mism,maxrel);
     }
     box_select<<<blocks(B*N),256,0,stream>>>(cp,vp,tl,B,N,E.p,dInner.p,thr,nullptr,1);
     refined+=B;ck(cudaGetLastError());return true;

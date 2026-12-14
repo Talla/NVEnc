@@ -2,7 +2,7 @@
 // Included from temporal_kernels.cuh; uses its mirror_index and EXPORT.
 
 // Radix-2 DIT, FP32. Twiddles: stage 0 (len 2) 1 value, stage 1 (len 4) 2, stage 2 (len 8) 4, stage 3 (len 16) 8.
-__constant__ float2 T2_TW[15] = {
+__constant__ float2 MCW_TW[15] = {
     {1.0f, 0.0f},
     {1.0f, 0.0f},
     {6.123234262925839e-17f, -1.0f},
@@ -19,10 +19,10 @@ __constant__ float2 T2_TW[15] = {
     {-0.7071067690849304f, -0.7071067690849304f},
     {-0.9238795042037964f, -0.3826834261417389f}};
 
-__constant__ int T2_TW_OFF[4] = {0, 1, 3, 7};
+__constant__ int MCW_TW_OFF[4] = {0, 1, 3, 7};
 
-// 1D periodic 16-point Hann window: 0.5 - 0.5*cos(2*pi*i/16). 2D window = T2_HANN1D[y] * T2_HANN1D[x].
-__constant__ float T2_HANN1D[16] = {
+// 1D periodic 16-point Hann window: 0.5 - 0.5*cos(2*pi*i/16). 2D window = MCW_HANN1D[y] * MCW_HANN1D[x].
+__constant__ float MCW_HANN1D[16] = {
     0.0f, 0.03806023374435663f, 0.1464466094067262f, 0.3086582838174551f,
     0.5f, 0.6913417161825449f, 0.8535533905932737f, 0.9619397662556434f,
     1.0f, 0.9619397662556434f, 0.8535533905932737f, 0.6913417161825449f,
@@ -30,25 +30,25 @@ __constant__ float T2_HANN1D[16] = {
 };
 
 // Exact normalized 2D DFT of 16x16 periodic Hann window (W / W_00): purely real, nonzero on only 9/256 bins.
-__device__ __forceinline__ float t2_hann_basis(int tid) {
+__device__ __forceinline__ float mcw_hann_basis(int tid) {
     int fy = tid >> 4, fx = tid & 15;
     float wy = (fy == 0) ? 1.0f : ((fy == 1 || fy == 15) ? -0.5f : 0.0f);
     float wx = (fx == 0) ? 1.0f : ((fx == 1 || fx == 15) ? -0.5f : 0.0f);
     return wy * wx;
 }
 
-__device__ __forceinline__ int t2_bitrev4(int x) {
+__device__ __forceinline__ int mcw_bitrev4(int x) {
     return ((x & 1) << 3) | ((x & 2) << 1) | ((x & 4) >> 1) | ((x & 8) >> 3);
 }
 
 // One 16-point FFT per 16-lane group; lane l holds the bit-reversed input on entry and X[l] on exit.
-__device__ __forceinline__ float2 t2_fft16_reg(float2 v, int l, const float2 *tw, int inverse) {
+__device__ __forceinline__ float2 mcw_fft16_reg(float2 v, int l, const float2 *tw, int inverse) {
     #pragma unroll
     for (int stage = 0; stage < 4; ++stage) {
         int half = 1 << stage;
         float2 other = make_float2(__shfl_xor_sync(0xffffffffu, v.x, half, 16),
                                    __shfl_xor_sync(0xffffffffu, v.y, half, 16));
-        float2 w = tw[T2_TW_OFF[stage] + (l & (half - 1))];
+        float2 w = tw[MCW_TW_OFF[stage] + (l & (half - 1))];
         if (inverse) w.y = -w.y;
         bool up = (l & half) != 0;
         float2 b = up ? v : other, a = up ? other : v;
@@ -63,30 +63,30 @@ __device__ __forceinline__ float2 t2_fft16_reg(float2 v, int l, const float2 *tw
 // Separable 16x16 complex FFT of one tile per thread block (256 threads, one sample each).
 // Row stride 17 (one padding column) keeps the transpose and bit-reversed accesses bank-conflict free.
 // Entry: buf[y*17+x]. Exit: buf[k_y*17+k_x] with torch fft2 ordering and `scale` applied.
-__device__ __forceinline__ void t2_fft16_shared(float2 *buf, float2 *tmp, const float2 *tw, int inverse, float scale) {
+__device__ __forceinline__ void mcw_fft16_shared(float2 *buf, float2 *tmp, const float2 *tw, int inverse, float scale) {
     int tid = threadIdx.x, row = tid >> 4, l = tid & 15;
-    float2 v = t2_fft16_reg(buf[row * 17 + t2_bitrev4(l)], l, tw, inverse);
+    float2 v = mcw_fft16_reg(buf[row * 17 + mcw_bitrev4(l)], l, tw, inverse);
     tmp[l * 17 + row] = v;                     // transpose: rows of tmp are columns of buf
     __syncthreads();
-    float2 w = t2_fft16_reg(tmp[row * 17 + t2_bitrev4(l)], l, tw, inverse);
+    float2 w = mcw_fft16_reg(tmp[row * 17 + mcw_bitrev4(l)], l, tw, inverse);
     buf[l * 17 + row] = make_float2(w.x * scale, w.y * scale);
     __syncthreads();
 }
 
-__global__ void t2_fft16_kernel(const float2 *in, float2 *out, int count, int inverse) {
+__global__ void mcw_fft16_kernel(const float2 *in, float2 *out, int count, int inverse) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     int tile = blockIdx.x, tid = threadIdx.x, idx = (tid >> 4) * 17 + (tid & 15);
-    if (tid < 15) tw[tid] = T2_TW[tid];
+    if (tid < 15) tw[tid] = MCW_TW[tid];
     buf[idx] = in[tile * 256 + tid];
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, inverse, inverse ? 1.0f / 256.0f : 1.0f);
+    mcw_fft16_shared(buf, tmp, tw, inverse, inverse ? 1.0f / 256.0f : 1.0f);
     out[tile * 256 + tid] = buf[idx];
 }
 
 struct MainArgs { const float *img[16]; const long long *shift[16]; const float *frac[16]; int k; };
 
-// Clamp under an integer shift, mirror index otherwise (scaled-strength path; see t2_gather_window_c).
-__device__ __forceinline__ void t2_gather_window(const float *img, const long long *sh, const float *win,
+// Clamp under an integer shift, mirror index otherwise (scaled-strength path; see mcw_gather_window_c).
+__device__ __forceinline__ void mcw_gather_window(const float *img, const long long *sh, const float *win,
                                                  int tile, int tid, int h, int w, int oy, int ox, int nx, float2 *buf) {
     int y = (tile / nx) * 8 - 16 - oy + (tid >> 4);
     int x = (tile % nx) * 8 - 16 - ox + (tid & 15);
@@ -110,7 +110,7 @@ struct VarModel {
     const float *shape;
 };
 
-__device__ __forceinline__ void t2_load_var_tile(const VarModel &vm, int tile, float &v_scale, int &j0, int &j1, float &pt) {
+__device__ __forceinline__ void mcw_load_var_tile(const VarModel &vm, int tile, float &v_scale, int &j0, int &j1, float &pt) {
     float x = __ldg(vm.lvl + tile);
     float v;
     float x0 = __ldg(vm.xp), xlast = __ldg(vm.xp + vm.n_nlf - 1);
@@ -149,13 +149,13 @@ __device__ __forceinline__ void t2_load_var_tile(const VarModel &vm, int tile, f
     }
 }
 
-__device__ __forceinline__ float t2_eval_var_bin(const float *shape, int tid, float v_scale, int j0, int j1, float pt) {
+__device__ __forceinline__ float mcw_eval_var_bin(const float *shape, int tid, float v_scale, int j0, int j1, float pt) {
     float s0 = __ldg(shape + j0 * 256 + tid);
     float s = (j0 == j1) ? s0 : (s0 + pt * (__ldg(shape + j1 * 256 + tid) - s0));
     return v_scale * s;
 }
 
-__device__ __forceinline__ void t2_gather_window_c(const float *img, const long long *sh,
+__device__ __forceinline__ void mcw_gather_window_c(const float *img, const long long *sh,
                                                    int tile, int tid, int h, int w, int oy, int ox, int nx, float2 *buf) {
     int ry = tid >> 4, rx = tid & 15;
     int y = (tile / nx) * 8 - 16 - oy + ry;
@@ -167,12 +167,12 @@ __device__ __forceinline__ void t2_gather_window_c(const float *img, const long 
     } else {
         x = mirror_index(x, w); y = mirror_index(y, h);
     }
-    buf[ry * 17 + rx] = make_float2(img[y * w + x] * (T2_HANN1D[ry] * T2_HANN1D[rx]), 0.0f);
+    buf[ry * 17 + rx] = make_float2(img[y * w + x] * (MCW_HANN1D[ry] * MCW_HANN1D[rx]), 0.0f);
 }
 
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
 // per-neighbour order, write M (optional), n and the inverse-transformed real windowed tile.
-__global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, MainArgs a,
+__global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainArgs a,
                               float noise_factor, float inv_cnt, float cnt_f, int divide,
                               float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
                               VarModel vm) {
@@ -180,24 +180,24 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, MainAr
     __shared__ float s_vscale, s_pt;
     __shared__ int s_j0, s_j1;
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
-    if (tid < 15) tw[tid] = T2_TW[tid];
+    if (tid < 15) tw[tid] = MCW_TW[tid];
     if (tid == 0) {
         float vs, pt; int j0, j1;
-        t2_load_var_tile(vm, tile, vs, j0, j1, pt);
+        mcw_load_var_tile(vm, tile, vs, j0, j1, pt);
         s_vscale = vs; s_pt = pt; s_j0 = j0; s_j1 = j1;
     }
-    t2_gather_window_c(ref, nullptr, tile, tid, h, w, oy, ox, nx, buf);
+    mcw_gather_window_c(ref, nullptr, tile, tid, h, w, oy, ox, nx, buf);
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
+    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
     float2 r = buf[idx], acc = r;
     float nn = 1.0f;
-    float var_i = t2_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
+    float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     float nv = noise_factor * var_i;
     for (int k = 0; k < a.k; ++k) {
         if (k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
-        t2_gather_window_c(a.img[k], a.shift[k], tile, tid, h, w, oy, ox, nx, buf);
+        mcw_gather_window_c(a.img[k], a.shift[k], tile, tid, h, w, oy, ox, nx, buf);
         __syncthreads();
-        t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
+        mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
         float2 z = buf[idx];
         int fx = tid & 15, fy = tid >> 4;
         if (fx >= 8) fx -= 16;
@@ -207,7 +207,7 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, MainAr
         float s, c; __sincosf(angle, &s, &c);
         // Centred alignment: anchor the Hann-shaped brightness, ramp the detail only.
         // Exact Hann DFT basis W/W_00 is purely real and nonzero on only 9/256 bins.
-        float wb = t2_hann_basis(tid);
+        float wb = mcw_hann_basis(tid);
         if (wb != 0.0f) {
             float2 z0 = buf[0];
             float bx = z0.x * wb, by = z0.y * wb;
@@ -225,20 +225,20 @@ __global__ void __launch_bounds__(256, 6) t2_main_merge(const float *ref, MainAr
     float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
                       : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
     if (M) M[i] = m;
-    // Store the cleanup leftover variance (0.625*var_i)/nn directly in n[i] so t2_main_wiener
+    // Store the cleanup leftover variance (0.625*var_i)/nn directly in n[i] so mcw_main_wiener
     // skips all VarModel/D1 lookups and the division.
     n[i] = (0.625f * var_i) / nn;
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
     buf[idx] = m;
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
     out[i] = buf[idx].x;
 }
 
 // Kernel B: re-tile the pilot, FFT, apply the centred Wiener, inverse FFT.
-// Optional affine background (coarse Y): reads merged spatial tile from `out` (written by t2_main_merge)
+// Optional affine background (coarse Y): reads merged spatial tile from `out` (written by mcw_main_merge)
 // and pilot spatial tile before FFT, eliminating any extra IFFT.
-__global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const float *n,
+__global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const float *n,
                                const float *pilot, float *out,
                                int h, int w, int oy, int ox, int nx,
                                const float2 *aff_sx = nullptr, const float2 *aff_sy = nullptr,
@@ -246,8 +246,8 @@ __global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const 
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float red[4][8];
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
-    if (tid < 15) tw[tid] = T2_TW[tid];
-    t2_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
+    if (tid < 15) tw[tid] = MCW_TW[tid];
+    mcw_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
     float pt_val = buf[idx].x;
     float msx = 0.0f, msy = 0.0f, psx = 0.0f, psy = 0.0f;
     if (aff_sx) {
@@ -289,9 +289,9 @@ __global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const 
     } else {
         __syncthreads();
     }
-    t2_fft16_shared(buf, tmp, tw, 0, 1.0f);
+    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
     float2 p = buf[idx];
-    float b = t2_hann_basis(tid);
+    float b = mcw_hann_basis(tid);
     float bgx = 0.0f, bgy = 0.0f, pbx = 0.0f, pby = 0.0f;
     if (b != 0.0f) {
         bgx = M[tile * 256].x * b;
@@ -324,7 +324,7 @@ __global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const 
         bool touches_dc = ((fy <= 1 || fy == 15) && (fx <= 1 || fx == 15));
         power = psum * (touches_dc ? (1.0f / 8.0f) : (1.0f / 9.0f));
     }
-    // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from t2_main_merge.
+    // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from mcw_main_merge.
     float cvar = n[i];
     float g = power / fmaxf(power + cvar, 1e-30f);
     float2 m = M[i];
@@ -332,12 +332,12 @@ __global__ void __launch_bounds__(256, 6) t2_main_wiener(const float2 *M, const 
     __syncthreads(); // Ensure pbuf (aliased with tmp) and pilot DC bin are done before IFFT.
     buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
     __syncthreads();
-    t2_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
     out[i] = buf[idx].x;
 }
 
-// Deterministic overlap-add of real windowed tiles: same gather as t2_fold.
-__global__ void t2_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx) {
+// Deterministic overlap-add of real windowed tiles: same gather as mcw_fold.
+__global__ void mcw_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= h * w) return;
     int py = i / w + 16 + oy, px = i % w + 16 + ox;

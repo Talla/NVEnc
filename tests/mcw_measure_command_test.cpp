@@ -42,26 +42,26 @@ int main() {
             sArgsData args;
             int j = 0;
             require(parse_one_vpp_option(_T("vpp-mcwiener"), argv.data(), j, int(argv.size()), &back, &args) == 0, "reparse serialized");
-            require(back.t2Measure == v.t2Measure, "measure/combine parameters equal after round trip");
-            require(back.t2Measure.enable != back.t2Measure.combineEnable, "exactly one of measure/combine");
+            require(back.mcwMeasure == v.mcwMeasure, "measure/combine parameters equal after round trip");
+            require(back.mcwMeasure.enable != back.mcwMeasure.combineEnable, "exactly one of measure/combine");
             ++positive;
         }
         {   // values really parsed
             RGYParamVpp v;
             require(parse_one(&v, _T("measure=m.json,pp=P,iso=I,max_seconds=7.5,min_seconds=3,psd_every=2,probe_seconds=0,fit_fraction=0.6")) == 0, "parse");
-            require(v.t2Measure.maxSeconds == 7.5 && v.t2Measure.minSeconds == 3.0 && v.t2Measure.psdEvery == 2
-                    && v.t2Measure.probeSeconds == 0.0 && v.t2Measure.fitFraction == 0.6 && v.t2Measure.output == _T("m.json"), "option values");
+            require(v.mcwMeasure.maxSeconds == 7.5 && v.mcwMeasure.minSeconds == 3.0 && v.mcwMeasure.psdEvery == 2
+                    && v.mcwMeasure.probeSeconds == 0.0 && v.mcwMeasure.fitFraction == 0.6 && v.mcwMeasure.output == _T("m.json"), "option values");
             ++positive;
         }
         // ---- @list file: UTF-8 BOM, CRLF, comments, blank lines ----
-        write_file("t2_measure_command_test_list_bom.txt", std::string("\xEF\xBB\xBF" "a.json\r\n# comment\r\n\r\n  b c.json  \r\n"));
+        write_file("mcw_measure_command_test_list_bom.txt", std::string("\xEF\xBB\xBF" "a.json\r\n# comment\r\n\r\n  b c.json  \r\n"));
         {
             RGYParamVpp v;
-            require(parse_one(&v, _T("combine=@t2_measure_command_test_list_bom.txt,profile=p.json,pp=P,iso=I")) == 0, "list with BOM accepted");
-            require(v.t2Measure.combineInputs.size() == 2 && v.t2Measure.combineInputs[0] == _T("a.json") && v.t2Measure.combineInputs[1] == _T("b c.json"), "BOM stripped, entries trimmed");
+            require(parse_one(&v, _T("combine=@mcw_measure_command_test_list_bom.txt,profile=p.json,pp=P,iso=I")) == 0, "list with BOM accepted");
+            require(v.mcwMeasure.combineInputs.size() == 2 && v.mcwMeasure.combineInputs[0] == _T("a.json") && v.mcwMeasure.combineInputs[1] == _T("b c.json"), "BOM stripped, entries trimmed");
             ++positive;
         }
-        write_file("t2_measure_command_test_list_u16.txt", std::string("\xFF\xFE" "a\0.\0j\0s\0o\0n\0", 14));
+        write_file("mcw_measure_command_test_list_u16.txt", std::string("\xFF\xFE" "a\0.\0j\0s\0o\0n\0", 14));
         // ---- rejected options ----
         const TCHAR *bad[] = {
             _T("measure=m.json,profile=p.json"),                       // profile= with measure=
@@ -81,8 +81,8 @@ int main() {
             _T("combine=a.json,pp=P,iso=I"),                           // profile missing
             _T("combine=a.json,out=p.json,pp=P,iso=I"),                // out= is not an option
             _T("combine=a.json,profile=p.json,pp=P,iso=I,max_seconds=5"), // measure-only key
-            _T("combine=@t2_measure_command_test_missing_list.txt,profile=p.json,pp=P,iso=I"),
-            _T("combine=@t2_measure_command_test_list_u16.txt,profile=p.json,pp=P,iso=I"),
+            _T("combine=@mcw_measure_command_test_missing_list.txt,profile=p.json,pp=P,iso=I"),
+            _T("combine=@mcw_measure_command_test_list_u16.txt,profile=p.json,pp=P,iso=I"),
         };
         for (const TCHAR *value : bad) {
             RGYParamVpp v;
@@ -104,8 +104,8 @@ int main() {
             require(parse_one(&v, _T("mode=box,profile=a.json,pp=P,iso=I")) != 0, "mode after measure rejected");
             ++negative;
         }
-        std::remove("t2_measure_command_test_list_bom.txt");
-        std::remove("t2_measure_command_test_list_u16.txt");
+        std::remove("mcw_measure_command_test_list_bom.txt");
+        std::remove("mcw_measure_command_test_list_u16.txt");
         std::cout << "{\"result\":\"PASS\",\"positive\":" << positive << ",\"negative\":" << negative << "}\n";
         return 0;
     } catch (const std::exception& e) {

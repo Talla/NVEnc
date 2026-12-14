@@ -1,4 +1,4 @@
-// FP32 T2 tile helpers: mirror indexing, coarse motion gather and the S1 guided chroma filter.
+// FP32 MCWiener tile helpers: mirror indexing, coarse motion gather and the S1 guided chroma filter.
 __device__ int mirror_index(int x, int n) {
     if (n == 1) return 0;
     int period = 2 * (n - 1), r = x % period;
@@ -94,4 +94,4 @@ EXPORT int dl_s1_guided(const float *g, const float *c, const float *eps, const 
     return (int)cudaGetLastError();
 }
 
-#include "t2_j4_kernels.cuh"
+#include "mcw_j4_kernels.cuh"

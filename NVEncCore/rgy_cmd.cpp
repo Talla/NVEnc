@@ -6990,7 +6990,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         vpp->bseam.enable = true;
         return 0;
     }
-    if ((IS_OPTION("vpp-mcwiener") || IS_OPTION("vpp-t2")) && ENCODER_NVENC) {
+    if (IS_OPTION("vpp-mcwiener") && ENCODER_NVENC) {
         if (i + 1 >= nArgNum || strInput[i + 1][0] == _T('-')) {
             print_cmd_error_invalid_value(option_name, _T("mode,profile,pp,iso or measure=/combine= are required")); return 1;
         }
@@ -7008,13 +7008,13 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
         if (isMeasure && isCombine) {
             print_cmd_error_invalid_value(option_name, _T("cannot mix measure= and combine=")); return 1;
         }
-        if ((isMeasure || isCombine) && vpp->t2.enable) {
+        if ((isMeasure || isCombine) && vpp->mcw.enable) {
             print_cmd_error_invalid_value(option_name, _T("measure=/combine= cannot be used together with a second --vpp-mcwiener mode=... (a measurement must not run on denoised frames)")); return 1;
         }
         if (isMeasure || isCombine) {
-            vpp->t2Measure = VppT2Measure();
-            vpp->t2Measure.enable = isMeasure;
-            vpp->t2Measure.combineEnable = isCombine;
+            vpp->mcwMeasure = VppMCWMeasure();
+            vpp->mcwMeasure.enable = isMeasure;
+            vpp->mcwMeasure.combineEnable = isCombine;
             std::set<tstring> seen;
             for (const auto& param : tokens) {
                 auto pos = param.find(_T('='));
@@ -7030,7 +7030,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (isCombine && (key == _T("max_seconds") || key == _T("min_seconds") || key == _T("probe_seconds") || key == _T("fit_fraction") || key == _T("psd_every"))) {
                     print_cmd_error_invalid_value(option_name, key + _T("= only applies to measure=")); return 1;
                 }
-                if (key == _T("measure")) vpp->t2Measure.output = val;
+                if (key == _T("measure")) vpp->mcwMeasure.output = val;
                 else if (key == _T("combine")) {
                     if (val[0] == _T('@')) {
                         std::ifstream lf(tchar_to_string(val.substr(1)));
@@ -7047,69 +7047,69 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                             }
                             while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
                             size_t s0 = 0; while (s0 < line.size() && (line[s0] == ' ' || line[s0] == '\t')) ++s0;
-                            if (s0 < line.size() && line[s0] != '#') vpp->t2Measure.combineInputs.push_back(char_to_tstring(line.substr(s0)));
+                            if (s0 < line.size() && line[s0] != '#') vpp->mcwMeasure.combineInputs.push_back(char_to_tstring(line.substr(s0)));
                         }
                     } else {
                         for (const auto& item : split(val, _T(";"))) {
-                            if (!item.empty()) vpp->t2Measure.combineInputs.push_back(item);
+                            if (!item.empty()) vpp->mcwMeasure.combineInputs.push_back(item);
                         }
                     }
-                    if (vpp->t2Measure.combineInputs.empty()) { print_cmd_error_invalid_value(option_name, param); return 1; }
+                    if (vpp->mcwMeasure.combineInputs.empty()) { print_cmd_error_invalid_value(option_name, param); return 1; }
                 }
-                else if (key == _T("profile")) vpp->t2Measure.output = val;
-                else if (key == _T("pp")) vpp->t2Measure.pp = val;
-                else if (key == _T("iso")) vpp->t2Measure.iso = val;
-                else if (key == _T("camera")) vpp->t2Measure.camera = val;
-                else if (key == _T("make")) vpp->t2Measure.make = val;
-                else if (key == _T("model")) vpp->t2Measure.model = val;
+                else if (key == _T("profile")) vpp->mcwMeasure.output = val;
+                else if (key == _T("pp")) vpp->mcwMeasure.pp = val;
+                else if (key == _T("iso")) vpp->mcwMeasure.iso = val;
+                else if (key == _T("camera")) vpp->mcwMeasure.camera = val;
+                else if (key == _T("make")) vpp->mcwMeasure.make = val;
+                else if (key == _T("model")) vpp->mcwMeasure.model = val;
                 else if (key == _T("max_seconds") || key == _T("min_seconds") || key == _T("probe_seconds") || key == _T("fit_fraction")) {
                     try {
                         std::string num = tchar_to_string(val); char* end = nullptr; double d = std::strtod(num.c_str(), &end);
                         if (end != num.c_str() + num.size() || !std::isfinite(d)) throw std::invalid_argument("float");
-                        if (key == _T("max_seconds")) { if (d <= 0.0) throw std::invalid_argument("max_seconds"); vpp->t2Measure.maxSeconds = d; }
-                        else if (key == _T("min_seconds")) { if (d <= 0.0) throw std::invalid_argument("min_seconds"); vpp->t2Measure.minSeconds = d; }
-                        else if (key == _T("probe_seconds")) { if (d < 0.0) throw std::invalid_argument("probe_seconds"); vpp->t2Measure.probeSeconds = d; }
-                        else { if (d <= 0.1 || d >= 0.9) throw std::invalid_argument("fit_fraction"); vpp->t2Measure.fitFraction = d; }
+                        if (key == _T("max_seconds")) { if (d <= 0.0) throw std::invalid_argument("max_seconds"); vpp->mcwMeasure.maxSeconds = d; }
+                        else if (key == _T("min_seconds")) { if (d <= 0.0) throw std::invalid_argument("min_seconds"); vpp->mcwMeasure.minSeconds = d; }
+                        else if (key == _T("probe_seconds")) { if (d < 0.0) throw std::invalid_argument("probe_seconds"); vpp->mcwMeasure.probeSeconds = d; }
+                        else { if (d <= 0.1 || d >= 0.9) throw std::invalid_argument("fit_fraction"); vpp->mcwMeasure.fitFraction = d; }
                     } catch (...) { print_cmd_error_invalid_value(option_name, param); return 1; }
                 }
                 else if (key == _T("psd_every")) {
                     try {
                         std::string num = tchar_to_string(val); char* end = nullptr; long v = std::strtol(num.c_str(), &end, 10);
                         if (end != num.c_str() + num.size() || v < 1) throw std::invalid_argument("psd_every");
-                        vpp->t2Measure.psdEvery = int(v);
+                        vpp->mcwMeasure.psdEvery = int(v);
                     } catch (...) { print_cmd_error_invalid_value(option_name, param); return 1; }
                 }
                 else { print_cmd_error_invalid_value(option_name, param); return 1; }
             }
             if (isMeasure) {
-                if (vpp->t2Measure.output.empty()) { print_cmd_error_invalid_value(option_name, _T("measure=<path> required")); return 1; }
-                if (vpp->t2Measure.maxSeconds < vpp->t2Measure.minSeconds) {
+                if (vpp->mcwMeasure.output.empty()) { print_cmd_error_invalid_value(option_name, _T("measure=<path> required")); return 1; }
+                if (vpp->mcwMeasure.maxSeconds < vpp->mcwMeasure.minSeconds) {
                     print_cmd_error_invalid_value(option_name, _T("max_seconds must not be smaller than min_seconds (defaults: max_seconds=10, min_seconds=2)")); return 1;
                 }
-                if (vpp->t2Measure.pp.empty() != vpp->t2Measure.iso.empty()) { print_cmd_error_invalid_value(option_name, _T("pp and iso must be specified together")); return 1; }
+                if (vpp->mcwMeasure.pp.empty() != vpp->mcwMeasure.iso.empty()) { print_cmd_error_invalid_value(option_name, _T("pp and iso must be specified together")); return 1; }
             } else {
-                if (vpp->t2Measure.output.empty() || vpp->t2Measure.pp.empty() || vpp->t2Measure.iso.empty()) {
+                if (vpp->mcwMeasure.output.empty() || vpp->mcwMeasure.pp.empty() || vpp->mcwMeasure.iso.empty()) {
                     print_cmd_error_invalid_value(option_name, _T("combine= requires profile=<path>,pp=<key>,iso=<entry>")); return 1;
                 }
             }
             return 0;
         }
-        if (vpp->t2Measure.enable || vpp->t2Measure.combineEnable) {
+        if (vpp->mcwMeasure.enable || vpp->mcwMeasure.combineEnable) {
             print_cmd_error_invalid_value(option_name, _T("mode=... cannot be used together with measure=/combine= (a measurement must not run on denoised frames)")); return 1;
         }
-        vpp->t2.enable = true;
+        vpp->mcw.enable = true;
         std::set<tstring> seen;
         for (const auto& param : tokens) {
             auto pos = param.find(_T('='));
             if (pos == tstring::npos) { print_cmd_error_invalid_value(option_name,param); return 1; }
             auto key = tolowercase(param.substr(0,pos)), val = param.substr(pos+1);
             if (val.empty() || !seen.insert(key).second) { print_cmd_error_invalid_value(option_name,param); return 1; }
-            if (key == _T("mode")) { if(val!=_T("plain") && val!=_T("box") && val!=_T("full")){print_cmd_error_invalid_value(option_name,param);return 1;} vpp->t2.mode=val; }
-            else if(key==_T("profile")) vpp->t2.profile=val;
-            else if(key==_T("pp")) vpp->t2.pp=val;
-            else if(key==_T("iso")) vpp->t2.iso=val;
+            if (key == _T("mode")) { if(val!=_T("plain") && val!=_T("box") && val!=_T("full")){print_cmd_error_invalid_value(option_name,param);return 1;} vpp->mcw.mode=val; }
+            else if(key==_T("profile")) vpp->mcw.profile=val;
+            else if(key==_T("pp")) vpp->mcw.pp=val;
+            else if(key==_T("iso")) vpp->mcw.iso=val;
             else if(key==_T("strength")) {
-                try {std::string numeric=tchar_to_string(val);char* end=nullptr;double c=std::strtod(numeric.c_str(),&end);if(end!=numeric.c_str()+numeric.size() || !std::isfinite(c) || c<0.0)throw std::invalid_argument("strength");vpp->t2.strength=c;}
+                try {std::string numeric=tchar_to_string(val);char* end=nullptr;double c=std::strtod(numeric.c_str(),&end);if(end!=numeric.c_str()+numeric.size() || !std::isfinite(c) || c<0.0)throw std::invalid_argument("strength");vpp->mcw.strength=c;}
                 catch(const std::exception&) {print_cmd_error_invalid_value(option_name,param);return 1;}
             }
             else { print_cmd_error_invalid_value(option_name,param); return 1; }
@@ -15422,13 +15422,13 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
         }
     }
     if (param->bseam.enable) cmd << _T(" --vpp-bseam");
-    if (param->t2.enable) {
-        cmd << _T(" --vpp-mcwiener \"mode=") << param->t2.mode << _T(",profile=") << param->t2.profile
-            << _T(",pp=") << param->t2.pp << _T(",iso=") << param->t2.iso << _T(",strength=") << std::setprecision(17) << param->t2.strength << _T("\"");
+    if (param->mcw.enable) {
+        cmd << _T(" --vpp-mcwiener \"mode=") << param->mcw.mode << _T(",profile=") << param->mcw.profile
+            << _T(",pp=") << param->mcw.pp << _T(",iso=") << param->mcw.iso << _T(",strength=") << std::setprecision(17) << param->mcw.strength << _T("\"");
     }
-    if (param->t2Measure.enable || param->t2Measure.combineEnable) {
-        const VppT2Measure& m = param->t2Measure;
-        const VppT2Measure def;
+    if (param->mcwMeasure.enable || param->mcwMeasure.combineEnable) {
+        const VppMCWMeasure& m = param->mcwMeasure;
+        const VppMCWMeasure def;
         tstring inputs;
         for (const auto& in : m.combineInputs) inputs += ((inputs.empty()) ? tstring() : tstring(_T(";"))) + in;
         tmp.str(tstring());
@@ -18278,7 +18278,7 @@ tstring gen_cmd_help_vpp() {
         _T("       make=/model=/camera= override detected values and are recorded as user-supplied.\n")
         _T("     combine= inherits make/model from clip measurements (uses majority and warns on disagreement) unless overridden; pp and iso stay explicit.\n")
         _T("     Filter (mode=) does not verify that profile camera/make/model matches input footage; any profile may be used with any clip.\n")
-        _T("     MCWiener (alias --vpp-t2); extended NLF/PSD/temporal profile required; progressive 8-bit or deeper YUV; encoder depth is applied after filtering.\n");
+        _T("     MCWiener; extended NLF/PSD/temporal profile required; progressive 8-bit or deeper YUV; encoder depth is applied after filtering.\n");
     str += _T("\n  [denoise] Denoise\n   --vpp-fft3d [<param1>=<value>][,<param2>=<value>][...]\n     FFT-domain spatial and temporal denoising.\n    main: sigma, amount, block_size, overlap, method, sharpen, scutoff\n    params\n");
     str += strsprintf(_T("      sigma=<float> Noise level for the highest frequencies (default: %.2f, range: 0..100)\n"), FILTER_DEFAULT_DENOISE_FFT3D_SIGMA);
     str += _T("      sigma2=<float> Noise level follows sigma when omitted (default: derived)\n");

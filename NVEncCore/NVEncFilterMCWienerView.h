@@ -1,5 +1,5 @@
 // Typed plane descriptors for the MCWiener filter and the MCWiener measurer, built from one RGYFrameInfo.
-// used_by: NVEncFilterT2.cpp, NVEncFilterT2Measure.cpp
+// used_by: NVEncFilterMCWiener.cpp, NVEncFilterMCWienerMeasure.cpp
 // rules: planes keep the nominal code unit of the surface: 16-bit surfaces (P010, P210, YUV444_16, YV12_16, ...)
 // carry nominal-bit codes in the high bits (shift = 16 - bits), 8..14-bit surfaces are low aligned (shift = 0).
 #pragma once
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace t2_view {
+namespace mcw_view {
 
 inline std::pair<int, int> sampling(RGY_CSP csp) {
     const auto c = RGY_CSP_CHROMA_FORMAT[csp];
@@ -29,7 +29,7 @@ inline int nominal_bits(const RGYFrameInfo& frame) {
     return cspBits;
 }
 
-// FrameViewT: native_t2::FrameView or t2_measure::FrameView (planes with ptr, pitch, width, height, bytes, shift, bits, step).
+// FrameViewT: mcw::FrameView or mcw::measure::FrameView (planes with ptr, pitch, width, height, bytes, shift, bits, step).
 // bitsOverride > 0 pins the nominal bit depth (the measurer fixes it at init from the filter input description).
 template<class FrameViewT>
 FrameViewT make_frame_view(const RGYFrameInfo& frame, int bitsOverride = 0) {
@@ -63,4 +63,4 @@ FrameViewT make_frame_view(const RGYFrameInfo& frame, int bitsOverride = 0) {
     return out;
 }
 
-} // namespace t2_view
+} // namespace mcw_view
