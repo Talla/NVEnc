@@ -292,9 +292,33 @@ extern "C" DL_EXPORT int dl_mcw_native_median_seed64_host(const double* Y,const 
  return 0;
 }
 
+static int smoothBandAxis(int dim) {
+    const int original = dim + 64;
+    for (int extra = 0; extra <= 128; extra += 4) {
+        const int size = original + extra;
+        int remainder = size;
+        for (const int prime : {2, 3, 5, 7}) {
+            while (remainder > 0 && remainder % prime == 0) remainder /= prime;
+        }
+        if (remainder == 1) return size;
+    }
+    return original;
+}
+
+static std::pair<int,int> bandGrid(int w, int h, int sx, int sy, bool fast) {
+    if (!fast) return {w + 64, h + 64};
+    if (w == 3840 && h == 2160 && sx == 2 && sy == 1) {
+        const char* grid = std::getenv("MCW_SMOOTH_GRID");
+        if (grid && std::strcmp(grid, "3920") == 0) return {3920, 2240};
+        if (grid && std::strcmp(grid, "4000") == 0) return {4000, 2304};
+        return {3920, 2240};
+    }
+    return {smoothBandAxis(w), smoothBandAxis(h)};
+}
+
 struct Engine::Impl {
     struct Source { int64_t index=-1; std::array<Image,3> image,coarse; std::vector<Image> pyr,coeff,conf; };
-    int h,w,sx,sy,device; std::string mode; const bool fast_path; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
+    int h,w,sx,sy,device; std::string mode; const bool fast_path; const std::pair<int,int> band_grid; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
     Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
@@ -314,7 +338,7 @@ struct Engine::Impl {
     }
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
-    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),fast_path(mode!="full"),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
+    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),fast_path(mode!="full"),band_grid(bandGrid(W,H,X,Y,fast_path)),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
     ~Impl(){
         for(auto& x:plans)cufftDestroy(x.second);
         for(auto& x:realPlans)cufftDestroy(x.second);
@@ -335,7 +359,7 @@ struct Engine::Impl {
         return plan;
     }
     Image decimateReal(const Image& a,int X,int Y){
-        const int hp=(h+64)/Y,wp=(w+64)/X,hc=(h+64)/4,wc=(w+64)/4;
+        const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=band_grid.second/4,wc=band_grid.first/4;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)), coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
@@ -347,7 +371,7 @@ struct Engine::Impl {
         return out;
     }
     void recombineReal(Image& a,Image& c,int X,int Y){
-        const int hp=(h+64)/Y,wp=(w+64)/X,hc=c.h,wc=c.w;
+        const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=c.h,wc=c.w;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
