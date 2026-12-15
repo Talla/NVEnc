@@ -15,6 +15,7 @@
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 #include <stdexcept>
 #include <cstdlib>
 #include <cstdio>
@@ -146,6 +147,50 @@ __global__ void to_complex(const float* in,float2* out,int n){int i=blockIdx.x*2
 __global__ void spectral_gain(float2* p,int h,int w,int sx,int sy,int spline){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int y=i/w,x=i%w;float fy=float(y<(h+1)/2?y:y-h)/h,fx=float(x<(w+1)/2?x:x-w)/w;float gain;if(spline)gain=36.f/((4+2*cosf(2*float(PI)*fy))*(4+2*cosf(2*float(PI)*fx)));else {float f=hypotf(fx/sx,fy/sy),lo=powf(2.f,-.25f)/12.f,hi=powf(2.f,.25f)/12.f;gain=f<=lo?1:f>=hi?0:.5f+.5f*cosf(float(PI)*(log2f(f)-log2f(lo))/.5f);}p[i].x*=gain;p[i].y*=gain;}
 __global__ void coarse_extract_full(const float2* in,float2* out,int hp,int wp,int hc,int wc,int area){int i=blockIdx.x*256+threadIdx.x;if(i>=hc*wc)return;int y=i/wc,x=i%wc,ky=y<(hc+1)/2?y:y-hc,kx=x<(wc+1)/2?x:x-wc;out[i]=abs(ky)*2>=hc||abs(kx)*2>=wc?make_float2(0,0):make_float2(in[((ky+hp)%hp)*wp+(kx+wp)%wp].x/area,in[((ky+hp)%hp)*wp+(kx+wp)%wp].y/area);}
 __global__ void coarse_embed_full(const float2* in,float2* out,int hp,int wp,int hc,int wc,int sx,int sy,int area){int i=blockIdx.x*256+threadIdx.x;if(i>=hp*wp)return;int y=i/wp,x=i%wp,ky=y<(hp+1)/2?y:y-hp,kx=x<(wp+1)/2?x:x-wp;float2 z=make_float2(0,0);float f=hypotf(float(kx)/wp/sx,float(ky)/hp/sy);if(abs(ky)*2<hc&&abs(kx)*2<wc&&f<powf(2.f,.25f)/12.f){z=in[((ky+hc)%hc)*wc+(kx+wc)%wc];z.x*=area;z.y*=area;}out[i]=z;}
+__device__ float band_frequency(int kx, int ky, int wp, int hp, int sx, int sy) {
+    return hypotf(float(kx)/wp/sx, float(ky)/hp/sy);
+}
+__device__ float band_low(float f) {
+    const float lo = powf(2.f,-.25f)/12.f, hi = powf(2.f,.25f)/12.f;
+    return f <= lo ? 1.f : f >= hi ? 0.f
+        : .5f + .5f*cosf(float(PI)*(log2f(f)-log2f(lo))/.5f);
+}
+__global__ void band_pad(const float* in, float* out, int h, int w, int hp, int wp, int py, int px) {
+    const int i = blockIdx.x*256 + threadIdx.x;
+    if (i < hp*wp) out[i] = in[mirror_index(i/wp-py,h)*w + mirror_index(i%wp-px,w)];
+}
+__global__ void band_extract(const float2* full, float2* coarse, int hp, int wp,
+                             int hc, int wc, int sx, int sy, int area) {
+    const int i = blockIdx.x*256 + threadIdx.x, pitch = wc/2+1;
+    if (i >= hc*pitch) return;
+    const int y = i/pitch, kx = i%pitch, ky = y < (hc+1)/2 ? y : y-hc;
+    float2 out = make_float2(0,0);
+    if (2*abs(ky) < hc && 2*kx < wc) {
+        const float2 v = full[((ky+hp)%hp)*(wp/2+1)+kx];
+        const float gain = band_low(band_frequency(kx,ky,wp,hp,sx,sy));
+        out = make_float2(v.x*gain/area,v.y*gain/area);
+    }
+    coarse[i] = out;
+}
+__global__ void band_delta(float2* full, const float2* coarse, int hp, int wp,
+                           int hc, int wc, int sx, int sy, int area) {
+    const int i = blockIdx.x*256 + threadIdx.x, pitch = wp/2+1;
+    if (i >= hp*pitch) return;
+    const int y = i/pitch, kx = i%pitch, ky = y < (hp+1)/2 ? y : y-hp;
+    const float f = band_frequency(kx,ky,wp,hp,sx,sy);
+    float2 out = make_float2(0,0);
+    if (2*abs(ky) < hc && 2*kx < wc && f < powf(2.f,.25f)/12.f) {
+        const float2 main = full[i], c = coarse[((ky+hc)%hc)*(wc/2+1)+kx];
+        const float gain = band_low(f);
+        out = make_float2(area*c.x-gain*main.x,area*c.y-gain*main.y);
+    }
+    full[i] = out;
+}
+__global__ void band_join(float* main, const float* delta, int h, int w,
+                          int hp, int wp, int py, int px) {
+    const int i = blockIdx.x*256 + threadIdx.x;
+    if (i < h*w) main[i] += delta[(i/w+py)*wp+i%w+px]/(hp*wp);
+}
 __global__ void subtract(float* a,const float* b,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n)a[i]-=b[i];}
 __global__ void crop_add(float* a,const float2* b,int h,int w,int hp,int wp,int py,int px){int i=blockIdx.x*256+threadIdx.x;if(i<h*w)a[i]+=b[(i/w+py)*wp+i%w+px].x/(hp*wp);}
 __global__ void gradient_products(const float* in,float* out,int h,int w){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int x=i%w,y=i/w;float gx=.5f*(in[y*w+min(w-1,x+1)]-in[y*w+max(0,x-1)]),gy=.5f*(in[min(h-1,y+1)*w+x]-in[max(0,y-1)*w+x]);out[i]=gx*gx;out[h*w+i]=gy*gy;out[2*h*w+i]=gx*gy;}
@@ -249,15 +294,57 @@ extern "C" DL_EXPORT int dl_mcw_native_median_seed64_host(const double* Y,const 
 
 struct Engine::Impl {
     struct Source { int64_t index=-1; std::array<Image,3> image,coarse; std::vector<Image> pyr,coeff,conf; };
-    int h,w,sx,sy,device; std::string mode; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
+    int h,w,sx,sy,device; std::string mode; const bool fast_path; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
     Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
+    std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans;
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
-    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
-    ~Impl(){for(auto& x:plans)cufftDestroy(x.second);}
+    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),fast_path(mode!="full"),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
+    ~Impl(){
+        for(auto& x:plans)cufftDestroy(x.second);
+        for(auto& x:realPlans)cufftDestroy(x.second);
+    }
+    cufftHandle realPlan(int H,int W,cufftType type){
+        const auto key = std::make_tuple(H,W,type);
+        auto it = realPlans.find(key);
+        if(it != realPlans.end()) return it->second;
+        cufftHandle plan;
+        fk(cufftPlan2d(&plan,H,W,type));
+        try {
+            fk(cufftSetStream(plan,stream));
+            realPlans.emplace(key,plan);
+        } catch (...) {
+            cufftDestroy(plan);
+            throw;
+        }
+        return plan;
+    }
+    Image decimateReal(const Image& a,int X,int Y){
+        const int hp=(h+64)/Y,wp=(w+64)/X,hc=(h+64)/4,wc=(w+64)/4;
+        Buf<float> pixels(scratchPool,size_t(hp)*wp);
+        Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)), coarse(scratchPool,size_t(hc)*(wc/2+1));
+        band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
+        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        band_extract<<<blocks(coarse.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
+        Image out(scratchPool,hc,wc);
+        fk(cufftExecC2R(realPlan(hc,wc,CUFFT_C2R),coarse.p,out.b.p));
+        divide<<<blocks(hc*wc),256,0,stream>>>(out.b.p,hc*wc,hc*wc);
+        return out;
+    }
+    void recombineReal(Image& a,Image& c,int X,int Y){
+        const int hp=(h+64)/Y,wp=(w+64)/X,hc=c.h,wc=c.w;
+        Buf<float> pixels(scratchPool,size_t(hp)*wp);
+        Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
+        band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
+        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        fk(cufftExecR2C(realPlan(hc,wc,CUFFT_R2C),c.b.p,coarse.p));
+        band_delta<<<blocks(full.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
+        fk(cufftExecC2R(realPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
+        band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
+    }
     void bind(cudaStream_t s){if(bound&&stream!=s)throw std::runtime_error("MCWiener stream changed within one filter instance");stream=s;bound=true;}
     void fft(Buf<float2>& b,int H,int W,bool inverse){auto key=std::make_pair(H,W);auto it=plans.find(key);if(it==plans.end()){cufftHandle plan;fk(cufftPlan2d(&plan,H,W,CUFFT_C2C));it=plans.emplace(key,plan).first;}fk(cufftSetStream(it->second,stream));fk(cufftExecC2C(it->second,b.p,b.p,inverse?CUFFT_INVERSE:CUFFT_FORWARD));}
     Buf<float>& kernel(float sig){int k=int(sig*10+.5f);auto it=gaussian.find(k);if(it==gaussian.end()){int r=int(std::ceil(3*sig));std::vector<float> v(2*r+1);float sum=0;for(int j=-r;j<=r;++j){v[j+r]=std::exp(-.5f*(j/sig)*(j/sig));sum+=v[j+r];}for(auto& x:v)x/=sum;Buf<float> b;b.put(scratchPool,v,stream);it=gaussian.emplace(k,std::move(b)).first;}return it->second;}
@@ -314,7 +401,7 @@ void Engine::Impl::constants(){
 
 void Engine::Impl::ingest(int64_t index,const FrameView& frame){
     constants();Source& s=ring[index%17];s.index=index;
-    for(int p=0;p<3;++p){auto& v=frame.plane[p];s.image[p]=Image(scratchPool,v.height,v.width);read_plane<<<blocks(v.height*v.width),256,0,stream>>>(v,s.image[p].b.p);s.coarse[p]=decimate(s.image[p],p?sx:1,p?sy:1);}
+    for(int p=0;p<3;++p){auto& v=frame.plane[p];s.image[p]=Image(scratchPool,v.height,v.width);read_plane<<<blocks(v.height*v.width),256,0,stream>>>(v,s.image[p].b.p);s.coarse[p]=fast_path ? decimateReal(s.image[p],p?sx:1,p?sy:1) : decimate(s.image[p],p?sx:1,p?sy:1);}
     s.pyr.clear();s.coeff.clear();s.conf.clear();Image g=blur(s.image[0],1.f);s.pyr.push_back(down(g,4));for(int j=1;j<3;++j){Image b=blur(s.pyr.back(),.8f);s.pyr.push_back(down(b,2));}for(auto& a:s.pyr){s.coeff.push_back(spline(a));s.conf.push_back(conf(a));}ck(cudaGetLastError());
 }
 
@@ -449,7 +536,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
     s1(res);if(mode=="full"){s1(longRes);for(int p=0;p<3;++p){ // Preserve long-main coarse-band selection before coarse replacement.
         int H=res[p].h,W=res[p].w,hp=H+64,wp=W+64;Image delta(scratchPool,H,W);ck(cudaMemcpyAsync(delta.b.p,longRes[p].b.p,H*W*sizeof(float),cudaMemcpyDeviceToDevice,stream));subtract<<<blocks(H*W),256,0,stream>>>(delta.b.p,res[p].b.p,H*W);Buf<float2> spec(scratchPool,size_t(hp)*wp);pad_complex<<<blocks(hp*wp),256,0,stream>>>(delta.b.p,spec.p,H,W,hp,wp,32,32);fft(spec,hp,wp,false);spectral_gain<<<blocks(hp*wp),256,0,stream>>>(spec.p,hp,wp,p?sx:1,p?sy:1,0);fft(spec,hp,wp,true);crop_add<<<blocks(H*W),256,0,stream>>>(res[p].b.p,spec.p,H,W,hp,wp,32,32);
     }}
-    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
+    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);if(fast_path) recombineReal(res[p],c,p?sx:1,p?sy:1); else recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
 }
 Engine::Engine(int w,int h,int sx,int sy,const std::string& mode,Model model,double strength):p(new Impl(w,h,sx,sy,mode,std::move(model),strength)){if(!std::isfinite(strength)||strength<0)throw std::runtime_error("MCWiener strength must be finite and nonnegative (lab c)");if(w<68||h<68||w%4||h%4)throw std::runtime_error("MCWiener requires dimensions >=68 and divisible by four");if(mode!="plain"&&mode!="box"&&mode!="full")throw std::runtime_error("MCWiener unknown mode");}
 Engine::~Engine()=default;
