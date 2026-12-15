@@ -196,15 +196,20 @@ __global__ void box_cand(const double* out,const double* g,IntList16 targets,int
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long long)B*N)return;int b=int(i/N),j=int(i%N),k=targets.k[b];
     for(int ax=0;ax<2;++ax)cand[(long long)b*2*N+2*j+ax]=float(out[(b*2+ax)*(long long)N+j]+g[2*k+ax]);
 }
-// E layout: ((b*7)+c)*N+j; candidate c-1 of pair b: cand[c-1] + b*2N. In-place update of v[k] after all energies exist.
-struct CandPtrs { const float* p[6]; };
+// E layout: (pair * (R+1) + candidate) * N + tile. Slot zero is raw.
+constexpr int fitRadii[] = {24,12,6,3,2,1};
+constexpr int fitRadiusCount = sizeof(fitRadii)/sizeof(fitRadii[0]);
+struct CandPtrs {
+    const float* p[fitRadiusCount];
+    int count=fitRadiusCount;
+};
 __global__ void box_select(CandPtrs cp,VecPtrs vp,IntList16 targets,int B,int N,const float* E,const unsigned char* inner,double thr,unsigned char* choiceOut,int apply){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long long)B*N)return;int b=int(i/N),j=int(i%N),k=targets.k[b];
     float* vv=const_cast<float*>(vp.p[k]);
     float c0x=cp.p[0][(long long)b*2*N+2*j],c0y=cp.p[0][(long long)b*2*N+2*j+1];
     if(!inner[j]){if(choiceOut)choiceOut[(long long)b*N+j]=255;if(apply){vv[2*j]=c0x;vv[2*j+1]=c0y;}return;}
-    const float* e=E+(long long)b*7*N+j;float best=e[0];for(int c=1;c<7;++c)best=fminf(best,e[(long long)c*N]);
-    int choice=0;for(int c=1;c<7;++c)if((double(e[(long long)c*N])-double(best))*255<=thr){choice=c;break;}
+    const int stride=cp.count+1;const float* e=E+(long long)b*stride*N+j;float best=e[0];for(int c=1;c<cp.count+1;++c)best=fminf(best,e[(long long)c*N]);
+    int choice=0;for(int c=1;c<cp.count+1;++c)if((double(e[(long long)c*N])-double(best))*255<=thr){choice=c;break;}
     if(choiceOut)choiceOut[(long long)b*N+j]=(unsigned char)choice;
     if(choice&&apply){vv[2*j]=cp.p[choice-1][(long long)b*2*N+2*j];vv[2*j+1]=cp.p[choice-1][(long long)b*2*N+2*j+1];}
 }
@@ -279,7 +284,7 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
     for(int bb=0;bb<B;++bb){
         int has_z=0,last_rx=0,last_ry=0;
         float2 z_cached=make_float2(0.f,0.f);
-        for(int c=0;c<7;++c){
+        for(int c=0;c<cp.count+1;++c){
             const float* vec=c==0?pp.v0[bb]:cp.p[c-1]+(size_t)bb*2*N;
             const float vx=vec[2*tile],vy=vec[2*tile+1];const float rx=nearbyintf(vx),ry=nearbyintf(vy);
             const int irx=(int)rx,iry=(int)ry;
@@ -293,7 +298,102 @@ __global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,
             float angle=2*float(3.14159265358979323846)/16*(fx*(vx-rx)+fy*(vy-ry)),sn,cs;__sincosf(angle,&sn,&cs);
             float dx=s0.x-(z.x*cs-z.y*sn),dy=s0.y-(z.x*sn+z.y*cs);
             float q=tid?(dx*dx+dy*dy)/vden:0;float sum=score_block_sum(q,red,ex,exact);
-            if(tid==0)E[((size_t)bb*7+c)*N+tile]=sum/255.f;
+            if(tid==0)E[((size_t)bb*(cp.count+1)+c)*N+tile]=sum/255.f;
         }
     }
+}
+
+
+struct ScoreShift {
+    int x,y,group,duplicate;
+    float dx,dy;
+};
+
+__global__ void __launch_bounds__(256) score_grouped(const float* ref,PairPtrs pp,CandPtrs cp,int B,
+            const float* win,float* E,int h,int w,int oy,int ox,int nx,int N,VarModel vm) {
+    const int tile=blockIdx.x,tid=threadIdx.x;
+    const int originX=tile%nx*8-16-ox,originY=tile/nx*8-16-oy;
+    const int cx=originX+8,cy=originY+8;
+    if(cx<32||w-cx<32||cy<32||h-cy<32) return;
+
+    __shared__ float2 buf[272],tmp[272],tw[15],phaseX[16],phaseY[16];
+    __shared__ float red[8],vscale,pt,energies[fitRadiusCount+1];
+    __shared__ int j0,j1;
+    __shared__ ScoreShift shifts[fitRadiusCount+1];
+    const int xbin=tid&15,ybin=tid>>4,idx=ybin*17+xbin;
+    const int tx=originX+xbin,ty=originY+ybin;
+    if(tid<15) tw[tid]=MCW_TW[tid];
+    if(tid==0) mcw_load_var_tile(vm,tile,vscale,j0,j1,pt);
+    const float weight=win[tid];
+    const float val=ref[mirror_index(ty,h)*w+mirror_index(tx,w)];
+    const float mean=score_block_sum(val*weight,red,nullptr,0);
+    buf[idx]=make_float2((val-mean/64.f)*weight,0);
+    __syncthreads();
+    mcw_fft16_shared(buf,tmp,tw,0,1);
+    const float2 reference=buf[idx];
+    __syncthreads();
+    const float denom=2*fmaxf(mcw_eval_var_bin(vm.shape,tid,vscale,j0,j1,pt)/8.f,1e-12f);
+    const int stride=cp.count+1;
+    for(int pair=0;pair<B;++pair) {
+        if(tid<stride) {
+            const float* v=tid?cp.p[tid-1]+size_t(pair)*2*N:pp.v0[pair];
+            const float vx=v[2*tile],vy=v[2*tile+1],rx=nearbyintf(vx),ry=nearbyintf(vy);
+            shifts[tid]={int(rx),int(ry),tid,tid,vx-rx,vy-ry};
+        }
+        __syncthreads();
+        if(tid==0) {
+            for(int c=1;c<stride;++c) {
+                auto& shift=shifts[c];
+                for(int prev=0;prev<c;++prev) {
+                    const auto& prior=shifts[prev];
+                    if(prior.x!=shift.x||prior.y!=shift.y) continue;
+                    shift.group=prior.group;
+                    if(prior.dx==shift.dx&&prior.dy==shift.dy) {
+                        shift.duplicate=prev;
+                        break;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        for(int group=0;group<stride;++group) {
+            if(shifts[group].group!=group) continue;
+            const int y=max(-96,min(h+95,ty+shifts[group].y));
+            const int x=max(-96,min(w+95,tx+shifts[group].x));
+            const float v=pp.nb[pair][mirror_index(y,h)*w+mirror_index(x,w)];
+            const float m=score_block_sum(v*weight,red,nullptr,0);
+            buf[idx]=make_float2((v-m/64.f)*weight,0);
+            __syncthreads();
+            mcw_fft16_shared(buf,tmp,tw,0,1);
+            const float2 z=buf[idx];
+            __syncthreads();
+            for(int c=group;c<stride;++c) {
+                if(shifts[c].group!=group) continue;
+                if(shifts[c].duplicate==c) {
+                    if(tid<32) {
+                        const int bin=tid&15,frequency=bin<8?bin:bin-16;
+                        const float delta=tid<16?shifts[c].dx:shifts[c].dy;
+                        float sn,cs;
+                        __sincosf((2.f*3.14159265358979323846f/16.f)*frequency*delta,&sn,&cs);
+                        (tid<16?phaseX:phaseY)[bin]=make_float2(cs,sn);
+                    }
+                    __syncthreads();
+                    const float2 px=phaseX[xbin],py=phaseY[ybin];
+                    const float cs=px.x*py.x-px.y*py.y,sn=px.x*py.y+px.y*py.x;
+                    const float dx=reference.x-(z.x*cs-z.y*sn),dy=reference.y-(z.x*sn+z.y*cs);
+                    const float energy=score_block_sum(tid?(dx*dx+dy*dy)/denom:0,red,nullptr,0);
+                    if(tid==0) energies[c]=energy/255.f;
+                }
+                if(tid==0) E[(size_t(pair)*stride+c)*N+tile]=energies[shifts[c].duplicate];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+static void launch_box_score(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,float* E,
+                            int h,int w,int oy,int ox,int nx,int N,VarModel vm,bool fast,cudaStream_t stream) {
+    const bool exact=std::getenv("MCW_SCORE_EXACT")!=nullptr;
+    if(fast&&!exact) score_grouped<<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,vm);
+    else score_multi<<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,exact,vm);
 }

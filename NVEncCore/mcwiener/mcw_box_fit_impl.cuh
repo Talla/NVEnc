@@ -36,27 +36,30 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     box_m<<<1,32,0,stream>>>(mmed.p,B,2*std::log(2.),mm.p,flag.p);
     box_inv<<<blocks(B*N),256,0,stream>>>(ds.p,mm.p,B,N,dinv.p);
     if(flag.get(1,stream)[0])return false;
-    const int radii[]={24,12,6,3,2,1};std::vector<Buf<float>> cand(6);
-    for(int c=0;c<6;++c){
+    CandPtrs cp{};const int R=cp.count,stride=R+1;std::vector<Buf<float>> cand(R);
+    for(int c=0;c<R;++c){
         Buf<double> out(scratchPool,size_t(B)*2*N);Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);
-        ck((cudaError_t)dl_mcw_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,radii[c],6,stream));
+        ck((cudaError_t)dl_mcw_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,fitRadii[c],6,stream));
         cand[c].size(scratchPool,size_t(B)*2*N);box_cand<<<blocks(B*N),256,0,stream>>>(out.p,dg.p,tl,B,N,cand[c].p);
     }
-    Buf<float> E(scratchPool,size_t(B)*7*N);
-    CandPtrs cp;for(int c=0;c<6;++c)cp.p[c]=cand[c].p;
+    Buf<float> E(scratchPool,size_t(B)*stride*N);
+    for(int c=0;c<R;++c)cp.p[c]=cand[c].p;
     PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
-    score_multi<<<N,256,0,stream>>>(ref.image[0].b.p,pp,cp,B,win.p,E.p,h,w,oy,ox,nx,N,std::getenv("MCW_SCORE_EXACT")?1:0,vm);
+    launch_box_score(ref.image[0].b.p,pp,cp,B,win.p,E.p,h,w,oy,ox,nx,N,vm,fast_path,stream);
     const double thr=-2*std::log(.001);
     static const bool scoreCheck=std::getenv("MCW_FITCHECK")!=nullptr;
     if(scoreCheck){ // compare choices of the new score against the legacy score on the same inputs, apply the new ones
         Buf<float> var=vars(ref.image[0],0,oy,ox,false);
-        Buf<float> E0(scratchPool,size_t(B)*7*N);Buf<unsigned char> chA(scratchPool,size_t(B)*N),chB(scratchPool,size_t(B)*N);
+        Buf<float> E0(scratchPool,size_t(B)*stride*N);Buf<unsigned char> chA(scratchPool,size_t(B)*N),chB(scratchPool,size_t(B)*N);
         for(int b=0;b<B;++b){int k=targets[b];Source& nb=ring[(ref.index+ks[k])%17];
-            for(int c=0;c<7;++c)score<<<N,256,0,stream>>>(ref.image[0].b.p,nb.image[0].b.p,c==0?v[k].p:cand[c-1].p+size_t(b)*2*N,win.p,var.p,E0.p+(size_t(b)*7+c)*N,h,w,oy,ox,nx);}
+            for(int c=0;c<stride;++c)score<<<N,256,0,stream>>>(ref.image[0].b.p,nb.image[0].b.p,c==0?v[k].p:cand[c-1].p+size_t(b)*2*N,win.p,var.p,E0.p+(size_t(b)*stride+c)*N,h,w,oy,ox,nx);}
         box_select<<<blocks(B*N),256,0,stream>>>(cp,vp,tl,B,N,E0.p,dInner.p,thr,chA.p,0);
         box_select<<<blocks(B*N),256,0,stream>>>(cp,vp,tl,B,N,E.p,dInner.p,thr,chB.p,0);
         auto a=chA.get(size_t(B)*N,stream),c2=chB.get(size_t(B)*N,stream);size_t mism=0,tot=0;auto im=dInner.get(N,stream);for(int b=0;b<B;++b)for(int j=0;j<N;++j)if(im[j]){++tot;mism+=a[size_t(b)*N+j]!=c2[size_t(b)*N+j];}
-        auto eA=E0.get(size_t(B)*7*N,stream),eB=E.get(size_t(B)*7*N,stream);double maxrel=0;for(size_t i=0;i<eA.size();++i)maxrel=std::max(maxrel,double(std::abs(eA[i]-eB[i]))/std::max(1e-6,double(std::abs(eA[i]))));
+        auto eA=E0.get(size_t(B)*stride*N,stream),eB=E.get(size_t(B)*stride*N,stream);double maxrel=0;for(int b=0;b<B;++b)for(int c=0;c<stride;++c)for(int j=0;j<N;++j)if(im[j]){
+            size_t i=(size_t(b)*stride+c)*N+j;
+            maxrel=std::max(maxrel,double(std::abs(eA[i]-eB[i]))/std::max(1e-6,double(std::abs(eA[i]))));
+        }
         fprintf(stderr,"MCW_SCORECHECK frame=%lld tiles=%zu choice_mismatch=%zu energy_max_rel_diff=%.3e\n",(long long)ref.index,tot,mism,maxrel);
     }
     box_select<<<blocks(B*N),256,0,stream>>>(cp,vp,tl,B,N,E.p,dInner.p,thr,nullptr,1);
