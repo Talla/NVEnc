@@ -457,6 +457,19 @@ void Engine::Impl::s1(std::array<Image,3>& res){
     const int nb=std::min(blocks(H*W),512);
     Buf<double> partials(scratchPool,nb);
     sum_f64_reduce<<<nb,256,0,stream>>>(g.b.p,H*W,partials.p);
+    if(fast_path){
+        Buf<float> e(scratchPool,2),t(scratchPool,2),a(scratchPool,2ull*H*W),b(scratchPool,2ull*H*W);
+        for(int p=1;p<3;++p)
+            s1_params_from_sum<<<1,1,0,stream>>>(partials.p,nb,H*W,xp[p].p,fp[p].p,int(xp[p].n),e.p+p-1,t.p+p-1);
+        Image cb(scratchPool,H,W),cr(scratchPool,H,W);
+        const dim3 block(S1BX,S1BY),grid((W+S1BX-1)/S1BX,(H+S1BY-1)/S1BY);
+        s1_separable<true><<<grid,block,0,stream>>>(g.b.p,res[1].b.p,res[2].b.p,e.p,nullptr,nullptr,a.p,b.p,H,W);
+        s1_separable<false><<<grid,block,0,stream>>>(g.b.p,res[1].b.p,res[2].b.p,t.p,a.p,b.p,cb.b.p,cr.b.p,H,W);
+        ck(cudaGetLastError());
+        res[1]=std::move(cb);
+        res[2]=std::move(cr);
+        return;
+    }
     Buf<float> e(scratchPool,1),t(scratchPool,1);Image a(scratchPool,H,W),b(scratchPool,H,W);
     for(int p=1;p<3;++p){s1_params_from_sum<<<1,1,0,stream>>>(partials.p,nb,H*W,xp[p].p,fp[p].p,int(xp[p].n),e.p,t.p);Image out(scratchPool,H,W);ck((cudaError_t)dl_s1_guided(g.b.p,res[p].b.p,e.p,t.p,a.b.p,b.b.p,out.b.p,H,W,device,stream));res[p]=std::move(out);}
 }

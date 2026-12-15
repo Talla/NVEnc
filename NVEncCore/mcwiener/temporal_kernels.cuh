@@ -143,6 +143,76 @@ __global__ void s1_q(const float *a, const float *b, const float *g, const float
     out[y * w + x] = fabsf(q - cv) > thr[0] ? cv : q;
 }
 
+// Separable 9-tap horizontal and vertical sums for both chroma planes.
+template<bool Moments>
+__global__ void s1_separable(const float* guide,const float* c0,const float* c1,const float* params,
+                             const float* a,const float* b,float* out0,float* out1,int h,int w) {
+    constexpr int channels=Moments?6:4, horizontalSize=S1TH*S1BX;
+    __shared__ float tiles[Moments?3:4][S1TH*S1TW];
+    __shared__ float horizontal[channels][horizontalSize];
+    const int x0=blockIdx.x*S1BX,y0=blockIdx.y*S1BY;
+    const int tid=threadIdx.y*S1BX+threadIdx.x;
+    const int n=h*w;
+    if constexpr(Moments) {
+        s1_load(guide,tiles[0],h,w,x0,y0);
+        s1_load(c0,tiles[1],h,w,x0,y0);
+        s1_load(c1,tiles[2],h,w,x0,y0);
+    } else {
+        s1_load(a,tiles[0],h,w,x0,y0);
+        s1_load(b,tiles[1],h,w,x0,y0);
+        s1_load(a+n,tiles[2],h,w,x0,y0);
+        s1_load(b+n,tiles[3],h,w,x0,y0);
+    }
+    __syncthreads();
+    for(int j=tid;j<horizontalSize;j+=S1BX*S1BY) {
+        const int base=j/S1BX*S1TW+j%S1BX;
+        float sum[channels]={};
+        #pragma unroll
+        for(int dx=0;dx<9;++dx) {
+            const int k=base+dx;
+            const float g=tiles[0][k],u=tiles[1][k],v=tiles[2][k];
+            sum[0]+=g;
+            sum[1]+=u;
+            sum[2]+=v;
+            if constexpr(Moments) {
+                sum[3]+=g*g;
+                sum[4]+=g*u;
+                sum[5]+=g*v;
+            } else {
+                sum[3]+=tiles[3][k];
+            }
+        }
+        #pragma unroll
+        for(int ch=0;ch<channels;++ch) horizontal[ch][j]=sum[ch];
+    }
+    __syncthreads();
+    const int x=x0+threadIdx.x,y=y0+threadIdx.y;
+    if(x>=w||y>=h) return;
+    float mean[channels];
+    #pragma unroll
+    for(int ch=0;ch<channels;++ch) {
+        float total=0;
+        #pragma unroll
+        for(int dy=0;dy<9;++dy) total+=horizontal[ch][tid+dy*S1BX];
+        mean[ch]=total/81.f;
+    }
+    const int i=y*w+x;
+    if constexpr(Moments) {
+        const float var=mean[3]-mean[0]*mean[0];
+        const float slope0=(mean[4]-mean[0]*mean[1])/fmaxf(var+params[0],1e-30f);
+        const float slope1=(mean[5]-mean[0]*mean[2])/fmaxf(var+params[1],1e-30f);
+        out0[i]=slope0;
+        out0[i+n]=slope1;
+        out1[i]=mean[1]-slope0*mean[0];
+        out1[i+n]=mean[2]-slope1*mean[0];
+    } else {
+        const float g=guide[i],cv0=c0[i],cv1=c1[i];
+        const float q0=mean[0]*g+mean[1],q1=mean[2]*g+mean[3];
+        out0[i]=fabsf(q0-cv0)>params[0]?cv0:q0;
+        out1[i]=fabsf(q1-cv1)>params[1]?cv1:q1;
+    }
+}
+
 EXPORT int dl_coarse_gather(const float *grid, float *out, int h, int w, int oy, int ox, int ny, int nx,
                             int hc, int wc, int left, int device, void *stream) {
     cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
