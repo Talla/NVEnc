@@ -357,7 +357,7 @@ struct Engine::Impl {
     void recombine(Image& a,Image& c,int X,int Y){Image d=decimate(a,X,Y);subtract<<<blocks(c.h*c.w),256,0,stream>>>(c.b.p,d.b.p,c.h*c.w);auto hw=padded(a.h,a.w,X,Y);int hp=hw.first,wp=hw.second;Buf<float2> z(scratchPool,size_t(c.h)*c.w),full(scratchPool,size_t(hp)*wp);to_complex<<<blocks(c.h*c.w),256,0,stream>>>(c.b.p,z.p,c.h*c.w);fft(z,c.h,c.w,false);coarse_embed_full<<<blocks(hp*wp),256,0,stream>>>(z.p,full.p,hp,wp,c.h,c.w,X,Y,16/(X*Y));fft(full,hp,wp,true);crop_add<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,full.p,a.h,a.w,hp,wp,32/Y,32/X);}
     void constants();
     void ingest(int64_t index,const FrameView& frame);
-    Buf<float> motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense);
+    Buf<float> motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense,std::array<Buf<float>,3>& den);
     Buf<float> vars(const Image& levelImage,int p,int oy,int ox,bool coarse);
     Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse);
     void s1(std::array<Image,3>& res);
@@ -405,12 +405,24 @@ void Engine::Impl::ingest(int64_t index,const FrameView& frame){
     s.pyr.clear();s.coeff.clear();s.conf.clear();Image g=blur(s.image[0],1.f);s.pyr.push_back(down(g,4));for(int j=1;j<3;++j){Image b=blur(s.pyr.back(),.8f);s.pyr.push_back(down(b,2));}for(auto& a:s.pyr){s.coeff.push_back(spline(a));s.conf.push_back(conf(a));}ck(cudaGetLastError());
 }
 
-Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense){
+Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense,std::array<Buf<float>,3>& den){
     int levels=1;while(levels<3&&std::min(a.pyr[levels-1].h,a.pyr[levels-1].w)>=16)++levels;
     Buf<float> fb;int ph=0,pw=0;int block=std::min(8,std::min(a.pyr[0].h,a.pyr[0].w));
     for(int lvl=levels-1;lvl>=0;--lvl){auto& A=a.pyr[lvl];auto& B=b.pyr[lvl];int by=A.h/block,bx=A.w/block,n=by*bx,r=lvl==levels-1?8:4;Buf<float> init(scratchPool,2*n),cost(scratchPool,size_t((2*r+1)*(2*r+1))*n),out(scratchPool,2*n);if(!fb.p)ck(cudaMemsetAsync(init.p,0,2*n*sizeof(float),stream));else ck((cudaError_t)dl_bm_init(fb.p,init.p,ph,pw,by,bx,float(ph)/by,float(pw)/bx,device,stream));if(block==8)ck((cudaError_t)dl_sad_warp(A.b.p,B.b.p,init.p,cost.p,A.h,A.w,r,device,stream));else ck((cudaError_t)dl_sad(A.b.p,B.b.p,init.p,cost.p,A.h,A.w,block,r,device,stream));ck((cudaError_t)dl_bm_glue(cost.p,init.p,out.p,2*r+1,by,bx,device,stream));fb=std::move(out);ph=by;pw=bx;}
     Buf<float> flow(scratchPool,size_t(2)*a.pyr[0].h*a.pyr[0].w);resize_flow<<<blocks(2*a.pyr[0].h*a.pyr[0].w),256,0,stream>>>(fb.p,flow.p,ph,pw,a.pyr[0].h,a.pyr[0].w,0,1,1);ph=a.pyr[0].h;pw=a.pyr[0].w;
-    for(int lvl=2;lvl>=0;--lvl){auto& A=a.pyr[lvl];int n=A.h*A.w;Buf<float> f(scratchPool,2*n);resize_flow<<<blocks(2*n),256,0,stream>>>(flow.p,f.p,ph,pw,A.h,A.w,1,float(A.w-1)/std::max(pw-1,1),float(A.h-1)/std::max(ph-1,1));flow=std::move(f);Buf<float> stats(scratchPool,5*n),upd(scratchPool,2*n),sm(scratchPool,2*n);auto& k=kernel(2.f);for(int j=0;j<4;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));ck((cudaError_t)dl_lk_blur_solve(stats.p,flow.p,k.p,upd.p,A.h,A.w,6,1e-4f,device,stream));ck((cudaError_t)dl_nc_fused(upd.p,a.conf[lvl].b.p,k.p,sm.p,A.h,A.w,6,device,stream));std::swap(flow,sm);}ph=A.h;pw=A.w;}
+    for(int lvl=2;lvl>=0;--lvl){auto& A=a.pyr[lvl];int n=A.h*A.w;Buf<float> f(scratchPool,2*n);resize_flow<<<blocks(2*n),256,0,stream>>>(flow.p,f.p,ph,pw,A.h,A.w,1,float(A.w-1)/std::max(pw-1,1),float(A.h-1)/std::max(ph-1,1));flow=std::move(f);Buf<float> stats(scratchPool,5*n),upd(scratchPool,2*n),sm(scratchPool,2*n);auto& k=kernel(2.f);if(fast_path && !den[lvl].p){
+        den[lvl].size(scratchPool,n);
+        lk_blur_six<LkPass::Denominator><<<lk_six_grid(A.h,A.w),dim3(lkWidth,lkHeight),0,stream>>>(
+            a.conf[lvl].b.p,nullptr,nullptr,nullptr,k.p,den[lvl].p,A.h,A.w,0);
+    }
+    for(int j=0;j<4;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));if(fast_path){
+        const dim3 grid=lk_six_grid(A.h,A.w), block(lkWidth,lkHeight);
+        lk_blur_six<LkPass::Solve><<<grid,block,0,stream>>>(stats.p,flow.p,nullptr,nullptr,k.p,upd.p,A.h,A.w,1e-4f);
+        lk_blur_six<LkPass::Numerator><<<grid,block,0,stream>>>(upd.p,nullptr,a.conf[lvl].b.p,den[lvl].p,k.p,sm.p,A.h,A.w,0);
+        ck(cudaGetLastError());
+    }else{
+        ck((cudaError_t)dl_lk_blur_solve(stats.p,flow.p,k.p,upd.p,A.h,A.w,6,1e-4f,device,stream));ck((cudaError_t)dl_nc_fused(upd.p,a.conf[lvl].b.p,k.p,sm.p,A.h,A.w,6,device,stream));
+    }std::swap(flow,sm);}ph=A.h;pw=A.w;}
     int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1;Buf<float> out(scratchPool,2*nx*ny);tile_vectors<<<blocks(nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,h,w,oy,ox,nx,nx*ny);if(dense)*dense=std::move(flow);++pairs;return out;
 }
 
@@ -497,7 +509,7 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
 }
 
 #include "mcw_box_fit_impl.cuh"
-void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back()));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res,longRes;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
+void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;std::array<Buf<float>,3> den;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back(),den));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res,longRes;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
     const bool fullWindow = mode == "full";
     {
         // Both chroma planes have the same sampling, grid and motion vectors.

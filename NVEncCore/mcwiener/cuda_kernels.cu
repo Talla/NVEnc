@@ -327,3 +327,64 @@ EXPORT int dl_nc_fused(const float *flow, const float *conf, const float *kern, 
     nc_fused<<<dim3((w + 31) / 32, (h + 15) / 16), dim3(32, 16), smem, (cudaStream_t)stream>>>(flow, conf, kern, out, h, w, r);
     return (int)cudaGetLastError();
 }
+
+
+// Specialized normalized blur. Read the replicated halo once, then retain
+// each horizontal result in shared memory for the vertical pass.
+enum class LkPass { Solve, Numerator, Denominator };
+constexpr int lkWidth=32, lkHeight=8, lkRadius=6;
+template<LkPass pass>
+__global__ void lk_blur_six(const float* in,const float* flow,const float* conf,
+                            const float* denominator,const float* kern,float* out,
+                            int h,int w,float lambda) {
+    constexpr int channels=pass==LkPass::Solve ? 5 : pass==LkPass::Numerator ? 2 : 1;
+    constexpr int rows=lkHeight+2*lkRadius, pitch=lkWidth+2*lkRadius;
+    constexpr int area=rows*pitch, horizontalArea=rows*lkWidth;
+    __shared__ float halo[channels*area], horizontal[channels*horizontalArea], taps[13];
+    const int tid=threadIdx.y*lkWidth+threadIdx.x, count=h*w;
+    const int bx=blockIdx.x*lkWidth, by=blockIdx.y*lkHeight;
+    if(tid<13) taps[tid]=kern[tid];
+    for(int j=tid;j<channels*area;j+=lkWidth*lkHeight) {
+        const int ch=j/area, row=j/ pitch % rows, col=j%pitch;
+        const int y=min(max(by+row-lkRadius,0),h-1), x=min(max(bx+col-lkRadius,0),w-1);
+        const int i=y*w+x;
+        if constexpr(pass==LkPass::Numerator) halo[j]=in[ch*count+i]*conf[i];
+        else halo[j]=in[ch*count+i];
+    }
+    __syncthreads();
+    for(int j=tid;j<channels*horizontalArea;j+=lkWidth*lkHeight) {
+        const int offset=(j/lkWidth)*pitch+j%lkWidth+lkRadius;
+        float value=0;
+        #pragma unroll
+        for(int k=-lkRadius;k<=lkRadius;++k) value+=halo[offset+k]*taps[k+lkRadius];
+        horizontal[j]=value;
+    }
+    __syncthreads();
+    const int x=bx+threadIdx.x,y=by+threadIdx.y;
+    if(x>=w||y>=h) return;
+    float s[channels];
+    #pragma unroll
+    for(int ch=0;ch<channels;++ch) {
+        const int offset=(ch*rows+threadIdx.y+lkRadius)*lkWidth+threadIdx.x;
+        float value=0;
+        #pragma unroll
+        for(int k=-lkRadius;k<=lkRadius;++k) value+=horizontal[offset+k*lkWidth]*taps[k+lkRadius];
+        s[ch]=value;
+    }
+    const int i=y*w+x;
+    if constexpr(pass==LkPass::Solve) {
+        const float xx=s[0]+lambda,yy=s[1]+lambda,xy=s[2],bx=s[3],by=s[4];
+        const float det=xx*yy-xy*xy,du=-(yy*bx-xy*by)/det,dv=-(xx*by-xy*bx)/det;
+        out[i]=flow[i]+fminf(fmaxf(du,-1.f),1.f);
+        out[count+i]=flow[count+i]+fminf(fmaxf(dv,-1.f),1.f);
+    } else if constexpr(pass==LkPass::Numerator) {
+        const float den=cl_min(denominator[i],1e-12f);
+        out[i]=s[0]/den;
+        out[count+i]=s[1]/den;
+    } else {
+        out[i]=s[0];
+    }
+}
+static dim3 lk_six_grid(int h,int w) {
+    return dim3((w+lkWidth-1)/lkWidth,(h+lkHeight-1)/lkHeight);
+}
