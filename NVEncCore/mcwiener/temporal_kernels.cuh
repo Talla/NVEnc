@@ -6,6 +6,72 @@ __device__ int mirror_index(int x, int n) {
     return min(r, period - r);
 }
 
+// The 16 native samples span at most ten consecutive quarter-guide
+// indices, including the two half-pixel maps on a subsampled axis.
+struct TileAxisWeights {
+    int first, count;
+    float weights[10];
+};
+
+__global__ void tile_axis_weights(TileAxisWeights* table,int tiles,int size,int subsampling,int jitter) {
+    const int tile=blockIdx.x*256+threadIdx.x;
+    if(tile>=tiles) return;
+    const int native=size/subsampling,guide=size/4;
+    int first=guide,last=-1;
+    int indices[32];
+    float values[32];
+    int count=0;
+    for(int k=0;k<16;++k) {
+        const int x=mirror_index(tile*8-16-jitter+k,native);
+        const float fx=(x+.5f)*subsampling-.5f;
+        const int lo=int(fx),hi=min(size-1,lo+1);
+        const float fraction=fx-lo;
+        for(int j=0;j<(subsampling==1?1:2);++j) {
+            const float q=fmaxf(0.f,.25f*((j?hi:lo)+.5f)-.5f);
+            const int a=int(q),b=min(guide-1,a+1);
+            const float blend=j?fraction:1.f-fraction;
+            indices[count]=a;
+            values[count++]=blend*(1.f-(q-a));
+            // Store the lower weight. The upper weight is reconstructed
+            // from the exact blend and lower value below.
+            first=min(first,a);
+            last=max(last,b);
+        }
+    }
+    TileAxisWeights result{};
+    result.first=first;
+    result.count=last-first+1;
+    const float blend=subsampling==1?1.f:.5f;
+    for(int j=0;j<count;++j) {
+        const int a=indices[j],b=min(guide-1,a+1);
+        result.weights[a-first]+=values[j]/16.f;
+        result.weights[b-first]+=(blend-values[j])/16.f;
+    }
+    table[tile]=result;
+}
+
+__global__ void tile_vectors_weighted(const float* flow,float* out,int h,int w,int nx,int count,
+                                      const TileAxisWeights* yw,const TileAxisWeights* xw,
+                                      float scaleX,float scaleY) {
+    const int tile=blockIdx.x*256+threadIdx.x;
+    if(tile>=count) return;
+    const auto& y=yw[tile/nx];
+    const auto& x=xw[tile%nx];
+    float vx=0,vy=0;
+    for(int row=0;row<y.count;++row) {
+        float hx=0,hy=0;
+        const int offset=(y.first+row)*w+x.first;
+        for(int col=0;col<x.count;++col) {
+            hx+=x.weights[col]*flow[offset+col];
+            hy+=x.weights[col]*flow[h*w+offset+col];
+        }
+        vx+=y.weights[row]*hx;
+        vy+=y.weights[row]*hy;
+    }
+    out[2*tile]=vx*scaleX;
+    out[2*tile+1]=vy*scaleY;
+}
+
 // Coarse motion vectors: replicate-padded piecewise-constant dense field -> avg_pool2d(4), without the dense tensors.
 __global__ void coarse_gather(const float *grid, float *out, int h, int w, int oy, int ox, int ny, int nx,
                               int hc, int wc, int left) {

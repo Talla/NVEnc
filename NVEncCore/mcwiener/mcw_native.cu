@@ -300,6 +300,18 @@ struct Engine::Impl {
     Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
     std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans;
+    std::map<std::tuple<int,int,int>,Buf<TileAxisWeights>> tileAxes;
+    const TileAxisWeights* tileAxis(int size,int sub,int jitter){
+        auto key=std::make_tuple(size,sub,jitter);
+        auto it=tileAxes.find(key);
+        if(it==tileAxes.end()){
+            const int count=(size/sub+16+jitter)/8+1;
+            Buf<TileAxisWeights> table(scratchPool,count);
+            tile_axis_weights<<<blocks(count),256,0,stream>>>(table.p,count,size,sub,jitter);
+            it=tileAxes.emplace(key,std::move(table)).first;
+        }
+        return it->second.p;
+    }
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
     Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),fast_path(mode!="full"),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
@@ -423,7 +435,13 @@ Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* de
     }else{
         ck((cudaError_t)dl_lk_blur_solve(stats.p,flow.p,k.p,upd.p,A.h,A.w,6,1e-4f,device,stream));ck((cudaError_t)dl_nc_fused(upd.p,a.conf[lvl].b.p,k.p,sm.p,A.h,A.w,6,device,stream));
     }std::swap(flow,sm);}ph=A.h;pw=A.w;}
-    int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1;Buf<float> out(scratchPool,2*nx*ny);tile_vectors<<<blocks(nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,h,w,oy,ox,nx,nx*ny);if(dense)*dense=std::move(flow);++pairs;return out;
+    int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1;Buf<float> out(scratchPool,2*nx*ny);if(fast_path){
+        const auto* rows=tileAxis(h,1,oy);
+        const auto* cols=tileAxis(w,1,ox);
+        tile_vectors_weighted<<<blocks(nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,nx,nx*ny,rows,cols,float(w)/pw,float(h)/ph);
+    }else{
+        tile_vectors<<<blocks(nx*ny),256,0,stream>>>(flow.p,out.p,ph,pw,h,w,oy,ox,nx,nx*ny);
+    }if(dense)*dense=std::move(flow);++pairs;return out;
 }
 
 Buf<float> Engine::Impl::vars(const Image& image,int p,int oy,int ox,bool coarse){int nx=(image.w+16+ox)/8+1,ny=(image.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),v(scratchPool,size_t(N)*256);means<<<blocks(N),256,0,stream>>>(image.b.p,lvl.p,image.h,image.w,oy,ox,nx,N);variance<<<blocks(size_t(N)*256),256,0,stream>>>(lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p,v.p,N);return v;}
@@ -525,6 +543,12 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
             vectors.size(scratchPool, 2 * chromaTiles);
             if (fittedChroma) {
                 plane_vectors<<<blocks(2 * chromaTiles),256,0,stream>>>(v[i].p,vectors.p,chromaH,chromaW,h,w,sx,sy,oy,ox,chromaNx,lnx,lny,chromaTiles);
+            } else if (fast_path) {
+                const auto* rows=tileAxis(h,sy,oy);
+                const auto* cols=tileAxis(w,sx,ox);
+                tile_vectors_weighted<<<blocks(chromaTiles),256,0,stream>>>(
+                    dense[i].p,vectors.p,h/4,w/4,chromaNx,chromaTiles,rows,cols,
+                    float(w)/(w/4)/sx,float(h)/(h/4)/sy);
             } else {
                 Buf<float> full(scratchPool,size_t(2)*h*w),native(scratchPool,size_t(2)*chromaH*chromaW);
                 resize_flow<<<blocks(2*h*w),256,0,stream>>>(dense[i].p,full.p,h/4,w/4,h,w,0,float(w)/(w/4),float(h)/(h/4));
