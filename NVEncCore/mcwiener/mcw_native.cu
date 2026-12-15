@@ -455,10 +455,7 @@ Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* de
         lk_blur_six<LkPass::Denominator><<<lk_six_grid(A.h,A.w),dim3(lkWidth,lkHeight),0,stream>>>(
             a.conf[lvl].b.p,nullptr,nullptr,nullptr,k.p,den[lvl].p,A.h,A.w,0);
     }
-    const auto distance = b.index - a.index;
-    const bool distantPair = fast_path && (distance <= -3 || distance >= 3);
-    const int iterations = distantPair ? (lvl == 2 ? 3 : 2) : 4;
-    for(int j=0;j<iterations;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));if(fast_path){
+    for(int j=0;j<4;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));if(fast_path){
         const dim3 grid=lk_six_grid(A.h,A.w), block(lkWidth,lkHeight);
         lk_blur_six<LkPass::Solve><<<grid,block,0,stream>>>(stats.p,flow.p,nullptr,nullptr,k.p,upd.p,A.h,A.w,1e-4f);
         lk_blur_six<LkPass::Numerator><<<grid,block,0,stream>>>(upd.p,nullptr,a.conf[lvl].b.p,den[lvl].p,k.p,sm.p,A.h,A.w,0);
@@ -559,23 +556,12 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
     if (mode == "box" && fit_box_device(v,ks,ref,oy,ox)) return;
     int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1,N=nx*ny;std::vector<int> inner;for(int j=0;j<N;++j){int x=j%nx*8-8-ox,y=j/nx*8-8-oy;if(x>=32&&w-x>=32&&y>=32&&h-y>=32)inner.push_back(j);}if(inner.empty()){++domainErrors;throw std::runtime_error("MCWiener fit has no interior tiles");}
     Buf<float> var=vars(ref.image[0],0,oy,ox,false),lvl(scratchPool,N);Buf<float2> centered(scratchPool,size_t(N)*256),spectra(scratchPool,size_t(N)*256);Buf<double> texture(scratchPool,N);center_tiles<<<N,256,0,stream>>>(ref.image[0].b.p,win.p,centered.p,lvl.p,h,w,oy,ox,nx);mcw_fft16_kernel<<<N,256,0,stream>>>(centered.p,spectra.p,N,0);texture_power<<<blocks(N),256,0,stream>>>(spectra.p,var.p,texture.p,N);auto tex=texture.get(N,stream);std::vector<double> vals;for(int j:inner)vals.push_back(tex[j]);double tm=median(vals);std::vector<int> sel;for(int j:inner)if(tex[j]>=tm)sel.push_back(j);
-    const bool box=mode=="box";
-    const int B=box?d4Count:16;
-    const IntList16 targets=fitTargets(ks,box);
-    std::vector<std::vector<float>> V;
-    for(int b=0;b<B;++b) V.push_back(v[targets.k[b]].get(2*N,stream));
-    std::vector<std::array<double,2>> g(B);
+    std::vector<std::vector<float>> V;for(auto& a:v)V.push_back(a.get(2*N,stream));std::array<std::array<double,2>,16> g{};
     static const bool fitCheck=std::getenv("MCW_FITCHECK")!=nullptr;
-    if(!box||!sel.empty()) {
-        Buf<int> dsel(scratchPool,sel.size());
-        ck(cudaMemcpyAsync(dsel.p,sel.data(),sizeof(int)*sel.size(),cudaMemcpyHostToDevice,stream));
-        auto beta=huber_translations_device(scratchPool,stream,fitVectors(v,targets,B),B,dsel.p,int(sel.size()),box);
-        const auto values=beta.get(2*B,stream);
-        for(int b=0;b<B;++b) g[b]={values[2*b],values[2*b+1]};
-    }
-    if (fitCheck && !sel.empty()) {
+    huber_translations_device(scratchPool,stream,v,sel,&g,fast_path);
+    if (fitCheck) {
         double maxDiff = 0.0;
-        for (int k = 0; k < B; ++k) {
+        for (int k = 0; k < 16; ++k) {
             for (int axis = 0; axis < 2; ++axis) {
                 std::vector<double> y;
                 for (int tile : sel) y.push_back(V[k][2 * tile + axis]);
@@ -605,39 +591,26 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
         }
         fprintf(stderr, "MCW_FITCHECK frame=%lld g_maxabs_diff=%.3e\n", (long long)ref.index, maxDiff);
     }
-    static const D4 d4{mcwEnvOne("MCW_D4_ORIGIN",true)};
-    std::vector<double> s2(N),s2c(N),weight(N),sig(N);
-    if(box) {
-        for(int j=0;j<N;++j) {
-            double rss=0.;
-            for(int ax=0;ax<2;++ax) {
-                double z[d4Count];
-                for(int b=0;b<d4Count;++b) z[b]=double(V[b][2*j+ax])-g[b][ax];
-                rss+=d4.rss(z);
-            }
-            s2[j]=rss/d4.dof();
-        }
-    } else {
     // Symmetric full16 quadratic design has diagonal odd part and a 2x2 even block.
-    double K=16,sum2=0,sum4=0;for(int k:ks){sum2+=k*k;sum4+=double(k)*k*k*k;}double det=K*sum4-sum2*sum2;for(int j=0;j<N;++j){double rss=0;for(int ax=0;ax<2;++ax){double b0=0,b1=0,b2=0;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax];b0+=z;b1+=ks[i]*z;b2+=ks[i]*ks[i]*z;}double c=(sum4*b0-sum2*b2)/det,u=b1/sum2,a=(K*b2-sum2*b0)/det;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax]-c-u*ks[i]-a*ks[i]*ks[i];rss+=z*z;}}s2[j]=rss/26;}
-    }
-    vals.clear();for(int j:sel)if(tex[j]>0)vals.push_back(s2[j]*tex[j]);double ac;if(!vals.empty())ac=median(vals);else {std::vector<double> a,b;for(int j:inner){a.push_back(s2[j]);b.push_back(std::max(1.,tex[j]));}ac=median(a)*median(b);}vals.clear();for(int j:sel)vals.push_back(tex[j]);double floor=.05*std::max(1e-9,median(vals));for(int j=0;j<N;++j){s2c[j]=box?d4.shrink(s2[j],ac,floor,tex[j]):std::max(1e-6,(26*std::max(1e-6,s2[j])+8*ac/std::max(floor,tex[j]))/34);sig[j]=std::sqrt(s2c[j]);}for(int j:inner)weight[j]=1/s2c[j];
-    std::vector<double> Y(size_t(B)*2*N),W(size_t(B)*N),S(size_t(B)*N),m(B),inv(size_t(B)*N);for(int b=0;b<B;++b){for(int j=0;j<N;++j){for(int ax=0;ax<2;++ax)Y[(b*2+ax)*N+j]=double(V[b][2*j+ax])-g[b][ax];W[b*N+j]=weight[j];S[b*N+j]=sig[j];}}
+    double K=16,sum2=0,sum4=0;for(int k:ks){sum2+=k*k;sum4+=double(k)*k*k*k;}double det=K*sum4-sum2*sum2;std::vector<double> s2(N),s2c(N),weight(N),sig(N);for(int j=0;j<N;++j){double rss=0;for(int ax=0;ax<2;++ax){double b0=0,b1=0,b2=0;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax];b0+=z;b1+=ks[i]*z;b2+=ks[i]*ks[i]*z;}double c=(sum4*b0-sum2*b2)/det,u=b1/sum2,a=(K*b2-sum2*b0)/det;for(int i=0;i<16;++i){double z=double(V[i][2*j+ax])-g[i][ax]-c-u*ks[i]-a*ks[i]*ks[i];rss+=z*z;}}s2[j]=rss/26;}
+    vals.clear();for(int j:sel)if(tex[j]>0)vals.push_back(s2[j]*tex[j]);double ac;if(!vals.empty())ac=median(vals);else {std::vector<double> a,b;for(int j:inner){a.push_back(s2[j]);b.push_back(std::max(1.,tex[j]));}ac=median(a)*median(b);}vals.clear();for(int j:sel)vals.push_back(tex[j]);double floor=.05*std::max(1e-9,median(vals));for(int j=0;j<N;++j){s2c[j]=std::max(1e-6,(26*std::max(1e-6,s2[j])+8*ac/std::max(floor,tex[j]))/34);sig[j]=std::sqrt(s2c[j]);}for(int j:inner)weight[j]=1/s2c[j];
+    std::vector<int> targets;for(int i=0;i<16;++i)if(mode=="full"||std::abs(ks[i])<=2)targets.push_back(i);int B=int(targets.size());std::vector<double> Y(size_t(B)*2*N),W(size_t(B)*N),S(size_t(B)*N),m(B),inv(size_t(B)*N);for(int b=0;b<B;++b){int k=targets[b];for(int j=0;j<N;++j){for(int ax=0;ax<2;++ax)Y[(b*2+ax)*N+j]=double(V[k][2*j+ax])-g[k][ax];W[b*N+j]=weight[j];S[b*N+j]=sig[j];}}
     Buf<double> dy,dw,ds,dz(scratchPool,size_t(B)*N);dy.put(scratchPool,Y,stream);dw.put(scratchPool,W,stream);ds.put(scratchPool,S,stream);if(fast_path) launch_box_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream); else ck((cudaError_t)dl_mcw_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));auto z=dz.get(size_t(B)*N,stream);for(int b=0;b<B;++b){std::vector<double> row(z.begin()+b*N,z.begin()+(b+1)*N);double med=median(row);m[b]=std::max(.05,(std::isfinite(med)?med:1.)/(2*std::log(2.)));for(int j=0;j<N;++j){double scale=(4.685*sig[j])*std::sqrt(m[b]);inv[b*N+j]=1/(scale*scale);}}
     bool domain=true;for(double x:Y)domain&=std::isfinite(x)&&std::abs(x)<=1e6;for(double x:weight)domain&=std::isfinite(x)&&(x==0||(x>=1e-12&&x<=1e6));for(double x:sig)domain&=std::isfinite(x)&&x>=1e-3&&x<=1e6;for(double x:m)domain&=std::isfinite(x)&&x>=.05&&x<=1e20;if(!domain){std::ostringstream why;auto range=[&](const char* name,const std::vector<double>& a){auto mm=std::minmax_element(a.begin(),a.end());why<<" "<<name<<"=["<<*mm.first<<","<<*mm.second<<"]";};range("Y",Y);range("W",weight);range("sig",sig);range("m",m);why<<" tex_median="<<tm<<" confidence_a="<<ac;domainNote=why.str();bool safe=true;for(double x:Y)safe&=std::isfinite(x)&&std::isfinite(x*x);for(double x:weight)safe&=std::isfinite(x)&&x>=0;for(double x:sig)safe&=std::isfinite(x)&&x>0;for(double x:m)safe&=std::isfinite(x)&&x>0;for(double x:inv)safe&=std::isfinite(x)&&x>0;if(!safe){++domainErrors;throw std::runtime_error("MCWiener input outside finite native FP64 fit domain:"+domainNote);}++fp32DomainExits;}
-    Buf<double> dinv,dm,sharedW;dinv.put(scratchPool,inv,stream);dm.put(scratchPool,m,stream);sharedW.put(scratchPool,weight,stream);CandPtrs cp{};if(box)cp.count=boxRadiusCount;const int R=cp.count,stride=R+1;std::vector<std::vector<Buf<float>>> candidates(R);for(int c=0;c<R;++c){int r=box?boxRadius(c):fitRadii[c];Buf<double> out(scratchPool,size_t(B)*2*N);if(!domain){if(mode=="box"){Buf<double> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_native_boxfit_fp64(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,boxIterations,stream));++fp64BoxFits;}else {std::vector<double> G((2*r+1)*(2*r+1)),seed(size_t(B)*N*2);std::vector<unsigned char> valid(size_t(B)*N);double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=std::exp(-(x*x+y*y)/(2*ss*ss));int error=dl_mcw_native_median_seed64_host(Y.data(),W.data(),seed.data(),valid.data(),B,ny,nx,r);if(error)throw std::runtime_error("MCWiener invalid FP64 median-seed descriptor");Buf<double> dg,beta;dg.put(scratchPool,G,stream);beta.put(scratchPool,seed,stream);Buf<bool> finite(scratchPool,size_t(B)*N);std::unique_ptr<bool[]> hostFinite(new bool[size_t(B)*N]);for(size_t i=0;i<size_t(B)*N;++i)hostFinite[i]=valid[i]!=0;ck(cudaMemcpyAsync(finite.p,hostFinite.get(),sizeof(bool)*B*N,cudaMemcpyHostToDevice,stream));ck((cudaError_t)dl_mcw_field_constant(dy.p,dw.p,ds.p,dm.p,dg.p,beta.p,finite.p,out.p,dinv.p,B,2,ny,nx,r,6,1,0.,4.685,stream));ck(cudaStreamSynchronize(stream));++fp64LocalFits;}}else if(mode=="box"){Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,boxIterations,stream));}else {std::vector<float> G((2*r+1)*(2*r+1));double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=float(std::exp(-(x*x+y*y)/(2*ss*ss)));Buf<float> dg;dg.put(scratchPool,G,stream);Buf<float4> scratch(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_field_tiled_f32_rs(dy.p,dw.p,ds.p,dm.p,dg.p,dinv.p,out.p,scratch.p,B,ny,nx,r,6,0,4.685,stream));}auto result=out.get(size_t(B)*2*N,stream);for(int b=0;b<B;++b){std::vector<float> cv(2*N);for(int j=0;j<N;++j)for(int ax=0;ax<2;++ax)cv[2*j+ax]=float(result[(b*2+ax)*N+j]+g[b][ax]);Buf<float> d;d.put(scratchPool,cv,stream);candidates[c].push_back(std::move(d));}}
+    const bool box=mode=="box";
+    Buf<double> dinv,dm,sharedW;dinv.put(scratchPool,inv,stream);dm.put(scratchPool,m,stream);sharedW.put(scratchPool,weight,stream);CandPtrs cp{};if(box)cp.count=boxRadiusCount;const int R=cp.count,stride=R+1;std::vector<std::vector<Buf<float>>> candidates(R);for(int c=0;c<R;++c){int r=box?boxRadii[c]:fitRadii[c];Buf<double> out(scratchPool,size_t(B)*2*N);if(!domain){if(box){Buf<double> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_native_boxfit_fp64(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,boxIterations,stream));++fp64BoxFits;}else {std::vector<double> G((2*r+1)*(2*r+1)),seed(size_t(B)*N*2);std::vector<unsigned char> valid(size_t(B)*N);double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=std::exp(-(x*x+y*y)/(2*ss*ss));int error=dl_mcw_native_median_seed64_host(Y.data(),W.data(),seed.data(),valid.data(),B,ny,nx,r);if(error)throw std::runtime_error("MCWiener invalid FP64 median-seed descriptor");Buf<double> dg,beta;dg.put(scratchPool,G,stream);beta.put(scratchPool,seed,stream);Buf<bool> finite(scratchPool,size_t(B)*N);std::unique_ptr<bool[]> hostFinite(new bool[size_t(B)*N]);for(size_t i=0;i<size_t(B)*N;++i)hostFinite[i]=valid[i]!=0;ck(cudaMemcpyAsync(finite.p,hostFinite.get(),sizeof(bool)*B*N,cudaMemcpyHostToDevice,stream));ck((cudaError_t)dl_mcw_field_constant(dy.p,dw.p,ds.p,dm.p,dg.p,beta.p,finite.p,out.p,dinv.p,B,2,ny,nx,r,6,1,0.,4.685,stream));ck(cudaStreamSynchronize(stream));++fp64LocalFits;}}else if(box){Buf<float> scratch(scratchPool,size_t(8)*B*N);Buf<unsigned char> good(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_boxfit_f32(dy.p,sharedW.p,dinv.p,out.p,scratch.p,good.p,B,ny,nx,r,boxIterations,stream));}else {std::vector<float> G((2*r+1)*(2*r+1));double ss=std::max(.5*r,.6);for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x)G[(y+r)*(2*r+1)+x+r]=float(std::exp(-(x*x+y*y)/(2*ss*ss)));Buf<float> dg;dg.put(scratchPool,G,stream);Buf<float4> scratch(scratchPool,size_t(B)*N);ck((cudaError_t)dl_mcw_field_tiled_f32_rs(dy.p,dw.p,ds.p,dm.p,dg.p,dinv.p,out.p,scratch.p,B,ny,nx,r,6,0,4.685,stream));}auto result=out.get(size_t(B)*2*N,stream);for(int b=0;b<B;++b){std::vector<float> cv(2*N);for(int j=0;j<N;++j)for(int ax=0;ax<2;++ax)cv[2*j+ax]=float(result[(b*2+ax)*N+j]+g[targets[b]][ax]);Buf<float> d;d.put(scratchPool,cv,stream);candidates[c].push_back(std::move(d));}}
     {
         Buf<float> lvl_f(scratchPool,N);means<<<blocks(N),256,0,stream>>>(ref.image[0].b.p,lvl_f.p,h,w,oy,ox,nx,N);
         VarModel vm_f{lvl_f.p,xp[0].p,fp[0].p,int(xp[0].n),psdLv[0].p,int(psdLv[0].n),shapes[0].p};
         std::vector<Buf<float>> candFlat(R);
         for(int c=0;c<R;++c){candFlat[c].size(scratchPool,size_t(B)*2*N);for(int b=0;b<B;++b)ck(cudaMemcpyAsync(candFlat[c].p+size_t(b)*2*N,candidates[c][b].p,size_t(2)*N*sizeof(float),cudaMemcpyDeviceToDevice,stream));cp.p[c]=candFlat[c].p;}
-        PairPtrs pp{};for(int b=0;b<B;++b){int k=targets.k[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
+        PairPtrs pp{};for(int b=0;b<B;++b){int k=targets[b];pp.nb[b]=ring[(ref.index+ks[k])%17].image[0].b.p;pp.v0[b]=v[k].p;}
         Buf<float> E_all(scratchPool,size_t(B)*stride*N);
         launch_box_score(ref.image[0].b.p,pp,cp,B,win.p,E_all.p,h,w,oy,ox,nx,N,vm_f,fast_path,stream);
         Buf<unsigned char> dInnerF(scratchPool,N);std::vector<unsigned char> imF(N,0);for(int j:inner)imF[j]=1;
         ck(cudaMemcpyAsync(dInnerF.p,imF.data(),N,cudaMemcpyHostToDevice,stream));
         VecPtrs vpF{};for(int k=0;k<16;++k)vpF.p[k]=v[k].p;
-        IntList16 tlF{};for(int b=0;b<B;++b)tlF.k[b]=targets.k[b];
+        IntList16 tlF{};for(int b=0;b<B;++b)tlF.k[b]=targets[b];
         box_select<<<blocks(size_t(B)*N),256,0,stream>>>(cp,vpF,tlF,B,N,E_all.p,dInnerF.p,-2*std::log(.001),nullptr,1);
         refined+=B;
     }
