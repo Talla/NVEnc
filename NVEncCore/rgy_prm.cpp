@@ -120,6 +120,8 @@ static const auto VPPTYPE_TO_STR = make_array<std::pair<VppType, tstring>>(
     std::make_pair(VppType::CL_DENOISE_BM3D,         _T("bm3d")),
     std::make_pair(VppType::CL_DENOISE_SMOOTH,       _T("smooth")),
     std::make_pair(VppType::CL_DENOISE_FFT3D,        _T("fft3d")),
+    std::make_pair(VppType::CL_MCW,                   _T("mcwiener")),
+    std::make_pair(VppType::CL_MCW_MEASURE,           _T("mcwiener-measure")),
     std::make_pair(VppType::CL_DEGRAIN,            _T("degrain")),
     std::make_pair(VppType::CL_DEGRAIN_ANALYZE,    _T("degrain-analyze")),
     std::make_pair(VppType::CL_DEGRAIN_APPLY_TR1,  _T("degrain-apply-tr1")),
@@ -4215,6 +4217,8 @@ RGYParamVpp::RGYParamVpp() :
     dct(),
     smooth(),
     fft3d(),
+    mcw(),
+    mcwMeasure(),
     degrain(),
     degrainAnalyze(),
     degrainTR1(),
@@ -4302,6 +4306,8 @@ bool RGYParamVpp::operator==(const RGYParamVpp& x) const {
         && dct == x.dct
         && smooth == x.smooth
         && fft3d == x.fft3d
+        && mcw == x.mcw
+        && mcwMeasure == x.mcwMeasure
         && degrain == x.degrain
         && degrainAnalyze == x.degrainAnalyze
         && degrainTR1 == x.degrainTR1

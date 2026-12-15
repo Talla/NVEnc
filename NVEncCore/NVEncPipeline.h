@@ -3883,6 +3883,14 @@ public:
                 if (inputFrame.width != expectedFrame.width || inputFrame.height != expectedFrame.height) {
                     PrintMes(RGY_LOG_DEBUG, _T("resolution change detected in CUDA filter input: %dx%d -> %dx%d.\n"),
                         expectedFrame.width, expectedFrame.height, inputFrame.width, inputFrame.height);
+                    //解像度変更をまたげないフィルタ(例: 入力全体で1回の測定を行うmcwiener measure)があれば、drainで測定を確定させる前にエラーにする。
+                    for (const auto& vppFilter : m_vpFilters) {
+                        if (!vppFilter->supportsResolutionChange()) {
+                            PrintMes(RGY_LOG_ERROR, _T("Filter \"%s\" does not support a resolution change in the input (%dx%d -> %dx%d).\n"),
+                                vppFilter->name().c_str(), expectedFrame.width, expectedFrame.height, inputFrame.width, inputFrame.height);
+                            return RGY_ERR_UNSUPPORTED;
+                        }
+                    }
                     //チェーンを組み替える前に、フィルタ内部に溜まっている旧解像度のフレームをすべて吐き出させる。
                     //nullフレームを渡すのがdrain要求で、RGY_ERR_MORE_DATAが返るまで繰り返す(=これ以上出るものがない)。
                     //ここで得られた出力はm_outQeueueに積まれ、組み替え後のフレームより先に下流へ流れる。
@@ -3949,6 +3957,23 @@ public:
                         return sts_filter;
                     }
                 }
+                if (ifilter == 0 && frame) { //最初のフィルタなら転送なので、イベントをここでセットする
+                    std::shared_ptr<cudaEvent_t> cudaEvent;
+                    {
+                        NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
+                        cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDefault) != cudaSuccess ? 1 : 0; });
+                        if (!cudaEvent) {
+                            PrintMes(RGY_LOG_ERROR, _T("Failed to get cuda event.\n"));
+                            return RGY_ERR_UNKNOWN;
+                        }
+                        const auto err = cudaEventRecord(*cudaEvent, streamFilter);
+                        if (err != cudaSuccess) return err_to_rgy(err);
+                    }
+                    //ここでinput frameの参照を m_prevInputFrame で保持するようにして、CUDAによるフレームの処理が完了しているかを確認できるようにする
+                    //これを行わないとこのフレームが再度使われてしまうことになる
+                    //NVEncCtxAutoLockは内部で行われるため不要
+                    m_frameReleaseData.addFrame(frame, cudaEvent);
+                }
                 if (nOutFrames == 0) {
                     if (drainFrame) {
                         // このfilterからflush出力がなければ、同じmarkerを次のfilterへ進めて後段のpendingを確認する。
@@ -3962,22 +3987,6 @@ public:
                         break;
                     }
                     return RGY_ERR_NONE;
-                }
-                if (ifilter == 0 && frame) { //最初のフィルタなら転送なので、イベントをここでセットする
-                    std::shared_ptr<cudaEvent_t> cudaEvent;
-                    {
-                        NVEncCtxAutoLock(ctxlock(m_dev->vidCtxLock()));
-                        cudaEvent = m_inFrameUseFinEvent.get([](cudaEvent_t *event) { return cudaEventCreateWithFlags(event, cudaEventDefault) != cudaSuccess ? 1 : 0; });
-                        if (!cudaEvent) {
-                            PrintMes(RGY_LOG_ERROR, _T("Failed to get cuda event.\n"));
-                            return RGY_ERR_UNKNOWN;
-                        }
-                        cudaEventRecord(*cudaEvent, streamFilter);
-                    }
-                    //ここでinput frameの参照を m_prevInputFrame で保持するようにして、CUDAによるフレームの処理が完了しているかを確認できるようにする
-                    //これを行わないとこのフレームが再度使われてしまうことになる
-                    //NVEncCtxAutoLockは内部で行われるため不要
-                    m_frameReleaseData.addFrame(frame, cudaEvent);
                 }
                 // cuvidとの同期のため、cudaStreamPerThreadを最初に使った場合でも、その次のフィルタはm_streamFilterを使用するようにする
                 if (streamFilter != m_streamFilter) {

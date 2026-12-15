@@ -932,6 +932,9 @@ public:
     //入力ファイルのグローバルメタデータを取得する
     const AVDictionary *GetInputFormatMetadata();
 
+    //入力ファイルのAVFormatContextを取得する
+    const AVFormatContext *GetInputFormatContext() const;
+
     //動画の入力情報を取得する
     const AVStream *GetInputVideoStream() const;
 

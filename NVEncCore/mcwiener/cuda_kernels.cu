@@ -1,0 +1,296 @@
+// Optional fused kernels for the F3 prototype. FP32, native CUDA streams.
+// No PyTorch C++ ABI dependency: tensors and streams are passed through ctypes.
+#include <cuda_runtime.h>
+#include <cmath>
+
+#ifdef _WIN32
+#define EXPORT extern "C" __declspec(dllexport)
+#else
+#define EXPORT extern "C"
+#endif
+
+#include "temporal_kernels.cuh"
+
+__global__ void sad_costs(const float *a, const float *b, const float *init,
+                         float *costs, int h, int w, int block, int radius,
+                         int by, int bx) {
+    extern __shared__ float values[];
+    int ci = blockIdx.z, tile = blockIdx.y * bx + blockIdx.x;
+    int candidates = 2 * radius + 1;
+    int dx = (int)nearbyintf(init[tile]) + ci % candidates - radius;
+    int dy = (int)nearbyintf(init[by * bx + tile]) + ci / candidates - radius;
+    int lane = threadIdx.x;
+    float v = 0.0f;
+    if (lane < block * block) {
+        int y = blockIdx.y * block + lane / block;
+        int x = blockIdx.x * block + lane % block;
+        int sy = min(max(y + dy, 0), h - 1);
+        int sx = min(max(x + dx, 0), w - 1);
+        v = fabsf(a[y * w + x] - b[sy * w + sx]);
+    }
+    values[lane] = v;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s; s /= 2) {
+        if (lane < s) values[lane] += values[lane + s];
+        __syncthreads();
+    }
+    if (lane == 0) costs[ci * by * bx + tile] = values[0] / (block * block);
+}
+
+__device__ void spline_weights(float t, float *w) {
+    float tSquared = t * t, t3 = tSquared * t;
+    w[0] = (1 - t) * (1 - t) * (1 - t) / 6;
+    w[1] = (3 * t3 - 6 * tSquared + 4) / 6;
+    w[2] = (-3 * t3 + 3 * tSquared + 3 * t + 1) / 6;
+    w[3] = t3 / 6;
+}
+
+EXPORT int dl_sad(const float *a, const float *b, const float *init, float *out,
+                  int h, int w, int block, int radius, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    int threads = 1;
+    while (threads < block * block) threads *= 2;
+    if (threads > 1024 || block < 1 || radius < 0 || h < block || w < block)
+        return (int)cudaErrorInvalidValue;
+    int by = h / block, bx = w / block, nc = (2 * radius + 1) * (2 * radius + 1);
+    sad_costs<<<dim3(bx, by, nc), threads, threads * sizeof(float), (cudaStream_t)stream>>>
+        (a, b, init, out, h, w, block, radius, by, bx);
+    return (int)cudaGetLastError();
+}
+
+__global__ void blur_axis(const float *in, float *out, const float *k,
+                         int count, int h, int w, int radius, bool vertical) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    int pix = idx % (h * w), x = pix % w, y = pix / w, base = idx - pix;
+    float value = 0;
+    for (int i = -radius; i <= radius; ++i) {
+        int sx = vertical ? x : min(max(x + i, 0), w - 1);
+        int sy = vertical ? min(max(y + i, 0), h - 1) : y;
+        value += in[base + sy * w + sx] * k[i + radius];
+    }
+    out[idx] = value;
+}
+
+EXPORT int dl_blur(const float *in, float *tmp, float *out, const float *k,
+                   int n, int ch, int h, int w, int radius, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    int count = n * ch * h * w;
+    blur_axis<<<(count + 255) / 256, 256, 0, (cudaStream_t)stream>>>(in, tmp, k, count, h, w, radius, false);
+    blur_axis<<<(count + 255) / 256, 256, 0, (cudaStream_t)stream>>>(tmp, out, k, count, h, w, radius, true);
+    return (int)cudaGetLastError();
+}
+
+// ======================================================================================
+// fused_motion exports (opt-in, bit-identical to the unfused chains: same expressions and
+// summation order, built with --fmad=false).
+// ======================================================================================
+
+// SAD, one warp per (8x8 block, candidate). The original block-wide reduction of 64 values
+// (values[l] += values[l + s], s = 32..1) is reproduced by one add of lane l and l + 32 followed by shuffle-downs.
+#define SAD_WARPS 4
+__global__ void sad_costs_warp(const float *a, const float *b, const float *init, float *costs, int h, int w,
+                               int radius, int by, int bx, int nc) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int ci = blockIdx.z * SAD_WARPS + warp;
+    if (ci >= nc) return;
+    int tile = blockIdx.y * bx + blockIdx.x;
+    int candidates = 2 * radius + 1;
+    int dx = (int)nearbyintf(init[tile]) + ci % candidates - radius;
+    int dy = (int)nearbyintf(init[by * bx + tile]) + ci / candidates - radius;
+    float v0, v1;
+    {
+        int y = blockIdx.y * 8 + lane / 8, x = blockIdx.x * 8 + lane % 8;
+        int sy = min(max(y + dy, 0), h - 1), sx = min(max(x + dx, 0), w - 1);
+        v0 = fabsf(a[y * w + x] - b[sy * w + sx]);
+    }
+    {
+        int y = blockIdx.y * 8 + (lane + 32) / 8, x = blockIdx.x * 8 + (lane + 32) % 8;
+        int sy = min(max(y + dy, 0), h - 1), sx = min(max(x + dx, 0), w - 1);
+        v1 = fabsf(a[y * w + x] - b[sy * w + sx]);
+    }
+    float t = v0 + v1;
+    for (int s = 16; s; s >>= 1) t += __shfl_down_sync(0xffffffffu, t, s);
+    if (lane == 0) costs[ci * by * bx + tile] = t / 64;
+}
+
+EXPORT int dl_sad_warp(const float *a, const float *b, const float *init, float *out,
+                       int h, int w, int radius, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    if (radius < 0 || h < 8 || w < 8) return (int)cudaErrorInvalidValue;
+    int by = h / 8, bx = w / 8, nc = (2 * radius + 1) * (2 * radius + 1);
+    sad_costs_warp<<<dim3(bx, by, (nc + SAD_WARPS - 1) / SAD_WARPS), 32 * SAD_WARPS, 0, (cudaStream_t)stream>>>
+        (a, b, init, out, h, w, radius, by, bx, nc);
+    return (int)cudaGetLastError();
+}
+
+// Block-matching glue: argmin over the cost volume (first index on ties, NaN smallest as torch.argmin), parabolic fit,
+// init + offset. Same elementwise op order as flow.block_match. out (2, by, bx): x then y.
+__device__ __forceinline__ float cl_min(float v, float lo) { return (v != v) ? v : fmaxf(v, lo); }
+__device__ __forceinline__ float cl_max(float v, float hi) { return (v != v) ? v : fminf(v, hi); }
+__global__ void bm_glue(const float *costs, const float *init_r, float *out, int n, int by, int bx) {
+    int tile = blockIdx.x * blockDim.x + threadIdx.x, plane = by * bx;
+    if (tile >= plane) return;
+    float cb = costs[tile];
+    int best = 0;
+    for (int ci = 1; ci < n * n; ++ci) {
+        float v = costs[ci * plane + tile];
+        if (v < cb || (v != v && cb == cb)) { cb = v; best = ci; }
+    }
+    int iy = best / n, ix = best % n;
+    float c0 = cb;
+    float cxm = costs[(iy * n + max(ix - 1, 0)) * plane + tile], cxp = costs[(iy * n + min(ix + 1, n - 1)) * plane + tile];
+    float cym = costs[(max(iy - 1, 0) * n + ix) * plane + tile], cyp = costs[(min(iy + 1, n - 1) * n + ix) * plane + tile];
+    float sx = 0.0f, sy = 0.0f;
+    if (ix > 0 && ix < n - 1) sx = 0.5f * (cxm - cxp) / cl_min(cxm - 2 * c0 + cxp, 1e-9f);
+    if (iy > 0 && iy < n - 1) sy = 0.5f * (cym - cyp) / cl_min(cym - 2 * c0 + cyp, 1e-9f);
+    sx = cl_max(cl_min(sx, -0.5f), 0.5f);
+    sy = cl_max(cl_min(sy, -0.5f), 0.5f);
+    out[tile] = init_r[tile] + (float)(ix - n / 2) + sx;
+    out[plane + tile] = init_r[plane + tile] + (float)(iy - n / 2) + sy;
+}
+
+EXPORT int dl_bm_glue(const float *costs, const float *init_r, float *out, int n, int by, int bx, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    bm_glue<<<(by * bx + 127) / 128, 128, 0, (cudaStream_t)stream>>>(costs, init_r, out, n, by, bx);
+    return (int)cudaGetLastError();
+}
+
+// round(nearest-neighbour resample(fb) * 2): the next level's integer search centre (F.interpolate(mode="nearest")).
+__global__ void bm_init(const float *fb, float *out, int ph, int pw, int by, int bx, float sy, float sx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= by * bx) return;
+    int y = i / bx, x = i % bx;
+    int iy = min((int)floorf(y * sy), ph - 1), ix = min((int)floorf(x * sx), pw - 1);
+    out[i] = rintf(fb[iy * pw + ix] * 2.0f);
+    out[by * bx + i] = rintf(fb[ph * pw + iy * pw + ix] * 2.0f);
+}
+
+EXPORT int dl_bm_init(const float *fb, float *out, int ph, int pw, int by, int bx, float sy, float sx, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    bm_init<<<(by * bx + 127) / 128, 128, 0, (cudaStream_t)stream>>>(fb, out, ph, pw, by, bx, sy, sx);
+    return (int)cudaGetLastError();
+}
+
+// ---- fused LK iteration -------------------------------------------------------------
+#define LK_TX 32
+#define LK_TY 8
+__device__ float spline_pix(const float *coeff, const float *flow, int x, int y, int h, int w) {
+    int pixels = h * w, xy = y * w + x;
+    float fx = x + flow[xy];
+    float fy = y + flow[pixels + xy];
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float wx[4], wy[4], value = 0;
+    spline_weights(fx - x0, wx);
+    spline_weights(fy - y0, wy);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int sy = min(max(y0 + j - 1, 0), h - 1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int sx = min(max(x0 + i - 1, 0), w - 1);
+            value += wy[j] * wx[i] * coeff[sy * w + sx];
+        }
+    }
+    return value;
+}
+
+// warp the target (spline) with a 1-px halo in shared memory and form the five LK products.
+__global__ void lk_sp_products(const float *coeff, const float *flow, const float *a, float *out, int h, int w) {
+    __shared__ float wbs[(LK_TY + 2) * (LK_TX + 2)];
+    int x0 = blockIdx.x * LK_TX, y0 = blockIdx.y * LK_TY, tid = threadIdx.y * LK_TX + threadIdx.x;
+    for (int i = tid; i < (LK_TY + 2) * (LK_TX + 2); i += LK_TX * LK_TY) {
+        int ly = i / (LK_TX + 2), lx = i % (LK_TX + 2);
+        int gy = min(max(y0 - 1 + ly, 0), h - 1), gx = min(max(x0 - 1 + lx, 0), w - 1);
+        wbs[i] = spline_pix(coeff, flow, gx, gy, h, w);
+    }
+    __syncthreads();
+    int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
+    if (x >= w || y >= h) return;
+    int count = h * w, idx = y * w + x;
+    int xm = y * w + max(x - 1, 0), xp = y * w + min(x + 1, w - 1);
+    int ym = max(y - 1, 0) * w + x, yp = min(y + 1, h - 1) * w + x;
+    int lx = threadIdx.x + 1, ly = threadIdx.y + 1, ls = LK_TX + 2;
+    float bxm = wbs[ly * ls + lx - 1], bxp = wbs[ly * ls + lx + 1];
+    float bym = wbs[(ly - 1) * ls + lx], byp = wbs[(ly + 1) * ls + lx], bc = wbs[ly * ls + lx];
+    float gx = 0.25f * ((a[xp] - a[xm]) + (bxp - bxm));
+    float gy = 0.25f * ((a[yp] - a[ym]) + (byp - bym));
+    float residual = bc - a[idx];
+    out[idx] = gx * gx;
+    out[count + idx] = gy * gy;
+    out[2 * count + idx] = gx * gy;
+    out[3 * count + idx] = gx * residual;
+    out[4 * count + idx] = gy * residual;
+}
+
+EXPORT int dl_lk_sp_products(const float *coeff, const float *flow, const float *a, float *stats, int h, int w, int device, void *stream) {
+    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
+    if (status != cudaSuccess) return (int)status;
+    lk_sp_products<<<dim3((w + LK_TX - 1) / LK_TX, (h + LK_TY - 1) / LK_TY), dim3(LK_TX, LK_TY), 0, (cudaStream_t)stream>>>(coeff, flow, a, stats, h, w);
+    return (int)cudaGetLastError();
+}
+
+// Specialized normalized blur. Read the replicated halo once, then retain
+// each horizontal result in shared memory for the vertical pass.
+enum class LkPass { Solve, Numerator, Denominator };
+constexpr int lkWidth=32, lkHeight=8, lkRadius=6;
+template<LkPass pass>
+__global__ void lk_blur_six(const float* in,const float* flow,const float* conf,
+                            const float* denominator,const float* kern,float* out,
+                            int h,int w,float lambda) {
+    constexpr int channels=pass==LkPass::Solve ? 5 : pass==LkPass::Numerator ? 2 : 1;
+    constexpr int rows=lkHeight+2*lkRadius, pitch=lkWidth+2*lkRadius;
+    constexpr int area=rows*pitch, horizontalArea=rows*lkWidth;
+    __shared__ float halo[channels*area], horizontal[channels*horizontalArea], taps[13];
+    const int tid=threadIdx.y*lkWidth+threadIdx.x, count=h*w;
+    const int bx=blockIdx.x*lkWidth, by=blockIdx.y*lkHeight;
+    if(tid<13) taps[tid]=kern[tid];
+    for(int j=tid;j<channels*area;j+=lkWidth*lkHeight) {
+        const int ch=j/area, row=j/ pitch % rows, col=j%pitch;
+        const int y=min(max(by+row-lkRadius,0),h-1), x=min(max(bx+col-lkRadius,0),w-1);
+        const int i=y*w+x;
+        if constexpr(pass==LkPass::Numerator) halo[j]=in[ch*count+i]*conf[i];
+        else halo[j]=in[ch*count+i];
+    }
+    __syncthreads();
+    for(int j=tid;j<channels*horizontalArea;j+=lkWidth*lkHeight) {
+        const int offset=(j/lkWidth)*pitch+j%lkWidth+lkRadius;
+        float value=0;
+        #pragma unroll
+        for(int k=-lkRadius;k<=lkRadius;++k) value+=halo[offset+k]*taps[k+lkRadius];
+        horizontal[j]=value;
+    }
+    __syncthreads();
+    const int x=bx+threadIdx.x,y=by+threadIdx.y;
+    if(x>=w||y>=h) return;
+    float s[channels];
+    #pragma unroll
+    for(int ch=0;ch<channels;++ch) {
+        const int offset=(ch*rows+threadIdx.y+lkRadius)*lkWidth+threadIdx.x;
+        float value=0;
+        #pragma unroll
+        for(int k=-lkRadius;k<=lkRadius;++k) value+=horizontal[offset+k*lkWidth]*taps[k+lkRadius];
+        s[ch]=value;
+    }
+    const int i=y*w+x;
+    if constexpr(pass==LkPass::Solve) {
+        const float xx=s[0]+lambda,yy=s[1]+lambda,xy=s[2],bx=s[3],by=s[4];
+        const float det=xx*yy-xy*xy,du=-(yy*bx-xy*by)/det,dv=-(xx*by-xy*bx)/det;
+        out[i]=flow[i]+fminf(fmaxf(du,-1.f),1.f);
+        out[count+i]=flow[count+i]+fminf(fmaxf(dv,-1.f),1.f);
+    } else if constexpr(pass==LkPass::Numerator) {
+        const float den=cl_min(denominator[i],1e-12f);
+        out[i]=s[0]/den;
+        out[count+i]=s[1]/den;
+    } else {
+        out[i]=s[0];
+    }
+}
+static dim3 lk_six_grid(int h,int w) {
+    return dim3((w+lkWidth-1)/lkWidth,(h+lkHeight-1)/lkHeight);
+}

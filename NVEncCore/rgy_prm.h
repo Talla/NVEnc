@@ -222,6 +222,8 @@ enum class VppType : int {
     CL_DENOISE_BM3D,
     CL_DENOISE_SMOOTH,
     CL_DENOISE_FFT3D,
+    CL_MCW,
+    CL_MCW_MEASURE,
     CL_DEGRAIN,
     CL_DEGRAIN_ANALYZE,
     CL_DEGRAIN_APPLY_TR1,
@@ -2945,6 +2947,46 @@ struct VppDenoiseFFT3D {
     tstring print() const;
 };
 
+struct VppMCW {
+    bool enable = false;
+    tstring mode = _T("box"), profile, pp, iso;
+    double strength = 1.0; // Exact lab c: temporal disagreement-variance coefficient.
+    bool operator==(const VppMCW& x) const { return enable==x.enable && mode==x.mode && profile==x.profile && pp==x.pp && iso==x.iso && strength==x.strength; }
+    bool operator!=(const VppMCW& x) const { return !(*this==x); }
+    tstring print() const { return strsprintf(_T("mcwiener: mode=%s, profile=%s, pp=%s, iso=%s, strength=%.17g"), mode.c_str(),profile.c_str(),pp.c_str(),iso.c_str(),strength); }
+};
+
+struct VppMCWMeasure {
+    bool enable = false;
+    bool combineEnable = false;
+    bool nullSink = false;
+    tstring output, pp, iso, camera, make, model;
+    std::vector<tstring> combineInputs;
+    double maxSeconds = 10.0;
+    double minSeconds = 2.0;
+    int psdEvery = 5;
+    double probeSeconds = 3.0;
+    double fitFraction = 0.55;
+    bool operator==(const VppMCWMeasure& x) const {
+        return enable == x.enable && combineEnable == x.combineEnable && nullSink == x.nullSink
+            && output == x.output && pp == x.pp && iso == x.iso
+            && camera == x.camera && make == x.make && model == x.model
+            && combineInputs == x.combineInputs
+            && maxSeconds == x.maxSeconds && minSeconds == x.minSeconds
+            && psdEvery == x.psdEvery && probeSeconds == x.probeSeconds
+            && fitFraction == x.fitFraction;
+    }
+    bool operator!=(const VppMCWMeasure& x) const { return !(*this == x); }
+    tstring print() const {
+        if (combineEnable) {
+            return strsprintf(_T("mcwiener combine: profile=%s, pp=%s, iso=%s, inputs=%zu"),
+                              output.c_str(), pp.c_str(), iso.c_str(), combineInputs.size());
+        }
+        return strsprintf(_T("mcwiener measure: out=%s, max_s=%.3g, psd_every=%d, probe_s=%.3g"),
+                          output.c_str(), maxSeconds, psdEvery, probeSeconds);
+    }
+};
+
 enum class VppDegrainMode {
     Source,
     Analyze,
@@ -4136,6 +4178,8 @@ struct RGYParamVpp {
     VppDenoiseDct dct;
     VppSmooth smooth;
     VppDenoiseFFT3D fft3d;
+    VppMCW mcw;
+    VppMCWMeasure mcwMeasure;
     VppDegrain degrain;
     VppDegrain degrainAnalyze;
     VppDegrain degrainTR1;

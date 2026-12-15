@@ -1674,6 +1674,16 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='RelProbe|x64'">true</ExcludedFromBuild>
     </CudaCompile>
+    <CudaCompile Include="mcwiener\measure\mcw_measure.cu">
+      <FastMath>false</FastMath>
+      <AdditionalOptions>--fmad=false %(AdditionalOptions)</AdditionalOptions>
+    </CudaCompile>
+    <CudaCompile Include="mcwiener\mcw_native.cu">
+      <FastMath>false</FastMath>
+      <AdditionalOptions>--fmad=false %(AdditionalOptions)</AdditionalOptions>
+    </CudaCompile>
+    <ClCompile Include="NVEncFilterMCWienerMeasure.cpp" />
+    <ClCompile Include="NVEncFilterMCWiener.cpp" />
     <CudaCompile Include="NVEncFilterDenoiseFFT3D8FP16.cu">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">true</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">true</ExcludedFromBuild>
@@ -2216,6 +2226,12 @@ if exist rgy_rev.h.%PID%.tmp del rgy_rev.h.%PID%.tmp &gt; nul 2&gt;&amp;1</Comma
     <ClInclude Include="NVEncFilterDenoiseBm3d.h" />
     <ClInclude Include="NVEncFilterDenoiseFFT3D.cuh" />
     <ClInclude Include="NVEncFilterDenoiseFFT3D.h" />
+    <ClInclude Include="mcwiener\measure\mcw_measure.h" />
+    <ClInclude Include="mcwiener\mcw_model_loader.h" />
+    <ClInclude Include="mcwiener\mcw_native.h" />
+    <ClInclude Include="NVEncFilterMCWienerMeasure.h" />
+    <ClInclude Include="NVEncFilterMCWienerView.h" />
+    <ClInclude Include="NVEncFilterMCWiener.h" />
     <ClInclude Include="NVEncFilterDenoiseHqdn3d.h" />
     <ClInclude Include="NVEncFilterDescale.h" />
     <ClInclude Include="NVEncFilterDenoiseNLMeans.h" />

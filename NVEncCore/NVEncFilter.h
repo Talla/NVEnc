@@ -98,6 +98,9 @@ public:
     // Reset only time-dependent state (pending queues, frame counters, cache metadata).
     // GPU buffer allocations and built kernels are preserved.
     virtual void resetTemporalState() {}
+    //false: the filter cannot continue across a mid-stream resolution change (e.g. it accumulates one measurement of the whole input).
+    //The pipeline then stops with an error instead of draining the filter, which would finalize it early.
+    virtual bool supportsResolutionChange() const { return true; }
     // 未監査のフィルタや未知の設定は安全側に倒し、履歴依存として扱う。
     virtual bool dependsOnHistory(const RGYParamVpp&) const { return true; }
 protected:

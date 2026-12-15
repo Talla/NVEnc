@@ -48,6 +48,7 @@
 #include "NVEncParam.h"
 #include "NVEncUtil.h"
 #include "NVEncFilterAfs.h"
+#include "mcwiener/measure/mcw_measure.h"
 #include "NVEncCmd.h"
 #include "rgy_cmd_selftest.h"
 #include "rgy_help_selftest_cases.h"
@@ -610,6 +611,66 @@ int _tmain(int argc, TCHAR **argv) {
     for (int i = 1; i < (int)argvCopy.size()-1; i++) {
         if (tstring(argvCopy[i]) == _T("--check-preset-params")) {
             return show_nvenc_preset_tune_params(encPrm);
+        }
+    }
+
+    if (encPrm.vpp.mcwMeasure.combineEnable) {
+        std::vector<std::string> inputs;
+        for (const auto& p : encPrm.vpp.mcwMeasure.combineInputs) inputs.push_back(tchar_to_string(p));
+        std::vector<std::string> warnings;
+        std::string err;
+        int rc = mcw::measure::run_combine_cli(
+            inputs,
+            tchar_to_string(encPrm.vpp.mcwMeasure.output),
+            tchar_to_string(encPrm.vpp.mcwMeasure.pp),
+            tchar_to_string(encPrm.vpp.mcwMeasure.iso),
+            tchar_to_string(encPrm.vpp.mcwMeasure.camera),
+            tchar_to_string(encPrm.vpp.mcwMeasure.make),
+            tchar_to_string(encPrm.vpp.mcwMeasure.model),
+            &warnings, &err);
+        for (const auto& w : warnings) {
+            _ftprintf(stderr, _T("mcwiener combine warning: %s\n"), char_to_tstring(w).c_str());
+        }
+        if (rc != 0) {
+            _ftprintf(stderr, _T("mcwiener combine error: %s\n"), char_to_tstring(err).c_str());
+            return 1;
+        }
+        return 0;
+    }
+    if (encPrm.vpp.mcwMeasure.enable) {
+        // A measurement must see the camera noise: no denoise filter may run in the same session (the measurer is the first
+        // filter, so later denoisers would only waste time on frames that nobody reads).
+        const std::vector<std::pair<bool, const TCHAR *>> denoisers = {
+            { encPrm.vpp.knn.enable,              _T("--vpp-knn") },
+            { encPrm.vpp.nlmeans.enable,          _T("--vpp-nlmeans") },
+            { encPrm.vpp.pmd.enable,              _T("--vpp-pmd") },
+            { encPrm.vpp.hqdn3d.enable,           _T("--vpp-hqdn3d") },
+            { encPrm.vpp.dct.enable,              _T("--vpp-dct") },
+            { encPrm.vpp.bm3d.enable,             _T("--vpp-bm3d") },
+            { encPrm.vppnv.gaussMaskSize > 0,      _T("--vpp-gauss") },
+            { encPrm.vpp.smooth.enable,           _T("--vpp-smooth") },
+            { encPrm.vpp.msmooth.enable,          _T("--vpp-msmooth") },
+            { encPrm.vpp.fft3d.enable,            _T("--vpp-fft3d") },
+            { encPrm.vpp.convolution3d.enable,    _T("--vpp-convolution3d") },
+            { encPrm.vpp.degrain.enable,          _T("--vpp-degrain") },
+            { encPrm.vppnv.nvvfxDenoise.enable,   _T("--vpp-nvvfx-denoise") },
+        };
+        for (const auto& d : denoisers) {
+            if (d.first) {
+                _ftprintf(stderr, _T("--vpp-mcwiener measure= cannot be used together with %s.\n"), d.second);
+                return 1;
+            }
+        }
+        const auto outLower = tolowercase(encPrm.common.outputFilename);
+        if (outLower.empty() || outLower == _T("nul") || outLower == _T("/dev/null")) {
+#if defined(_WIN32) || defined(_WIN64)
+            encPrm.common.outputFilename = _T("NUL");
+#else
+            encPrm.common.outputFilename = _T("/dev/null");
+#endif
+            encPrm.codec_rgy = RGY_CODEC_RAW;
+            encPrm.common.muxOutputFormat = _T("raw");
+            encPrm.vpp.mcwMeasure.nullSink = true;
         }
     }
 

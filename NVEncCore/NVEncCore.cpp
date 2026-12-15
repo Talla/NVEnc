@@ -86,6 +86,8 @@
 #include "NVEncFilterDenoiseBm3d.h"
 #include "NVEncFilterSmooth.h"
 #include "NVEncFilterDenoiseFFT3D.h"
+#include "NVEncFilterMCWiener.h"
+#include "NVEncFilterMCWienerMeasure.h"
 #include "NVEncFilterMsmooth.h"
 #include "NVEncFilterNvvfx.h"
 #include "NVEncFilterNGX.h"
@@ -418,6 +420,7 @@ NVEncCore::NVEncCore() :
     m_outputTimebase(),
     m_encFps(),
     m_pipelineTasks(),
+    m_measureNullSink(false),
     m_encodeBufferCount(16),
     m_EncodeBufferQueue(),
     m_stEncodeBuffer(),
@@ -581,7 +584,7 @@ RGY_ERR NVEncCore::InitInput(InEncodeVideoParam *inputParam, DeviceCodecCsp& HWD
 
     //入力モジュールが、エンコーダに返すべき色空間をセット
     const bool bOutputHighBitDepth = encodeIsHighBitDepth(inputParam);
-    if (inputParam->lossless
+    if (inputParam->lossless || inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable
         || (RGY_CSP_CHROMA_FORMAT[inputParam->outputCsp] == RGY_CHROMAFMT_RGB || RGY_CSP_CHROMA_FORMAT[inputParam->outputCsp] == RGY_CHROMAFMT_RGB_PACKED)
         || rgy_csp_has_alpha(inputParam->outputCsp)
         || inputParam->vpp.colorspace.enable) {
@@ -1737,6 +1740,7 @@ bool NVEncCore::enableCuvidResize(const InEncodeVideoParam *inputParam) const {
             || inputParam->vpp.hqdn3d.enable
             || inputParam->vpp.dct.enable
             || inputParam->vpp.smooth.enable
+            || inputParam->vpp.mcw.enable
             || inputParam->vpp.fft3d.enable
             || inputParam->vpp.msmooth.enable
             || inputParam->vppnv.nvvfxDenoise.enable
@@ -3219,6 +3223,7 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     inputFrame.height = inputParam->input.srcHeight;
     inputFrame.csp = inputParam->input.csp;
     inputFrame.picstruct = inputParam->input.picstruct;
+    if(inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable)inputFrame.bitdepth=inputParam->input.bitdepth;
     const int croppedWidth = inputFrame.width - inputParam->input.crop.e.left - inputParam->input.crop.e.right;
     const int croppedHeight = inputFrame.height - inputParam->input.crop.e.bottom - inputParam->input.crop.e.up;
     if (!cropRequired) {
@@ -3236,8 +3241,6 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     if (inputParam->vppnv.deinterlace == cudaVideoDeinterlaceMode_Bob) {
         m_encFps *= 2;
     }
-
-    const bool cspConvRequired = inputFrame.csp != GetEncoderCSP(inputParam);
 
     //リサイザの出力すべきサイズ
     int resizeWidth  = 0;
@@ -3335,15 +3338,27 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
         }
     }
 
-    std::vector<VppType> filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
     //読み込み時のcrop
     const sInputCrop *inputCrop = (cropRequired) ? &inputParam->input.crop : nullptr;
     const auto resize = std::make_pair(resizeWidth, resizeHeight);
+    std::vector<std::unique_ptr<NVEncFilter>> vppCUDAFilters;
+    // MCWiener consumes the original native sampling/code domain. The subsequent
+    // conversion filters negotiate the encoder's chroma and bit depth.
+    if(inputParam->vpp.mcw.enable) {
+        auto err=AddFilterCUDA(vppCUDAFilters,inputFrame,VppType::CL_MCW,inputParam,inputCrop,resize,VuiFiltered);
+        if(err!=RGY_ERR_NONE)return err;
+    }
+    if (inputParam->vpp.mcwMeasure.enable) {
+        auto err = AddFilterCUDA(vppCUDAFilters, inputFrame, VppType::CL_MCW_MEASURE, inputParam, inputCrop, resize, VuiFiltered);
+        if (err != RGY_ERR_NONE) return err;
+    }
+    const auto encCsp = GetEncoderCSP(inputParam);
+    // computed after MCWiener, which may have changed inputFrame.csp
+    const bool measureNullSink = inputParam->vpp.mcwMeasure.enable && inputParam->vpp.mcwMeasure.nullSink;
+    const bool cspConvRequired = !measureNullSink && inputFrame.csp != encCsp;
     const bool useInputCspForDeint = inputParam->vpp.deintCsp == VppDeintCsp::Input && vpp_deinterlacer_filter_count_wo_vppnv(inputParam) > 0;
     const bool delayCspConvForDeint = useInputCspForDeint && cspConvRequired;
-
-    std::vector<std::unique_ptr<NVEncFilter>> vppCUDAFilters;
-    const auto encCsp = GetEncoderCSP(inputParam);
+    auto filterPipeline = InitFiltersCreateVppList(inputParam, cspConvRequired, cropRequired, resizeRequired);
     auto normalizeFilterCsp = [](RGY_CSP csp) {
         switch (csp) {
         case RGY_CSP_NV12:  return RGY_CSP_YV12;
@@ -3357,6 +3372,8 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     };
     auto filterCsp = normalizeFilterCsp(encCsp);
     auto firstFilterCsp = (useInputCspForDeint) ? normalizeFilterCsp(inputFrame.csp) : filterCsp;
+    // MCWiener alone on an input already in the encoder csp: no conversion round trip.
+    if((inputParam->vpp.mcw.enable || inputParam->vpp.mcwMeasure.enable) && filterPipeline.empty() && inputFrame.csp==encCsp) filterCsp=encCsp;
     if (inputParam->vpp.afs.enable && RGY_CSP_CHROMA_FORMAT[inputFrame.csp] == RGY_CHROMAFMT_YUV444) {
         firstFilterCsp = (RGY_CSP_BIT_DEPTH[inputFrame.csp] > 8) ? RGY_CSP_YUV444_16 : RGY_CSP_YUV444;
         if (!delayCspConvForDeint) {
@@ -3447,9 +3464,12 @@ RGY_ERR NVEncCore::InitFilters(const InEncodeVideoParam *inputParam) {
     }
     //最後のフィルタ (かならず一つはコピーが必要)
     {
-        const auto cropOutCsp = (inputParam->codec_rgy == RGY_CODEC_RAW || inputParam->codec_rgy == RGY_CODEC_AVCODEC) ? GetRawOutCSP(inputParam) : GetEncoderCSP(inputParam);
+        //mcwiener measure with a null sink: nobody reads the output frames, so they stay on the GPU in their own format (no csp conversion, no download)
+        const auto cropOutCsp = measureNullSink ? inputFrame.csp
+            : ((inputParam->codec_rgy == RGY_CODEC_RAW || inputParam->codec_rgy == RGY_CODEC_AVCODEC) ? GetRawOutCSP(inputParam) : GetEncoderCSP(inputParam));
         //インタレ保持の場合、またエンコーダを行わない場合は、CPU側に戻す必要がある
-        const auto outMemType = ((!ENABLE_INTERLACE_FROM_HWMEM && m_stPicStruct != NV_ENC_PIC_STRUCT_FRAME) || !m_dev->encoder()) ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU;
+        const auto outMemType = measureNullSink ? RGY_MEM_TYPE_GPU
+            : (((!ENABLE_INTERLACE_FROM_HWMEM && m_stPicStruct != NV_ENC_PIC_STRUCT_FRAME) || !m_dev->encoder()) ? RGY_MEM_TYPE_CPU : RGY_MEM_TYPE_GPU);
         // cspとmemtypeが両方一致しなかったら、まずはcspを変換
         if (inputFrame.csp != cropOutCsp && inputFrame.mem_type != outMemType) {
             unique_ptr<NVEncFilter> filterCrop(new NVEncFilterCspCrop());
@@ -4480,6 +4500,113 @@ RGY_ERR NVEncCore::AddFilterCUDA(std::vector<std::unique_ptr<NVEncFilter>>& cufi
         inputFrame = param->frameOut;
         m_encFps = param->baseFps;
         return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_MCW) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMCWiener());
+        shared_ptr<NVEncFilterParamMCWiener> param(new NVEncFilterParamMCWiener());
+        param->mcw = inputParam->vpp.mcw;
+        param->frameIn = inputFrame; param->frameOut = inputFrame;
+        param->baseFps = m_encFps; param->bOutOverwrite = false;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        auto sts = filter->init(param,m_pLog); if(sts != RGY_ERR_NONE) return sts;
+        m_pLastFilterParam=param; inputFrame=param->frameOut;
+        cufilters.push_back(std::move(filter)); return RGY_ERR_NONE;
+    }
+    if (vppType == VppType::CL_MCW_MEASURE) {
+        unique_ptr<NVEncFilter> filter(new NVEncFilterMCWienerMeasure());
+        shared_ptr<NVEncFilterParamMCWienerMeasure> param(new NVEncFilterParamMCWienerMeasure());
+        param->mcwMeasure = inputParam->vpp.mcwMeasure;
+        param->fps = m_encFps;
+        param->colorRange = vuiInfo.colorrange;
+        param->inputFilename = inputParam->common.inputFilename;
+#if ENABLE_AVSW_READER
+        if (auto pAVCodecReader = std::dynamic_pointer_cast<RGYInputAvcodec>(m_pFileReader)) {
+            if (const auto *fmtCtx = pAVCodecReader->GetInputFormatContext()) {
+                auto find_tag = [&](const std::vector<const char*>& keys, std::string& val_out, std::string& tag_out) {
+                    auto trim_str = [](const char* s) -> std::string {
+                        if (!s) return "";
+                        std::string v(s);
+                        size_t b = 0; while (b < v.size() && (v[b] == ' ' || v[b] == '\t' || v[b] == '\r' || v[b] == '\n')) ++b;
+                        size_t e = v.size(); while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t' || v[e - 1] == '\r' || v[e - 1] == '\n')) --e;
+                        return v.substr(b, e - b);
+                    };
+                    auto check_dict = [&](const AVDictionary* dict, const std::string& prefix) -> bool {
+                        if (!dict) return false;
+                        for (const char* k : keys) {
+                            if (const auto *ent = av_dict_get(dict, k, nullptr, 0)) {
+                                std::string v = trim_str(ent->value);
+                                if (!v.empty()) {
+                                    val_out = v;
+                                    tag_out = prefix + ":" + (ent->key ? ent->key : k);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    if (check_dict(fmtCtx->metadata, "format")) return;
+                    if (const auto *vst = pAVCodecReader->GetInputVideoStream()) {
+                        if (check_dict(vst->metadata, "stream" + std::to_string(vst->index))) return;
+                    }
+                    for (unsigned s = 0; s < fmtCtx->nb_streams; ++s) {
+                        if (fmtCtx->streams[s] && check_dict(fmtCtx->streams[s]->metadata, "stream" + std::to_string(s))) return;
+                    }
+                };
+                const std::vector<const char*> makeKeys = {
+                    "com.apple.quicktime.make", "com.apple.proapps.manufacturer", "\xc2\xa9mak",
+                    "make", "manufacturer", "camera_make", "device_make"
+                };
+                const std::vector<const char*> modelKeys = {
+                    "com.apple.quicktime.model", "com.apple.proapps.modelname", "\xc2\xa9mod",
+                    "model", "modelname", "camera_model", "device_model"
+                };
+                find_tag(makeKeys, param->detectedMake, param->detectedMakeTag);
+                find_tag(modelKeys, param->detectedModel, param->detectedModelTag);
+            }
+        }
+#endif
+        int64_t totalIn = m_pFileReader ? m_pFileReader->GetInputFrameInfo().frames : 0;
+#if ENABLE_AVSW_READER
+        if (totalIn <= 0) {
+            if (auto pAVCodecReader = std::dynamic_pointer_cast<RGYInputAvcodec>(m_pFileReader)) {
+                const auto *st = pAVCodecReader->GetInputVideoStream();
+                if (st && st->nb_frames > 0 && inputParam->common.seekSec <= 0.0f) {
+                    totalIn = st->nb_frames;
+                } else {
+                    const double durSec = pAVCodecReader->GetInputVideoDuration();
+                    if (durSec > 0.0 && m_encFps.is_valid() && m_encFps.d() > 0) {
+                        totalIn = (int64_t)std::llround(durSec * double(m_encFps.n()) / double(m_encFps.d()));
+                    }
+                }
+            }
+        }
+#endif
+        int64_t expectedFrames = totalIn;
+        if (m_trimParam.list.size() > 0) {
+            int64_t trimmed = 0;
+            for (const auto& tr : m_trimParam.list) {
+                int64_t fin = tr.fin;
+                if (fin == TRIM_MAX) {
+                    if (totalIn > 0) fin = totalIn - 1;
+                    else { trimmed = 0; break; }
+                } else if (totalIn > 0) {
+                    fin = std::min<int64_t>(fin, totalIn - 1);
+                }
+                if (fin >= tr.start) trimmed += (fin - tr.start + 1);
+            }
+            expectedFrames = trimmed;
+        }
+        // The frame count of the reader does not follow --seek / --seekto: without a reliable count the measurer learns the length at EOS.
+        if (inputParam->common.seekSec > 0.0 || inputParam->common.seekToSec > 0.0) {
+            expectedFrames = 0;
+        }
+        param->expectedFrames = expectedFrames;
+        param->frameIn = inputFrame; param->frameOut = inputFrame;
+        param->baseFps = m_encFps; param->bOutOverwrite = true;
+        NVEncCtxAutoLock(cxtlock(m_dev->vidCtxLock()));
+        auto sts = filter->init(param, m_pLog); if (sts != RGY_ERR_NONE) return sts;
+        m_pLastFilterParam = param; inputFrame = param->frameOut;
+        cufilters.push_back(std::move(filter)); return RGY_ERR_NONE;
     }
     //スムージング (msmooth)
     if (vppType == VppType::CL_MSMOOTH) {
@@ -5884,6 +6011,7 @@ RGY_ERR NVEncCore::Init(InEncodeVideoParam *inputParam) {
         PrintMes(RGY_LOG_DEBUG, _T("Set Process priority: %s.\n"), rgy_thread_priority_mode_to_str(priority));
     }
 
+    m_measureNullSink = inputParam->vpp.mcwMeasure.enable && inputParam->vpp.mcwMeasure.nullSink;
     m_nAVSyncMode = inputParam->common.AVSyncMode;
     m_nProcSpeedLimit = inputParam->ctrl.procSpeedLimit;
     m_taskPerfMonitor = inputParam->ctrl.taskPerfMonitor;
@@ -6371,7 +6499,7 @@ RGY_ERR NVEncCore::initPipeline(const InEncodeVideoParam *prm) {
             taskLastCudaVpp->setEncodeTask(taskEnc);
         }
     } else {
-        m_pipelineTasks.push_back(std::make_unique<PipelineTaskOutputRaw>(m_dev.get(), m_pFileWriter.get(), m_timecode.get(), m_outputTimebase, 1, prm->ctrl.threadParams.get(RGYThreadType::MAIN), m_pLog));
+        m_pipelineTasks.push_back(std::make_unique<PipelineTaskOutputRaw>(m_dev.get(), m_measureNullSink ? nullptr : m_pFileWriter.get(), m_timecode.get(), m_outputTimebase, 1, prm->ctrl.threadParams.get(RGYThreadType::MAIN), m_pLog));
     }
 
     if (m_pipelineTasks.size() == 0) {
@@ -6628,7 +6756,7 @@ RGY_ERR NVEncCore::Encode() {
                 } else { // pipelineの最終的なデータを出力
                     if (stopwatchOutput) stopwatchOutput->set(0);
                     const auto writeStart = std::chrono::steady_clock::now();
-                    if ((err = d.data->write(m_pFileWriter.get(), m_videoQualityMetric.get())) != RGY_ERR_NONE) {
+                    if (!m_measureNullSink && (err = d.data->write(m_pFileWriter.get(), m_videoQualityMetric.get())) != RGY_ERR_NONE) {
                         PrintMes(RGY_LOG_ERROR, _T("failed to write output: %s.\n"), get_err_mes(err));
                         break;
                     }
@@ -6713,7 +6841,7 @@ RGY_ERR NVEncCore::Encode() {
                 } else { // pipelineの最終的なデータを出力
                     if (stopwatchOutput) stopwatchOutput->set(0);
                     const auto writeStart = std::chrono::steady_clock::now();
-                    if ((err = d.data->write(m_pFileWriter.get(), m_videoQualityMetric.get())) != RGY_ERR_NONE) {
+                    if (!m_measureNullSink && (err = d.data->write(m_pFileWriter.get(), m_videoQualityMetric.get())) != RGY_ERR_NONE) {
                         PrintMes(RGY_LOG_ERROR, _T("failed to write output: %s.\n"), get_err_mes(err));
                         flushFailed = true;
                         break;
@@ -6772,6 +6900,15 @@ RGY_ERR NVEncCore::Encode() {
             auto avgtime = filter->GetAvgTimeElapsed();
             if (avgtime > 0.0) {
                 filter_result.push_back({ filter->name(), avgtime });
+            }
+        }
+    }
+    for (const auto& vppblock : m_vpFilters) {
+        for (const auto& filter : vppblock.vppnv) {
+            if (auto meas = dynamic_cast<const NVEncFilterMCWienerMeasure *>(filter.get())) {
+                if (meas->errorCount() > 0) {
+                    err = RGY_ERR_INVALID_DATA_TYPE;
+                }
             }
         }
     }

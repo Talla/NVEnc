@@ -3984,6 +3984,10 @@ const AVDictionary *RGYInputAvcodec::GetInputFormatMetadata() {
     return m_Demux.format.formatCtx->metadata;
 }
 
+const AVFormatContext *RGYInputAvcodec::GetInputFormatContext() const {
+    return m_Demux.format.formatCtx;
+}
+
 const AVStream *RGYInputAvcodec::GetInputVideoStream() const {
     return m_Demux.video.stream;
 }
