@@ -180,7 +180,6 @@ EXPORT int dl_bm_init(const float *fb, float *out, int ph, int pw, int by, int b
 // ---- fused LK iteration -------------------------------------------------------------
 #define LK_TX 32
 #define LK_TY 8
-#define LK_RMAX 8
 __device__ float spline_pix(const float *coeff, const float *flow, int x, int y, int h, int w) {
     int pixels = h * w, xy = y * w + x;
     float fx = x + flow[xy];
@@ -229,105 +228,12 @@ __global__ void lk_sp_products(const float *coeff, const float *flow, const floa
     out[4 * count + idx] = gy * residual;
 }
 
-// separable blur (horizontal then vertical, replicate borders, taps in the order of blur_axis) of 5 statistic planes
-// and the 2x2 solve of lk_update.
-__global__ void lk_blur_solve(const float *stats, const float *flow, const float *kern, float *out, int h, int w, int r, float lam) {
-    extern __shared__ float tmp[];   // 5 x (16 + 2r) x 32
-    const int TY = 16, TX = 32;
-    int rows = TY + 2 * r;
-    int x0 = blockIdx.x * TX, y0 = blockIdx.y * TY, tid = threadIdx.y * TX + threadIdx.x, nt = TX * TY;
-    int count = h * w;
-    for (int i = tid; i < 5 * rows * TX; i += nt) {
-        int tx = i % TX, ry = (i / TX) % rows, ch = i / (TX * rows);
-        int x = x0 + tx, sy = min(max(y0 - r + ry, 0), h - 1);
-        float value = 0;
-        if (x < w) {
-            for (int k = -r; k <= r; ++k) {
-                int sx = min(max(x + k, 0), w - 1);
-                value += stats[ch * count + sy * w + sx] * kern[k + r];
-            }
-        }
-        tmp[(ch * rows + ry) * TX + tx] = value;
-    }
-    __syncthreads();
-    int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    float s[5];
-    #pragma unroll
-    for (int ch = 0; ch < 5; ++ch) {
-        float value = 0;
-        for (int k = -r; k <= r; ++k) value += tmp[(ch * rows + threadIdx.y + r + k) * TX + threadIdx.x] * kern[k + r];
-        s[ch] = value;
-    }
-    int i = y * w + x;
-    float xx = s[0] + lam, yy = s[1] + lam, xy = s[2];
-    float bx = s[3], by = s[4], det = xx * yy - xy * xy;
-    float du = -(yy * bx - xy * by) / det, dv = -(xx * by - xy * bx) / det;
-    out[i] = flow[i] + fminf(fmaxf(du, -1.0f), 1.0f);
-    out[count + i] = flow[count + i] + fminf(fmaxf(dv, -1.0f), 1.0f);
-}
-
-// normalised convolution: blur(cat[flow * conf, conf]) -> [:2] / clamp([2], 1e-12)
-__global__ void nc_fused(const float *flow, const float *conf, const float *kern, float *out, int h, int w, int r) {
-    extern __shared__ float tmp[];   // 3 x (16 + 2r) x 32
-    const int TY = 16, TX = 32;
-    int rows = TY + 2 * r;
-    int x0 = blockIdx.x * TX, y0 = blockIdx.y * TY, tid = threadIdx.y * TX + threadIdx.x, nt = TX * TY;
-    int count = h * w;
-    for (int i = tid; i < 3 * rows * TX; i += nt) {
-        int tx = i % TX, ry = (i / TX) % rows, ch = i / (TX * rows);
-        int x = x0 + tx, sy = min(max(y0 - r + ry, 0), h - 1);
-        float value = 0;
-        if (x < w) {
-            for (int k = -r; k <= r; ++k) {
-                int sx = min(max(x + k, 0), w - 1), p = sy * w + sx;
-                float g = ch < 2 ? flow[ch * count + p] * conf[p] : conf[p];
-                value += g * kern[k + r];
-            }
-        }
-        tmp[(ch * rows + ry) * TX + tx] = value;
-    }
-    __syncthreads();
-    int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    float s[3];
-    #pragma unroll
-    for (int ch = 0; ch < 3; ++ch) {
-        float value = 0;
-        for (int k = -r; k <= r; ++k) value += tmp[(ch * rows + threadIdx.y + r + k) * TX + threadIdx.x] * kern[k + r];
-        s[ch] = value;
-    }
-    int i = y * w + x;
-    float den = cl_min(s[2], 1e-12f);
-    out[i] = s[0] / den;
-    out[count + i] = s[1] / den;
-}
-
 EXPORT int dl_lk_sp_products(const float *coeff, const float *flow, const float *a, float *stats, int h, int w, int device, void *stream) {
     cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
     if (status != cudaSuccess) return (int)status;
     lk_sp_products<<<dim3((w + LK_TX - 1) / LK_TX, (h + LK_TY - 1) / LK_TY), dim3(LK_TX, LK_TY), 0, (cudaStream_t)stream>>>(coeff, flow, a, stats, h, w);
     return (int)cudaGetLastError();
 }
-
-EXPORT int dl_lk_blur_solve(const float *stats, const float *flow, const float *kern, float *out, int h, int w, int r, float lam, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    if (r < 1 || r > LK_RMAX) return (int)cudaErrorInvalidValue;
-    size_t smem = 5 * (16 + 2 * r) * 32 * sizeof(float);
-    lk_blur_solve<<<dim3((w + 31) / 32, (h + 15) / 16), dim3(32, 16), smem, (cudaStream_t)stream>>>(stats, flow, kern, out, h, w, r, lam);
-    return (int)cudaGetLastError();
-}
-
-EXPORT int dl_nc_fused(const float *flow, const float *conf, const float *kern, float *out, int h, int w, int r, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    if (r < 1 || r > LK_RMAX) return (int)cudaErrorInvalidValue;
-    size_t smem = 3 * (16 + 2 * r) * 32 * sizeof(float);
-    nc_fused<<<dim3((w + 31) / 32, (h + 15) / 16), dim3(32, 16), smem, (cudaStream_t)stream>>>(flow, conf, kern, out, h, w, r);
-    return (int)cudaGetLastError();
-}
-
 
 // Specialized normalized blur. Read the replicated halo once, then retain
 // each horizontal result in shared memory for the vertical pass.

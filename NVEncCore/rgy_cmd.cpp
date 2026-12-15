@@ -7104,7 +7104,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
             if (pos == tstring::npos) { print_cmd_error_invalid_value(option_name,param); return 1; }
             auto key = tolowercase(param.substr(0,pos)), val = param.substr(pos+1);
             if (val.empty() || !seen.insert(key).second) { print_cmd_error_invalid_value(option_name,param); return 1; }
-            if (key == _T("mode")) { if(val!=_T("plain") && val!=_T("box") && val!=_T("full")){print_cmd_error_invalid_value(option_name,param);return 1;} vpp->mcw.mode=val; }
+            if (key == _T("mode")) { if(val!=_T("plain") && val!=_T("box")){print_cmd_error_invalid_value(option_name,param);return 1;} vpp->mcw.mode=val; }
             else if(key==_T("profile")) vpp->mcw.profile=val;
             else if(key==_T("pp")) vpp->mcw.pp=val;
             else if(key==_T("iso")) vpp->mcw.iso=val;
@@ -18269,7 +18269,7 @@ tstring gen_cmd_help_vpp() {
 #if ENABLE_VPP_FILTER_FFT3D
     str += _T("\n  [denoise] Denoise\n")
         _T("   --vpp-bseam                 Repair AX700 H.264 B-picture seams (progressive 8-bit YUV420).\n")
-        _T("   --vpp-mcwiener mode=<plain|box|full>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>]\n")
+        _T("   --vpp-mcwiener mode=<plain|box>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>]\n")
         _T("   --vpp-mcwiener measure=<out.json>[,make=<str>,model=<str>,camera=<str>,pp=<key>,iso=<entry>,max_seconds=10,min_seconds=2,psd_every=5,probe_seconds=3,fit_fraction=0.55]\n")
         _T("   --vpp-mcwiener combine=<m1.json;m2.json;...|@list.txt>,profile=<path>,pp=<key>,iso=<entry>[,make=<str>,model=<str>,camera=<str>]\n")
         _T("     strength: exact lab c, finite >=0, default 1; larger admits more temporal support.\n")

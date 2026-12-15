@@ -104,45 +104,6 @@ __device__ __forceinline__ void s1_load(const float *src, float *tile, int h, in
         tile[j] = src[y * w + x];
     }
 }
-__global__ void s1_ab(const float *g, const float *c, const float *eps, float *a_out, float *b_out, int h, int w) {
-    __shared__ float tg[S1TH * S1TW], tc[S1TH * S1TW];
-    int x0 = blockIdx.x * S1BX, y0 = blockIdx.y * S1BY;
-    s1_load(g, tg, h, w, x0, y0); s1_load(c, tc, h, w, x0, y0);
-    __syncthreads();
-    int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    float sg = 0, sc = 0, sgc = 0, sgg = 0;
-    for (int dy = 0; dy < 9; ++dy)
-        for (int dx = 0; dx < 9; ++dx) {
-            int j = (threadIdx.y + dy) * S1TW + threadIdx.x + dx;
-            float gv = tg[j], cv = tc[j];
-            sg += gv; sc += cv; sgc += gv * cv; sgg += gv * gv;
-        }
-    float mg = sg / 81.0f, mc = sc / 81.0f;
-    float cov = sgc / 81.0f - mg * mc, var = sgg / 81.0f - mg * mg;
-    float a = cov / fmaxf(var + eps[0], 1e-30f);
-    a_out[y * w + x] = a;
-    b_out[y * w + x] = mc - a * mg;
-}
-__global__ void s1_q(const float *a, const float *b, const float *g, const float *c, const float *thr,
-                     float *out, int h, int w) {
-    __shared__ float ta[S1TH * S1TW], tb[S1TH * S1TW];
-    int x0 = blockIdx.x * S1BX, y0 = blockIdx.y * S1BY;
-    s1_load(a, ta, h, w, x0, y0); s1_load(b, tb, h, w, x0, y0);
-    __syncthreads();
-    int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
-    if (x >= w || y >= h) return;
-    float sa = 0, sb = 0;
-    for (int dy = 0; dy < 9; ++dy)
-        for (int dx = 0; dx < 9; ++dx) {
-            int j = (threadIdx.y + dy) * S1TW + threadIdx.x + dx;
-            sa += ta[j]; sb += tb[j];
-        }
-    float q = (sa / 81.0f) * g[y * w + x] + sb / 81.0f;
-    float cv = c[y * w + x];
-    out[y * w + x] = fabsf(q - cv) > thr[0] ? cv : q;
-}
-
 // Separable 9-tap horizontal and vertical sums for both chroma planes.
 template<bool Moments>
 __global__ void s1_separable(const float* guide,const float* c0,const float* c1,const float* params,
@@ -220,14 +181,4 @@ EXPORT int dl_coarse_gather(const float *grid, float *out, int h, int w, int oy,
     coarse_gather<<<(2 * hc * wc + 255) / 256, 256, 0, (cudaStream_t)stream>>>(grid, out, h, w, oy, ox, ny, nx, hc, wc, left);
     return (int)cudaGetLastError();
 }
-EXPORT int dl_s1_guided(const float *g, const float *c, const float *eps, const float *thr, float *a, float *b,
-                        float *out, int h, int w, int device, void *stream) {
-    cudaError_t status = cudaSuccess; // Native: preserve the caller-owned NVEnc CUDA context.
-    if (status != cudaSuccess) return (int)status;
-    dim3 block(S1BX, S1BY), grid((w + S1BX - 1) / S1BX, (h + S1BY - 1) / S1BY);
-    s1_ab<<<grid, block, 0, (cudaStream_t)stream>>>(g, c, eps, a, b, h, w);
-    s1_q<<<grid, block, 0, (cudaStream_t)stream>>>(a, b, g, c, thr, out, h, w);
-    return (int)cudaGetLastError();
-}
-
 #include "mcw_j4_kernels.cuh"
