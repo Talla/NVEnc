@@ -336,6 +336,161 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
     out[i] = buf[idx].x;
 }
 
+// Paired chroma uses the same motion and window for co-located Cb and Cr tiles.
+__device__ __forceinline__ float2 mcw_pair_gather(const float* cb,const float* cr,
+        const long long* shift,int tile,int x,int y,int w,int h,float window) {
+    if (shift) {
+        const long long dx=shift[2*tile],dy=shift[2*tile+1];
+        x=dx>(long long)w-1-x?w-1:dx<-(long long)x?0:x+int(dx);
+        y=dy>(long long)h-1-y?h-1:dy<-(long long)y?0:y+int(dy);
+    } else {
+        x=mirror_index(x,w);
+        y=mirror_index(y,h);
+    }
+    const int i=y*w+x;
+    return make_float2(cb[i]*window,cr[i]*window);
+}
+
+__device__ __forceinline__ void mcw_pair_unpack(float2 z,float2 partner,float2& cb,float2& cr) {
+    cb=make_float2(0.5f*(z.x+partner.x),0.5f*(z.y-partner.y));
+    cr=make_float2(0.5f*(z.y+partner.y),0.5f*(partner.x-z.x));
+}
+
+// Project temporary registers only. Wiener consumes the original complex merge state.
+__device__ __forceinline__ float2 mcw_pair_inverse(float2 cb,float2 cr,int idx,int partner,
+        float2* buf,float2* tmp,const float2* tw) {
+    __syncthreads();
+    buf[idx]=cb;
+    tmp[idx]=cr;
+    __syncthreads();
+    const float2 cbj=buf[partner],crj=tmp[partner];
+    const float ux=0.5f*(cb.x+cbj.x),uy=0.5f*(cb.y-cbj.y);
+    const float vx=0.5f*(cr.x+crj.x),vy=0.5f*(cr.y-crj.y);
+    __syncthreads();
+    buf[idx]=make_float2(ux-vy,uy+vx);
+    __syncthreads();
+    mcw_fft16_shared(buf,tmp,tw,1,1.0f/256.0f);
+    return buf[idx];
+}
+
+__device__ __forceinline__ void mcw_pair_accumulate(float2 z,float dc,float wb,float sn,float cs,
+        float2 ref,float nv,float2& acc,float& nn) {
+    if(wb!=0.0f) {
+        const float bg=dc*wb,bgy=0.0f;
+        const float x=z.x-bg,y=z.y-bgy;
+        z=make_float2(x*cs-y*sn+bg,x*sn+y*cs+bgy);
+    } else {
+        z=make_float2(z.x*cs-z.y*sn,z.x*sn+z.y*cs);
+    }
+    const float dx=z.x-ref.x,dy=z.y-ref.y;
+    const float d2p=fmaxf(0.0f,dx*dx+dy*dy-nv*0.125f);
+    const float al=d2p/fmaxf(d2p+nv,1e-30f);
+    acc=make_float2(acc.x+z.x+al*(ref.x-z.x),acc.y+z.y+al*(ref.y-z.y));
+    nn+=1.0f-al;
+}
+
+struct PairMainArgs {
+    MainArgs motion;
+    const float* cr[16];
+};
+
+__global__ void __launch_bounds__(256,4) mcw_main_merge_pair(const float* cb,const float* cr,
+        PairMainArgs a,VarModel cbModel,VarModel crModel,float2 noise,float invCount,float count,int divide,
+        float2* cbM,float2* crM,float* cbN,float* crN,float* cbTiles,float* crTiles,
+        int h,int w,int oy,int ox,int nx) {
+    __shared__ float2 buf[272],tmp[272],tw[15];
+    __shared__ float vs[2],pt[2];
+    __shared__ int j0[2],j1[2];
+    const int tile=blockIdx.x,tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
+    const int partner=((-ry)&15)*17+((-rx)&15), i=tile*256+tid;
+    const int y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+    const float window=MCW_HANN1D[ry]*MCW_HANN1D[rx];
+    if(tid<15) tw[tid]=MCW_TW[tid];
+    if(tid==0) mcw_load_var_tile(cbModel,tile,vs[0],j0[0],j1[0],pt[0]);
+    if(tid==1) mcw_load_var_tile(crModel,tile,vs[1],j0[1],j1[1],pt[1]);
+    buf[idx]=mcw_pair_gather(cb,cr,nullptr,tile,x,y,w,h,window);
+    __syncthreads();
+    mcw_fft16_shared(buf,tmp,tw,0,1.0f);
+    float2 cbRef,crRef;
+    mcw_pair_unpack(buf[idx],buf[partner],cbRef,crRef);
+    float2 cbAcc=cbRef,crAcc=crRef;
+    float cbNn=1.0f,crNn=1.0f;
+    const float cbVar=mcw_eval_var_bin(cbModel.shape,tid,vs[0],j0[0],j1[0],pt[0]);
+    const float crVar=mcw_eval_var_bin(crModel.shape,tid,vs[1],j0[1],j1[1],pt[1]);
+    const float cbNv=noise.x*cbVar,crNv=noise.y*crVar;
+    const float wb=mcw_hann_basis(tid);
+    const int fx=rx<8?rx:rx-16,fy=ry<8?ry:ry-16;
+    for(int k=0;k<a.motion.k;++k) {
+        __syncthreads(); // All partner and DC reads, including those before neighbour zero.
+        buf[idx]=mcw_pair_gather(a.motion.img[k],a.cr[k],a.motion.shift[k],tile,x,y,w,h,window);
+        __syncthreads();
+        mcw_fft16_shared(buf,tmp,tw,0,1.0f);
+        float2 cbZ,crZ;
+        mcw_pair_unpack(buf[idx],buf[partner],cbZ,crZ);
+        const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
+        const float* frac=a.motion.frac[k]+2*tile;
+        float sn,cs;
+        __sincosf((2.0f*3.14159265358979323846f/16)*(fx*frac[0]+fy*frac[1]),&sn,&cs);
+        mcw_pair_accumulate(cbZ,dc.x,wb,sn,cs,cbRef,cbNv,cbAcc,cbNn);
+        mcw_pair_accumulate(crZ,dc.y,wb,sn,cs,crRef,crNv,crAcc,crNn);
+    }
+    const float2 u=divide?make_float2(cbAcc.x/count,cbAcc.y/count):make_float2(cbAcc.x*invCount,cbAcc.y*invCount);
+    const float2 v=divide?make_float2(crAcc.x/count,crAcc.y/count):make_float2(crAcc.x*invCount,crAcc.y*invCount);
+    cbM[i]=u;
+    crM[i]=v;
+    cbN[i]=(0.625f*cbVar)/cbNn;
+    crN[i]=(0.625f*crVar)/crNn;
+    const float2 pixels=mcw_pair_inverse(u,v,idx,partner,buf,tmp,tw);
+    cbTiles[i]=pixels.x;
+    crTiles[i]=pixels.y;
+}
+
+__device__ __forceinline__ float2 mcw_pair_clean(float2 m,float bg,float var,float power) {
+    const float g=power/fmaxf(power+var,1e-30f);
+    return make_float2(bg+(m.x-bg)*g,m.y*g);
+}
+
+__global__ void __launch_bounds__(256,6) mcw_main_wiener_pair(const float2* cbM,const float2* crM,
+        const float* cbN,const float* crN,const float* cbPilot,const float* crPilot,
+        float* cbTiles,float* crTiles,int h,int w,int oy,int ox,int nx) {
+    __shared__ float2 buf[272],tmp[272],tw[15];
+    const int tile=blockIdx.x,tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
+    const int partner=((-ry)&15)*17+((-rx)&15),i=tile*256+tid;
+    const int y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+    if(tid<15) tw[tid]=MCW_TW[tid];
+    buf[idx]=mcw_pair_gather(cbPilot,crPilot,nullptr,tile,x,y,w,h,MCW_HANN1D[ry]*MCW_HANN1D[rx]);
+    __syncthreads();
+    mcw_fft16_shared(buf,tmp,tw,0,1.0f);
+    float2 cb,cr;
+    mcw_pair_unpack(buf[idx],buf[partner],cb,cr);
+    const float wb=mcw_hann_basis(tid);
+    const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
+    const float u=cb.x-wb*dc.x,v=cr.x-wb*dc.y;
+    float2 power=make_float2(u*u+cb.y*cb.y,v*v+cr.y*cr.y);
+    tmp[tid]=tid?power:make_float2(0.0f,0.0f);
+    __syncthreads();
+    if(tid) {
+        float2 sum=make_float2(0.0f,0.0f);
+        #pragma unroll
+        for(int dy=-1;dy<=1;++dy) {
+            #pragma unroll
+            for(int dx=-1;dx<=1;++dx) {
+                const float2 p=tmp[((ry+dy)&15)*16+((rx+dx)&15)];
+                sum.x+=p.x;
+                sum.y+=p.y;
+            }
+        }
+        const float inv=((ry<=1||ry==15)&&(rx<=1||rx==15))?1.0f/8.0f:1.0f/9.0f;
+        power=make_float2(sum.x*inv,sum.y*inv);
+    }
+    const float cbBg=wb!=0.0f?cbM[tile*256].x*wb:0.0f;
+    const float crBg=wb!=0.0f?crM[tile*256].x*wb:0.0f;
+    const float2 pixels=mcw_pair_inverse(mcw_pair_clean(cbM[i],cbBg,cbN[i],power.x),
+        mcw_pair_clean(crM[i],crBg,crN[i],power.y),idx,partner,buf,tmp,tw);
+    cbTiles[i]=pixels.x;
+    crTiles[i]=pixels.y;
+}
+
 // Deterministic overlap-add of real windowed tiles: same gather as mcw_fold.
 __global__ void mcw_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
