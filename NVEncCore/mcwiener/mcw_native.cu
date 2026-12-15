@@ -412,6 +412,21 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
 #include "mcw_box_fit_impl.cuh"
 void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back()));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res,longRes;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
     const bool fullWindow = mode == "full";
+    const bool skipLong = std::getenv("MCW_SKIP_LONG_PASS") != nullptr && std::string(std::getenv("MCW_SKIP_LONG_PASS")) != "0";
+    const bool doLong = fullWindow && !skipLong;
+    // Test-only snapshots. No CUDA copy, allocation or synchronization unless requested.
+    const char *dumpDir = (index == 2 || index == 16) ? std::getenv("MCW_ABLATION_DUMP_DIR") : nullptr;
+    auto snapshot = [&](const char *name, int i, const Buf<float>& data) {
+        std::vector<float> host(data.n);
+        ck(cudaMemcpyAsync(host.data(), data.p, data.n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        ck(cudaStreamSynchronize(stream));
+        auto path = std::string(dumpDir) + "/" + std::to_string(index) + "_" + name + std::to_string(i) + ".bin";
+        auto file = std::fopen(path.c_str(), "wb");
+        if (!file) throw std::runtime_error("MCW snapshot open");
+        auto written = std::fwrite(host.data(), sizeof(float), data.n, file);
+        if (std::fclose(file) || written != data.n) throw std::runtime_error("MCW snapshot write");
+    };
+    if (dumpDir) for (int i : all) snapshot("v", i, v[i]);
     {
         // Both chroma planes have the same sampling, grid and motion vectors.
         // Keep neighbour indexing for reconstruction; the coarse pass uses v directly.
@@ -419,7 +434,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
         const int chromaNx = (chromaW + 16 + ox) / 8 + 1;
         const int chromaTiles = chromaNx * ((chromaH + 16 + oy) / 8 + 1);
         const bool fittedChroma = mode != "plain" && ks.size() == 16;
-        const auto& chromaWindow = fullWindow ? all : nearby;
+        const auto& chromaWindow = doLong ? all : nearby;
         std::vector<Buf<float>> chromaVectors(ks.size());
         for (int i : chromaWindow) {
             auto& vectors = chromaVectors[i];
@@ -443,13 +458,15 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
             Image level(scratchPool,H,W);
             pool<<<blocks(H*W),256,0,stream>>>(ref.image[0].b.p,level.b.p,h,w,H,W);
             res[p] = reconstruction(ref.image[p],neighbours,vectors,nearby,level,p,oy,ox,false);
-            if (fullWindow) longRes[p] = reconstruction(ref.image[p],neighbours,vectors,all,level,p,oy,ox,false);
+            if (doLong) longRes[p] = reconstruction(ref.image[p],neighbours,vectors,all,level,p,oy,ox,false);
         }
     }
-    s1(res);if(mode=="full"){s1(longRes);for(int p=0;p<3;++p){ // Preserve long-main coarse-band selection before coarse replacement.
+    s1(res);
+    if (dumpDir) for (int p = 0; p < 3; ++p) snapshot("S", p, res[p].b);
+    if(doLong){s1(longRes);for(int p=0;p<3;++p){ // Preserve long-main coarse-band selection before coarse replacement.
         int H=res[p].h,W=res[p].w,hp=H+64,wp=W+64;Image delta(scratchPool,H,W);ck(cudaMemcpyAsync(delta.b.p,longRes[p].b.p,H*W*sizeof(float),cudaMemcpyDeviceToDevice,stream));subtract<<<blocks(H*W),256,0,stream>>>(delta.b.p,res[p].b.p,H*W);Buf<float2> spec(scratchPool,size_t(hp)*wp);pad_complex<<<blocks(hp*wp),256,0,stream>>>(delta.b.p,spec.p,H,W,hp,wp,32,32);fft(spec,hp,wp,false);spectral_gain<<<blocks(hp*wp),256,0,stream>>>(spec.p,hp,wp,p?sx:1,p?sy:1,0);fft(spec,hp,wp,true);crop_add<<<blocks(H*W),256,0,stream>>>(res[p].b.p,spec.p,H,W,hp,wp,32,32);
     }}
-    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
+    int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}for(int p=0;p<3;++p){std::vector<const Image*> nb;for(int k:ks)nb.push_back(&ring[(index+k)%17].coarse[p]);Image c=reconstruction(ref.coarse[p],nb,cv,all,ref.coarse[0],p,oy,ox,true);if (dumpDir) snapshot("c", p, c.b);recombine(res[p],c,p?sx:1,p?sy:1);write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);}ck(cudaGetLastError());++frames;
 }
 Engine::Engine(int w,int h,int sx,int sy,const std::string& mode,Model model,double strength):p(new Impl(w,h,sx,sy,mode,std::move(model),strength)){if(!std::isfinite(strength)||strength<0)throw std::runtime_error("MCWiener strength must be finite and nonnegative (lab c)");if(w<68||h<68||w%4||h%4)throw std::runtime_error("MCWiener requires dimensions >=68 and divisible by four");if(mode!="plain"&&mode!="box"&&mode!="full")throw std::runtime_error("MCWiener unknown mode");}
 Engine::~Engine()=default;
