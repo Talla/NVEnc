@@ -22,12 +22,51 @@ static void box_row_median(ScratchPool& pool,cudaStream_t stream,const double* x
     ck(cudaGetLastError());
 }
 struct VecPtrs { const float* p[16]; };
-__global__ void huber_gather(VecPtrs vp,const int* sel,int S,double* y){
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
+struct IntList16 { int k[16]; };
+constexpr int d4Count = 4;
+constexpr int boxIterations = 3;
+
+static bool mcwEnvOne(const char* name,bool fallback=false) {
+    const char* value = std::getenv(name);
+    return value ? std::strcmp(value, "1") == 0 : fallback;
+}
+
+static IntList16 fitTargets(const std::vector<int>& ks, bool box) {
+    IntList16 targets{};
+    int count = 0;
+    for (int k = 0; k < int(ks.size()); ++k) {
+        if (!box || std::abs(ks[k]) <= 2) targets.k[count++] = k;
+    }
+    return targets;
+}
+
+struct D4 {
+    bool origin;
+    __host__ __device__ int dof() const { return origin ? 6 : 4; }
+    __host__ __device__ double rss(const double (&z)[d4Count]) const {
+        const double u = (-2*z[0] - z[1] + z[2] + 2*z[3])/10;
+        const double c = origin ? 0. : (z[0] + z[1] + z[2] + z[3])/4;
+        const double a = z[0] - c + 2*u, b = z[1] - c + u;
+        const double d = z[2] - c - u, e = z[3] - c - 2*u;
+        return a*a + b*b + d*d + e*e;
+    }
+    __host__ __device__ double shrink(double s2, double ac, double floor, double tex) const {
+        const double nu = dof();
+        return fmax(1e-6, (nu*fmax(1e-6,s2) + 8*ac/fmax(floor,tex))/(nu+8));
+    }
+};
+
+static VecPtrs fitVectors(const std::vector<Buf<float>>& v, IntList16 targets, int count) {
+    VecPtrs vp{};
+    for (int b = 0; b < count; ++b) vp.p[b] = v[targets.k[b]].p;
+    return vp;
+}
+__global__ void huber_gather(VecPtrs vp,const int* sel,int S,int rows,double* y){
+    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=static_cast<long long>(rows)*S)return;
     int series=int(i/S),s=int(i%S),k=series>>1,ax=series&1;y[i]=double(vp.p[k][2*sel[s]+ax]);
 }
-__global__ void huber_dev_init(const double* y,const double* med0,double* dev,int S){
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
+__global__ void huber_dev_init(const double* y,const double* med0,double* dev,int S,int rows){
+    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=static_cast<long long>(rows)*S)return;
     dev[i]=fabs(y[i]-med0[i/S]);
 }
 __global__ void huber_step(const double* y,const double* mad,double* beta,int S){
@@ -96,8 +135,9 @@ __global__ void huber_partial(const double* y,const double* mad,const double* be
         if(tid==0)partials[r*gridDim.x+blockIdx.x]=make_double2(vn,vd);
     }
 }
-__global__ void huber_finalize(const double2* partials,double* beta,int chunks) {
+__global__ void huber_finalize(const double2* partials,double* beta,int chunks,int rows) {
     const int row=threadIdx.x;
+    if(row>=rows) return;
     double num=0,den=0;
     for(int j=0;j<chunks;++j) {
         const double2 v=partials[row*chunks+j];
@@ -106,38 +146,32 @@ __global__ void huber_finalize(const double2* partials,double* beta,int chunks) 
     }
     beta[row]=num/(den+1e-9);
 }
-static void huber_fit_rows(ScratchPool& pool,cudaStream_t stream,const double* y,double* dev,
-                           double* beta,double* mad,int count,int size,bool parallel) {
-    if(parallel) box_row_median(pool,stream,y,beta,32,size,size,1,1);
-    else ck((cudaError_t)dl_mcw_row_median(y,beta,32,size,size,1,1,stream));
-    huber_dev_init<<<count,256,0,stream>>>(y,beta,dev,size);
-    if(parallel) box_row_median(pool,stream,dev,mad,32,size,size,1,1);
-    else ck((cudaError_t)dl_mcw_row_median(dev,mad,32,size,size,1,1,stream));
+static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,
+        VecPtrs vp,int count,const int* selected,int size,bool parallel) {
+    const int rows = 2*count;
+    const size_t samples = size_t(rows)*size;
+    Buf<double> y(pool,samples),dev(pool,samples),beta(pool,rows),mad(pool,rows);
+    const int gridSize = int((samples+255)/256);
+    huber_gather<<<gridSize,256,0,stream>>>(vp,selected,size,rows,y.p);
+    if(parallel) box_row_median(pool,stream,y.p,beta.p,rows,size,size,1,1);
+    else ck((cudaError_t)dl_mcw_row_median(y.p,beta.p,rows,size,size,1,1,stream));
+    huber_dev_init<<<gridSize,256,0,stream>>>(y.p,beta.p,dev.p,size,rows);
+    if(parallel) box_row_median(pool,stream,dev.p,mad.p,rows,size,size,1,1);
+    else ck((cudaError_t)dl_mcw_row_median(dev.p,mad.p,rows,size,size,1,1,stream));
     if(parallel&&size>medianChunkSize) {
         const int chunks=(size+medianChunkSize-1)/medianChunkSize;
-        const dim3 grid(chunks,32);
-        Buf<double2> partials(pool,size_t(32)*chunks);
+        const dim3 grid(chunks,rows);
+        Buf<double2> partials(pool,size_t(rows)*chunks);
         for(int it=0;it<21;++it) {
-            huber_partial<<<grid,256,0,stream>>>(y,mad,beta,partials.p,size);
-            huber_finalize<<<1,32,0,stream>>>(partials.p,beta,chunks);
+            huber_partial<<<grid,256,0,stream>>>(y.p,mad.p,beta.p,partials.p,size);
+            huber_finalize<<<1,32,0,stream>>>(partials.p,beta.p,chunks,rows);
         }
     } else {
-        for(int it=0;it<21;++it) huber_step<<<32,256,0,stream>>>(y,mad,beta,size);
+        for(int it=0;it<21;++it) huber_step<<<rows,256,0,stream>>>(y.p,mad.p,beta.p,size);
     }
-}
-static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const std::vector<int>& sel,std::array<std::array<double,2>,16>* g_out,bool parallel){
-    const int S=int(sel.size());VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
-    Buf<int> dsel(pool,S);ck(cudaMemcpyAsync(dsel.p,sel.data(),sizeof(int)*S,cudaMemcpyHostToDevice,stream));
-    Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
-    const int nb=int((32LL*S+255)/256);
-    huber_gather<<<nb,256,0,stream>>>(vp,dsel.p,S,y.p);
-    huber_fit_rows(pool,stream,y.p,dev.p,beta.p,mad.p,nb,S,parallel);
-    if(g_out){auto b=beta.get(32,stream);for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)(*g_out)[k][ax]=b[2*k+ax];}
     return beta;
 }
 
-// ---- fix 2/3: device preparation, candidate conversion and selection (box mode) ----
-struct IntList16 { int k[16]; };
 __global__ void box_inner_tex(const double* tex,int nx,int N,int h,int w,int oy,int ox,unsigned char* inner,double* inner_tex){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;
     int x=(j%nx)*8-8-ox,y=(j/nx)*8-8-oy;
@@ -151,36 +185,30 @@ __global__ void box_select_sel(const double* tex,const unsigned char* inner,cons
     unsigned char ok=(inner[j]&&tex[j]>=*tm_ptr)?1:0;
     selMask[j]=ok;
 }
-static Buf<double> huber_translations_device_gpu(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const int* dsel,int S){
-    VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
-    Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
-    const int nb=int((32LL*S+255)/256);
-    huber_gather<<<nb,256,0,stream>>>(vp,dsel,S,y.p);
-    huber_fit_rows(pool,stream,y.p,dev.p,beta.p,mad.p,nb,S,true);
-    return beta;
-}
-__global__ void box_s2(VecPtrs vp,IntList16 ks,const double* g,int N,double K,double sum2,double sum4,double det,double* s2){
-    int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;double rss=0;
-    for(int ax=0;ax<2;++ax){
-        double b0=0,b1=0,b2=0;
-        for(int i=0;i<16;++i){double z=double(vp.p[i][2*j+ax])-g[2*i+ax];b0+=z;b1+=ks.k[i]*z;b2+=ks.k[i]*ks.k[i]*z;}
-        double c=(sum4*b0-sum2*b2)/det,u=b1/sum2,a=(K*b2-sum2*b0)/det;
-        for(int i=0;i<16;++i){double z=double(vp.p[i][2*j+ax])-g[2*i+ax]-c-u*ks.k[i]-a*ks.k[i]*ks.k[i];rss+=z*z;}
+__global__ void box_s2(VecPtrs vp,const double* g,int N,D4 fit,double* s2) {
+    const int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=N) return;
+    double rss=0.;
+    for(int ax=0;ax<2;++ax) {
+        double z[d4Count];
+        #pragma unroll
+        for(int b=0;b<d4Count;++b) z[b]=double(vp.p[b][2*j+ax])-g[2*b+ax];
+        rss+=fit.rss(z);
     }
-    s2[j]=rss/26;
+    s2[j]=rss/fit.dof();
 }
 __global__ void box_mark(const double* tex,const double* s2,const unsigned char* sel,const unsigned char* inner,int N,double* ta,double* va,double* fa,double* fb){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;const double nan=__longlong_as_double(0x7ff8000000000000LL);
     ta[j]=sel[j]?tex[j]:nan;va[j]=(sel[j]&&tex[j]>0)?s2[j]*tex[j]:nan;fa[j]=inner[j]?s2[j]:nan;fb[j]=inner[j]?fmax(1.,tex[j]):nan;
 }
-__global__ void box_prep(VecPtrs vp,IntList16 targets,int B,const double* g,const double* tex,const double* s2,const unsigned char* inner,int N,double ac,double floorv,double* dy,double* dw,double* ds,double* sharedW,int* flag){
+__global__ void box_prep(VecPtrs vp,int B,D4 fit,const double* g,const double* tex,const double* s2,const unsigned char* inner,int N,double ac,double floorv,double* dy,double* dw,double* ds,double* sharedW,int* flag){
     int j=blockIdx.x*blockDim.x+threadIdx.x;if(j>=N)return;
-    double s2c=fmax(1e-6,(26*fmax(1e-6,s2[j])+8*ac/fmax(floorv,tex[j]))/34),sig=sqrt(s2c),wgt=inner[j]?1/s2c:0.;
+    double s2c=fit.shrink(s2[j],ac,floorv,tex[j]),sig=sqrt(s2c),wgt=inner[j]?1/s2c:0.;
     sharedW[j]=wgt;int bad=0;
     bad|=!(isfinite(wgt)&&(wgt==0||(wgt>=1e-12&&wgt<=1e6)));bad|=!(isfinite(sig)&&sig>=1e-3&&sig<=1e6);
     for(int b=0;b<B;++b){
-        int k=targets.k[b];dw[b*(long long)N+j]=wgt;ds[b*(long long)N+j]=sig;
-        for(int ax=0;ax<2;++ax){double y=double(vp.p[k][2*j+ax])-g[2*k+ax];dy[(b*2+ax)*(long long)N+j]=y;bad|=!(isfinite(y)&&fabs(y)<=1e6);}
+        dw[b*(long long)N+j]=wgt;ds[b*(long long)N+j]=sig;
+        for(int ax=0;ax<2;++ax){double y=double(vp.p[b][2*j+ax])-g[2*b+ax];dy[(b*2+ax)*(long long)N+j]=y;bad|=!(isfinite(y)&&fabs(y)<=1e6);}
     }
     if(bad)atomicOr(flag,1);
 }
@@ -192,12 +220,18 @@ __global__ void box_inv(const double* ds,const double* m,int B,int N,double* inv
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long long)B*N)return;int b=int(i/N),j=int(i%N);
     double scale=(4.685*ds[b*(long long)N+j])*sqrt(m[b]);inv[i]=1/(scale*scale);
 }
-__global__ void box_cand(const double* out,const double* g,IntList16 targets,int B,int N,float* cand){
-    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long long)B*N)return;int b=int(i/N),j=int(i%N),k=targets.k[b];
-    for(int ax=0;ax<2;++ax)cand[(long long)b*2*N+2*j+ax]=float(out[(b*2+ax)*(long long)N+j]+g[2*k+ax]);
+__global__ void box_cand(const double* out,const double* g,int B,int N,float* cand){
+    long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long long)B*N)return;int b=int(i/N),j=int(i%N);
+    for(int ax=0;ax<2;++ax)cand[(long long)b*2*N+2*j+ax]=float(out[(b*2+ax)*(long long)N+j]+g[2*b+ax]);
 }
 // E layout: (pair * (R+1) + candidate) * N + tile. Slot zero is raw.
 constexpr int fitRadii[] = {24,12,6,3,2,1};
+constexpr int boxRadiusCount = 3;
+static int boxRadius(int candidate) {
+    static const int last = mcwEnvOne("MCW_BOX_LAST_R1",false) ? 1 : 2;
+    const int radii[] = {24,6,last};
+    return radii[candidate];
+}
 constexpr int fitRadiusCount = sizeof(fitRadii)/sizeof(fitRadii[0]);
 struct CandPtrs {
     const float* p[fitRadiusCount];
@@ -264,10 +298,15 @@ __global__ void __launch_bounds__(256) tile_texture_fused(const float* in,const 
         if(tid==0)texture_out[tile]=double(v);
     }
 }
-__global__ void __launch_bounds__(256) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,float* E,int h,int w,int oy,int ox,int nx,int N,int exact,VarModel vm){
+template<bool Box>
+__global__ void __launch_bounds__(256, Box ? 6 : 1) score_multi(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,float* E,int h,int w,int oy,int ox,int nx,int N,int exact,VarModel vm){
     __shared__ float2 b[272],tmp[272],tw[15];__shared__ float red[8],ex[256];
     __shared__ float s_vscale,s_pt;__shared__ int s_j0,s_j1;
     const int tile=blockIdx.x,tid=threadIdx.x,idx=(tid>>4)*17+(tid&15);
+    if constexpr (Box) {
+        const int x=tile%nx*8-8-ox,y=tile/nx*8-8-oy;
+        if(x<32||w-x<32||y<32||h-y<32) return;
+    }
     if(tid<15)tw[tid]=MCW_TW[tid];
     if(tid==0){float vs,pt;int j0,j1;mcw_load_var_tile(vm,tile,vs,j0,j1,pt);s_vscale=vs;s_pt=pt;s_j0=j0;s_j1=j1;}
     const int fx0=tid&15,fy0=tid>>4;const int fx=fx0>=8?fx0-16:fx0,fy=fy0>=8?fy0-16:fy0;
@@ -309,7 +348,7 @@ struct ScoreShift {
     float dx,dy;
 };
 
-__global__ void __launch_bounds__(256) score_grouped(const float* ref,PairPtrs pp,CandPtrs cp,int B,
+__global__ void __launch_bounds__(256, 6) score_grouped(const float* ref,PairPtrs pp,CandPtrs cp,int B,
             const float* win,float* E,int h,int w,int oy,int ox,int nx,int N,VarModel vm) {
     const int tile=blockIdx.x,tid=threadIdx.x;
     const int originX=tile%nx*8-16-ox,originY=tile/nx*8-16-oy;
@@ -394,6 +433,9 @@ __global__ void __launch_bounds__(256) score_grouped(const float* ref,PairPtrs p
 static void launch_box_score(const float* ref,PairPtrs pp,CandPtrs cp,int B,const float* win,float* E,
                             int h,int w,int oy,int ox,int nx,int N,VarModel vm,bool fast,cudaStream_t stream) {
     const bool exact=std::getenv("MCW_SCORE_EXACT")!=nullptr;
-    if(fast&&!exact) score_grouped<<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,vm);
-    else score_multi<<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,exact,vm);
+    const char* scorer=std::getenv("MCW_BOX_SCORE");
+    const bool multi=scorer?std::strcmp(scorer,"multi")==0:false;
+    if(!fast) score_multi<false><<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,exact,vm);
+    else if(exact||multi) score_multi<true><<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,exact,vm);
+    else score_grouped<<<N,256,0,stream>>>(ref,pp,cp,B,win,E,h,w,oy,ox,nx,N,vm);
 }
