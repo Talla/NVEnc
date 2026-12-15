@@ -368,20 +368,48 @@ extern "C" DL_EXPORT int dl_mcw_field_tiled_f32_rs(const double* Y,const double*
 
 // Per-tile squared residual to the 5x5 lower median (field.scale_ratio, M=None, P=2), FP64, no contraction.
 // NaN where the tile is invalid or z2 is not finite; the caller takes the nanmedian per pair exactly as Torch does.
+// Bitonic compare/exchange network for 25 finite values and seven +inf pads.
+__device__ double median25_network(const double* values) {
+    double tmp[32];
+    #pragma unroll
+    for(int i=0;i<32;++i) tmp[i]=i<25?values[i]:CUDART_INF;
+    #pragma unroll
+    for(int width=2;width<=32;width*=2) {
+        #pragma unroll
+        for(int step=width/2;step>0;step/=2) {
+            #pragma unroll
+            for(int i=0;i<32;++i) {
+                const int other=i^step;
+                if(other>i) {
+                    const double a=tmp[i],b=tmp[other];
+                    const bool swap=(i&width)?a<b:a>b;
+                    tmp[i]=swap?b:a;
+                    tmp[other]=swap?a:b;
+                }
+            }
+        }
+    }
+    return tmp[12];
+}
+template<bool UseNetwork=false>
 __global__ void scale_z2_kernel(const double* Y,const double* W,const double* S,double* z2,int ny,int nx){
  const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y,b=blockIdx.z;
  if(x>=nx||y>=ny)return;
  const int N=ny*nx,pos=y*nx+x;
  double v0[25],v1[25];int n=0;
+  bool finite=true;
  for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){
   const int yy=y+dy,xx=x+dx;
-  if(yy>=0&&yy<ny&&xx>=0&&xx<nx&&W[b*N+yy*nx+xx]>0.0){v0[n]=Y[(b*2)*N+yy*nx+xx];v1[n]=Y[(b*2+1)*N+yy*nx+xx];++n;}
+  if(yy>=0&&yy<ny&&xx>=0&&xx<nx&&W[b*N+yy*nx+xx]>0.0){v0[n]=Y[(b*2)*N+yy*nx+xx];v1[n]=Y[(b*2+1)*N+yy*nx+xx];if constexpr(UseNetwork) finite &= isfinite(v0[n])&&isfinite(v1[n])&&isfinite(W[b*N+yy*nx+xx]);++n;}
  }
  double res=CUDART_NAN;
  if(W[b*N+pos]>0.0&&n>0){
   const int k=(n-1)/2;double med[2];
   for(int a=0;a<2;++a){
    const double* v=a?v1:v0;med[a]=0.0;
+    if constexpr(UseNetwork) {
+     if(n==25&&finite){med[a]=median25_network(v);continue;}
+    }
    for(int i=0;i<n;++i){int l=0,le=0;for(int j=0;j<n;++j){l+=v[j]<v[i];le+=v[j]<=v[i];}if(l<=k&&k<le){med[a]=v[i];break;}}
   }
   const double r0=__dsub_rn(Y[(b*2)*N+pos],med[0]),r1=__dsub_rn(Y[(b*2+1)*N+pos],med[1]);
@@ -395,8 +423,14 @@ __global__ void scale_z2_kernel(const double* Y,const double* W,const double* S,
 extern "C" DL_EXPORT int dl_mcw_scale_z2(const double* Y,const double* W,const double* S,double* z2,int B,int ny,int nx,void* stream){
  if(B<1||ny<1||nx<1||B>65535)return int(cudaErrorInvalidValue);
  dim3 blk(16,16),grid((nx+15)/16,(ny+15)/16,B);
- scale_z2_kernel<<<grid,blk,0,(cudaStream_t)stream>>>(Y,W,S,z2,ny,nx);
+ scale_z2_kernel<false><<<grid,blk,0,(cudaStream_t)stream>>>(Y,W,S,z2,ny,nx);
  return int(cudaGetLastError());
+}
+
+static void launch_box_scale_z2(const double* Y,const double* W,const double* S,
+                                double* z2,int B,int ny,int nx,cudaStream_t stream) {
+    const dim3 block(16,8),grid((nx+15)/16,(ny+7)/8,B);
+    scale_z2_kernel<true><<<grid,block,0,stream>>>(Y,W,S,z2,ny,nx);
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +477,76 @@ extern "C" DL_EXPORT int dl_mcw_row_median(const double* x,double* out,int rows,
  if(rows<1||n<1||rows>65535)return int(cudaErrorInvalidValue);
  row_median_kernel<<<rows,512,0,(cudaStream_t)stream>>>(x,out,n,rs,cs,nanmode);
  return int(cudaGetLastError());
+}
+
+constexpr int medianChunkSize=2048;
+struct BoxMedianState {
+    unsigned long long prefix;
+    int rank;
+    int nanCount;
+};
+template<bool First>
+__global__ void box_median_histogram(const double* x,int n,long long rs,long long cs,
+                                     const BoxMedianState* state,unsigned* histograms,int* nanCounts,int shift) {
+    __shared__ unsigned hist[256];
+    __shared__ int nanCount;
+    const int row=blockIdx.y,chunk=blockIdx.x,tid=threadIdx.x;
+    const int slot=row*gridDim.x+chunk,start=chunk*medianChunkSize;
+    const double* values=x+row*rs;
+    hist[tid]=0;
+    if(tid==0) nanCount=0;
+    __syncthreads();
+    int localNaNs=0;
+    const int end=min(n,start+medianChunkSize);
+    for(int i=start+tid;i<end;i+=256) {
+        const double value=values[i*cs];
+        if(isnan(value)) {
+            if constexpr(First) ++localNaNs;
+        } else {
+            const auto key=dl_d2key(value);
+            bool accept=true;
+            if constexpr(!First) accept=(key>>(shift+8))==(state[row].prefix>>(shift+8));
+            if(accept) {
+                const unsigned digit=(key>>shift)&255;
+                const unsigned group=__match_any_sync(__activemask(),digit);
+                if((tid&31)==__ffs(group)-1) atomicAdd(&hist[digit],__popc(group));
+            }
+        }
+    }
+    if constexpr(First) if(localNaNs) atomicAdd(&nanCount,localNaNs);
+    __syncthreads();
+    histograms[slot*256+tid]=hist[tid];
+    if constexpr(First) if(tid==0) nanCounts[slot]=nanCount;
+}
+__global__ void box_median_merge(const unsigned* histograms,const int* nanCounts,BoxMedianState* states,
+                                 double* out,int n,int chunks,int pass,int nanmode) {
+    __shared__ unsigned totals[256];
+    const int row=blockIdx.x,digit=threadIdx.x,start=row*chunks;
+    unsigned count=0;
+    for(int j=0;j<chunks;++j) count+=histograms[(start+j)*256+digit];
+    totals[digit]=count;
+    __syncthreads();
+    if(digit!=0) return;
+    auto& state=states[row];
+    if(pass==0) {
+        int nanCount=0;
+        for(int j=0;j<chunks;++j) nanCount+=nanCounts[start+j];
+        state={0,(n-nanCount-1)/2,nanCount};
+    }
+    if((!nanmode&&state.nanCount)||state.nanCount==n) {
+        if(pass==7) out[row]=CUDART_NAN;
+        return;
+    }
+    int rank=state.rank;
+    for(int j=0;j<256;++j) {
+        if(rank<(int)totals[j]) {
+            state.prefix|=(unsigned long long)j<<(56-8*pass);
+            state.rank=rank;
+            break;
+        }
+        rank-=totals[j];
+    }
+    if(pass==7) out[row]=dl_key2d(state.prefix);
 }
 
 // K8.4 opt-in box-filtered fits (FP32 envelope), global-translation initialisation: the residual field starts at 0.

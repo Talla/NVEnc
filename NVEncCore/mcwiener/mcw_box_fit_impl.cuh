@@ -9,7 +9,7 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     Buf<unsigned char> dInner(scratchPool,N),dSel(scratchPool,N);
     Buf<int> dSelIdx(scratchPool,N),dSelCount(scratchPool,1);
     box_inner_tex<<<blocks(N),256,0,stream>>>(texture.p,nx,N,h,w,oy,ox,dInner.p,innerTex.p);
-    ck((cudaError_t)dl_mcw_row_median(innerTex.p,dTm.p,1,N,N,1,1,stream));
+    box_row_median(scratchPool,stream,innerTex.p,dTm.p,1,N,N,1,1);
     box_select_sel<<<blocks(N),256,0,stream>>>(texture.p,dInner.p,dTm.p,N,dSel.p);
     // Preserve tile order so Huber's FP64 reduction is repeatable.
     const thrust::counting_iterator<int> tileIndices(0);
@@ -25,14 +25,14 @@ bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<i
     Buf<double> s2(scratchPool,N),ta(scratchPool,N),va(scratchPool,N),fa(scratchPool,N),fb(scratchPool,N),meds(scratchPool,4);
     box_s2<<<blocks(N),256,0,stream>>>(vp,kl,dg.p,N,K,sum2,sum4,det,s2.p);
     box_mark<<<blocks(N),256,0,stream>>>(texture.p,s2.p,dSel.p,dInner.p,N,ta.p,va.p,fa.p,fb.p);
-    double* arrs[4]={va.p,fa.p,fb.p,ta.p};for(int a=0;a<4;++a)ck((cudaError_t)dl_mcw_row_median(arrs[a],meds.p+a,1,N,N,1,1,stream));
+    double* arrs[4]={va.p,fa.p,fb.p,ta.p};for(int a=0;a<4;++a)box_row_median(scratchPool,stream,arrs[a],meds.p+a,1,N,N,1,1);
     auto mv=meds.get(4,stream);double ac=std::isnan(mv[0])?mv[1]*mv[2]:mv[0],floorv=.05*std::max(1e-9,mv[3]);
     std::vector<int> targets;for(int i=0;i<16;++i)if(std::abs(ks[i])<=2)targets.push_back(i);int B=int(targets.size());IntList16 tl{};for(int b=0;b<B;++b)tl.k[b]=targets[b];
     Buf<double> dy(scratchPool,size_t(B)*2*N),dw(scratchPool,size_t(B)*N),ds(scratchPool,size_t(B)*N),sharedW(scratchPool,N),dz(scratchPool,size_t(B)*N),mm(scratchPool,B),mmed(scratchPool,B),dinv(scratchPool,size_t(B)*N);Buf<int> flag(scratchPool,1);
     ck(cudaMemsetAsync(flag.p,0,sizeof(int),stream));
     box_prep<<<blocks(N),256,0,stream>>>(vp,tl,B,dg.p,texture.p,s2.p,dInner.p,N,ac,floorv,dy.p,dw.p,ds.p,sharedW.p,flag.p);
-    ck((cudaError_t)dl_mcw_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream));
-    ck((cudaError_t)dl_mcw_row_median(dz.p,mmed.p,B,N,N,1,1,stream));
+    launch_box_scale_z2(dy.p,dw.p,ds.p,dz.p,B,ny,nx,stream);
+    box_row_median(scratchPool,stream,dz.p,mmed.p,B,N,N,1,1);
     box_m<<<1,32,0,stream>>>(mmed.p,B,2*std::log(2.),mm.p,flag.p);
     box_inv<<<blocks(B*N),256,0,stream>>>(ds.p,mm.p,B,N,dinv.p);
     if(flag.get(1,stream)[0])return false;

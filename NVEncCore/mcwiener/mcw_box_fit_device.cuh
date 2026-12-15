@@ -2,6 +2,25 @@
 // Included inside namespace mcw after Buf/Image. Replaces the host Huber global translation
 // (same definition: lower median (n-1)/2, MAD scale max(1e-4,1.4826*MAD), weights min(1,1.345*s/max(|r|,1e-12)),
 // 21 reweighting iterations and a denominator offset of 1e-9; sums use a fixed warp reduction).
+static void box_row_median(ScratchPool& pool,cudaStream_t stream,const double* x,double* out,
+                           int rows,int n,long long rs,long long cs,int nanmode) {
+    if(n<=medianChunkSize) {
+        ck((cudaError_t)dl_mcw_row_median(x,out,rows,n,rs,cs,nanmode,stream));
+        return;
+    }
+    const int chunks=(n+medianChunkSize-1)/medianChunkSize;
+    Buf<BoxMedianState> states(pool,rows);
+    Buf<unsigned> histograms(pool,size_t(rows)*chunks*256);
+    Buf<int> nanCounts(pool,size_t(rows)*chunks);
+    const dim3 grid(chunks,rows);
+    box_median_histogram<true><<<grid,256,0,stream>>>(x,n,rs,cs,states.p,histograms.p,nanCounts.p,56);
+    box_median_merge<<<rows,256,0,stream>>>(histograms.p,nanCounts.p,states.p,out,n,chunks,0,nanmode);
+    for(int pass=1;pass<8;++pass) {
+        box_median_histogram<false><<<grid,256,0,stream>>>(x,n,rs,cs,states.p,histograms.p,nanCounts.p,56-8*pass);
+        box_median_merge<<<rows,256,0,stream>>>(histograms.p,nanCounts.p,states.p,out,n,chunks,pass,nanmode);
+    }
+    ck(cudaGetLastError());
+}
 struct VecPtrs { const float* p[16]; };
 __global__ void huber_gather(VecPtrs vp,const int* sel,int S,double* y){
     long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=32LL*S)return;
@@ -43,17 +62,76 @@ __global__ void huber_step(const double* y,const double* mad,double* beta,int S)
         if(tid==0)beta[r]=vn/(vd+1e-9);
     }
 }
-static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const std::vector<int>& sel,std::array<std::array<double,2>,16>* g_out){
+__global__ void huber_partial(const double* y,const double* mad,const double* beta,
+                              double2* partials,int S){
+    __shared__ double snum[8],sden[8];
+    const int r=blockIdx.y,tid=threadIdx.x;
+    const int start=blockIdx.x*medianChunkSize,end=min(S,start+medianChunkSize);
+    const double* yy=y+(long long)r*S;
+    const double b=beta[r];
+    const double thresh=1.345*fmax(1e-4,1.4826*mad[r]);
+    double num=0.0,den=0.0;
+    for(int j=start+tid;j<end;j+=256){
+        double yj=yy[j];
+        double w=fmin(1.0,thresh/fmax(fabs(yj-b),1e-12));
+        num+=w*yj;
+        den+=w;
+    }
+    #pragma unroll
+    for(int off=16;off>0;off>>=1){
+        num+=__shfl_down_sync(0xffffffffu,num,off);
+        den+=__shfl_down_sync(0xffffffffu,den,off);
+    }
+    int lane=tid&31,warp=tid>>5;
+    if(lane==0){snum[warp]=num;sden[warp]=den;}
+    __syncthreads();
+    if(tid<32){
+        double vn=tid<8?snum[tid]:0.0;
+        double vd=tid<8?sden[tid]:0.0;
+        #pragma unroll
+        for(int off=4;off>0;off>>=1){
+            vn+=__shfl_down_sync(0xffffffffu,vn,off);
+            vd+=__shfl_down_sync(0xffffffffu,vd,off);
+        }
+        if(tid==0)partials[r*gridDim.x+blockIdx.x]=make_double2(vn,vd);
+    }
+}
+__global__ void huber_finalize(const double2* partials,double* beta,int chunks) {
+    const int row=threadIdx.x;
+    double num=0,den=0;
+    for(int j=0;j<chunks;++j) {
+        const double2 v=partials[row*chunks+j];
+        num+=v.x;
+        den+=v.y;
+    }
+    beta[row]=num/(den+1e-9);
+}
+static void huber_fit_rows(ScratchPool& pool,cudaStream_t stream,const double* y,double* dev,
+                           double* beta,double* mad,int count,int size,bool parallel) {
+    if(parallel) box_row_median(pool,stream,y,beta,32,size,size,1,1);
+    else ck((cudaError_t)dl_mcw_row_median(y,beta,32,size,size,1,1,stream));
+    huber_dev_init<<<count,256,0,stream>>>(y,beta,dev,size);
+    if(parallel) box_row_median(pool,stream,dev,mad,32,size,size,1,1);
+    else ck((cudaError_t)dl_mcw_row_median(dev,mad,32,size,size,1,1,stream));
+    if(parallel&&size>medianChunkSize) {
+        const int chunks=(size+medianChunkSize-1)/medianChunkSize;
+        const dim3 grid(chunks,32);
+        Buf<double2> partials(pool,size_t(32)*chunks);
+        for(int it=0;it<21;++it) {
+            huber_partial<<<grid,256,0,stream>>>(y,mad,beta,partials.p,size);
+            huber_finalize<<<1,32,0,stream>>>(partials.p,beta,chunks);
+        }
+    } else {
+        for(int it=0;it<21;++it) huber_step<<<32,256,0,stream>>>(y,mad,beta,size);
+    }
+}
+static Buf<double> huber_translations_device(ScratchPool& pool,cudaStream_t stream,std::vector<Buf<float>>& v,const std::vector<int>& sel,std::array<std::array<double,2>,16>* g_out,bool parallel){
     const int S=int(sel.size());VecPtrs vp;for(int k=0;k<16;++k)vp.p[k]=v[k].p;
     Buf<int> dsel(pool,S);ck(cudaMemcpyAsync(dsel.p,sel.data(),sizeof(int)*S,cudaMemcpyHostToDevice,stream));
     Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
     const int nb=int((32LL*S+255)/256);
     huber_gather<<<nb,256,0,stream>>>(vp,dsel.p,S,y.p);
-    ck((cudaError_t)dl_mcw_row_median(y.p,beta.p,32,S,S,1,1,stream));
-    // MAD = median(|y - median(y)|) is invariant under beta shifts: median(y - beta) = median(y) - beta.
-    huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
-    ck((cudaError_t)dl_mcw_row_median(dev.p,mad.p,32,S,S,1,1,stream));
-    for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
+    huber_fit_rows(pool,stream,y.p,dev.p,beta.p,mad.p,nb,S,parallel);
     if(g_out){auto b=beta.get(32,stream);for(int k=0;k<16;++k)for(int ax=0;ax<2;++ax)(*g_out)[k][ax]=b[2*k+ax];}
     return beta;
 }
@@ -78,10 +156,7 @@ static Buf<double> huber_translations_device_gpu(ScratchPool& pool,cudaStream_t 
     Buf<double> y(pool,32ull*S),dev(pool,32ull*S),beta(pool,32),mad(pool,32);
     const int nb=int((32LL*S+255)/256);
     huber_gather<<<nb,256,0,stream>>>(vp,dsel,S,y.p);
-    ck((cudaError_t)dl_mcw_row_median(y.p,beta.p,32,S,S,1,1,stream));
-    huber_dev_init<<<nb,256,0,stream>>>(y.p,beta.p,dev.p,S);
-    ck((cudaError_t)dl_mcw_row_median(dev.p,mad.p,32,S,S,1,1,stream));
-    for(int it=0;it<21;++it)huber_step<<<32,256,0,stream>>>(y.p,mad.p,beta.p,S);
+    huber_fit_rows(pool,stream,y.p,dev.p,beta.p,mad.p,nb,S,true);
     return beta;
 }
 __global__ void box_s2(VecPtrs vp,IntList16 ks,const double* g,int N,double K,double sum2,double sum4,double det,double* s2){
