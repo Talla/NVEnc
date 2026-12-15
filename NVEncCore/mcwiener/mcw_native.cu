@@ -18,6 +18,7 @@
 #include <tuple>
 #include <stdexcept>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 // These sources are verbatim copies of the validated lab launchers. See PROVENANCE.md.
 #include "cuda_kernels.cu"
@@ -451,7 +452,10 @@ Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* de
         lk_blur_six<LkPass::Denominator><<<lk_six_grid(A.h,A.w),dim3(lkWidth,lkHeight),0,stream>>>(
             a.conf[lvl].b.p,nullptr,nullptr,nullptr,k.p,den[lvl].p,A.h,A.w,0);
     }
-    for(int j=0;j<4;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));if(fast_path){
+    const auto distance = b.index - a.index;
+    const bool distantPair = fast_path && (distance <= -3 || distance >= 3);
+    const int iterations = distantPair ? (lvl == 2 ? 3 : 2) : 4;
+    for(int j=0;j<iterations;++j){ck((cudaError_t)dl_lk_sp_products(b.coeff[lvl].b.p,flow.p,A.b.p,stats.p,A.h,A.w,device,stream));if(fast_path){
         const dim3 grid=lk_six_grid(A.h,A.w), block(lkWidth,lkHeight);
         lk_blur_six<LkPass::Solve><<<grid,block,0,stream>>>(stats.p,flow.p,nullptr,nullptr,k.p,upd.p,A.h,A.w,1e-4f);
         lk_blur_six<LkPass::Numerator><<<grid,block,0,stream>>>(upd.p,nullptr,a.conf[lvl].b.p,den[lvl].p,k.p,sm.p,A.h,A.w,0);
