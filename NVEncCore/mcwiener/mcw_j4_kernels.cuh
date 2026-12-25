@@ -189,6 +189,26 @@ __device__ __forceinline__ float mcw_smooth_bins(float power, int tid, float *pb
     return psum * (touches_dc ? (1.0f / 8.0f) : (1.0f / 9.0f));
 }
 
+// The same for two values per bin in one pass.
+__device__ __forceinline__ float2 mcw_smooth_bins(float2 power, int tid, float2 *pbuf) {
+    const int ry = tid >> 4, rx = tid & 15;
+    pbuf[tid] = tid ? power : make_float2(0.0f, 0.0f);
+    __syncthreads();
+    if (tid == 0) return power;
+    float2 sum = make_float2(0.0f, 0.0f);
+    #pragma unroll
+    for (int dy = -1; dy <= 1; ++dy) {
+        #pragma unroll
+        for (int dx = -1; dx <= 1; ++dx) {
+            const float2 p = pbuf[((ry + dy) & 15) * 16 + ((rx + dx) & 15)];
+            sum.x += p.x;
+            sum.y += p.y;
+        }
+    }
+    const float inv = ((ry <= 1 || ry == 15) && (rx <= 1 || rx == 15)) ? 1.0f / 8.0f : 1.0f / 9.0f;
+    return make_float2(sum.x * inv, sum.y * inv);
+}
+
 #include "mcw_texture_kernels.cuh"
 
 // Consecutive tiles handled by one thread block; saves block starts, and neighbouring tiles share reads.
@@ -267,7 +287,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
         __syncthreads(); // Preserve the shared DC bin until all readers finish.
         if constexpr (Texture)
             mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
-                                m, n[i], tile, tid, tmp, texture);
+                                m, n[i], tile, tid, texture);
         buf[idx] = m;
         __syncthreads();
         mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
@@ -351,7 +371,19 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
         }
         float dx = p.x - pbx, dy = p.y - pby;
         float power = dx * dx + dy * dy;
-        power = mcw_smooth_bins(power, tid, reinterpret_cast<float *>(tmp));
+        float signal = 0.0f;
+        if constexpr (Texture) {
+            const int tx = tile % nx, ty = tile / nx;
+            const bool start = tx == 0 || tile % MCW_TILE_RUN == 0;
+            left = start ? mcw_texture_column(texture.common, tx - 1, ty, tid, nx, texture.ny) : middle;
+            middle = start ? mcw_texture_column(texture.common, tx, ty, tid, nx, texture.ny) : right;
+            right = mcw_texture_column(texture.common, tx + 1, ty, tid, nx, texture.ny);
+            const float2 both = mcw_smooth_bins(make_float2(power, mcw_texture_average(left, middle, right, tx, ty, nx, texture.ny)), tid, tmp);
+            power = both.x;
+            signal = both.y;
+        } else {
+            power = mcw_smooth_bins(power, tid, reinterpret_cast<float *>(tmp));
+        }
         // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from mcw_main_merge.
         float cvar = n[i];
         float g = power / fmaxf(power + cvar, 1e-30f);
@@ -364,12 +396,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
         const float cleaned = buf[idx].x;
         out[i] = cleaned;
         if constexpr (Texture) {
-            const int tx = tile % nx, ty = tile / nx;
-            const bool start = tx == 0 || tile % MCW_TILE_RUN == 0;
-            left = start ? mcw_texture_column(texture.common, tx - 1, ty, tid, nx, texture.ny) : middle;
-            middle = start ? mcw_texture_column(texture.common, tx, ty, tid, nx, texture.ny) : right;
-            right = mcw_texture_column(texture.common, tx + 1, ty, tid, nx, texture.ny);
-            g = mcw_texture_gain(mcw_texture_signal(left, middle, right, tx, ty, nx, texture.ny),
+            g = mcw_texture_gain(signal,
                                  texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar);
             buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
             __syncthreads();
@@ -514,22 +541,7 @@ __global__ void __launch_bounds__(256,6) mcw_main_wiener_pair(const float2* cbM,
         const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
         const float u=cb.x-wb*dc.x,v=cr.x-wb*dc.y;
         float2 power=make_float2(u*u+cb.y*cb.y,v*v+cr.y*cr.y);
-        tmp[tid]=tid?power:make_float2(0.0f,0.0f);
-        __syncthreads();
-        if(tid) {
-            float2 sum=make_float2(0.0f,0.0f);
-            #pragma unroll
-            for(int dy=-1;dy<=1;++dy) {
-                #pragma unroll
-                for(int dx=-1;dx<=1;++dx) {
-                    const float2 p=tmp[((ry+dy)&15)*16+((rx+dx)&15)];
-                    sum.x+=p.x;
-                    sum.y+=p.y;
-                }
-            }
-            const float inv=((ry<=1||ry==15)&&(rx<=1||rx==15))?1.0f/8.0f:1.0f/9.0f;
-            power=make_float2(sum.x*inv,sum.y*inv);
-        }
+        power=mcw_smooth_bins(power,tid,tmp);
         const float cbBg=wb!=0.0f?cbM[tile*256].x*wb:0.0f;
         const float crBg=wb!=0.0f?crM[tile*256].x*wb:0.0f;
         const float2 pixels=mcw_pair_inverse(mcw_pair_clean(cbM[i],cbBg,cbN[i],power.x),

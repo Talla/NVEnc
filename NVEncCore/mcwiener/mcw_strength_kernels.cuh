@@ -71,7 +71,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
     if constexpr (Texture)
         mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
-                            m, n[i], tile, tid, tmp, texture);
+                            m, n[i], tile, tid, texture);
     buf[idx] = m;
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);

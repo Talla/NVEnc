@@ -44,9 +44,9 @@ __device__ __forceinline__ void mcw_texture_sum(T (&v)[N], T (*warps)[N]) {
 // Merge kernel, one tile: store the common power of the two groups and the tile's merged, measured and expected noise power.
 // a and b are the group means without the tile's brightness.
 __device__ __forceinline__ void mcw_texture_measure(float2 a, float2 b, float2 merged, float n,
-                                                    int tile, int tid, float2 *tmp, TextureOut out) {
+                                                    int tile, int tid, TextureOut out) {
     __shared__ float warps[8][3];
-    out.common[tile * 256 + tid] = mcw_smooth_bins(a.x * b.x + a.y * b.y, tid, reinterpret_cast<float *>(tmp));
+    out.common[tile * 256 + tid] = a.x * b.x + a.y * b.y;
     const float dx = a.x - b.x, dy = a.y - b.y;
     // White noise v per frame gives A-B the power v(1/3 + 1/2) and the five-frame mean v/5: ratio 6/25.
     const float band = mcw_texture_band(tid) ? 1.0f : 0.0f;
@@ -66,12 +66,13 @@ __device__ __forceinline__ float mcw_texture_column(const float *common, int tx,
 }
 
 // Average over the 3x3 neighbouring tiles (fewer at the edge of the grid) from three such columns.
-__device__ __forceinline__ float mcw_texture_signal(float left, float middle, float right, int tx, int ty, int nx, int ny) {
+__device__ __forceinline__ float mcw_texture_average(float left, float middle, float right, int tx, int ty, int nx, int ny) {
     const int columns = 1 + (tx > 0) + (tx < nx - 1), rows = 1 + (ty > 0) + (ty < ny - 1);
-    return fmaxf((left + middle + right) / (columns * rows), 0.0f);
+    return (left + middle + right) / (columns * rows);
 }
 
 __device__ __forceinline__ float mcw_texture_gain(float signal, float noise) {
+    signal = fmaxf(signal, 0.0f);
     return signal / fmaxf(signal + noise, 1e-30f);
 }
 
@@ -108,7 +109,11 @@ __global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, co
     mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
     const float2 p = buf[idx], m = M[i];
     const float dx = p.x - buf[0].x * mcw_hann_basis(tid);
-    const float g = mcw_texture_gain(mcw_smooth_bins(dx * dx + p.y * p.y, tid, reinterpret_cast<float *>(tmp)), n[i]);
+    const int tx = tile % nx, ty = tile / nx;
+    const float average = mcw_texture_average(mcw_texture_column(common, tx - 1, ty, tid, nx, ny), mcw_texture_column(common, tx, ty, tid, nx, ny),
+                                              mcw_texture_column(common, tx + 1, ty, tid, nx, ny), tx, ty, nx, ny);
+    const float2 power = mcw_smooth_bins(make_float2(dx * dx + p.y * p.y, average), tid, tmp);
+    const float g = mcw_texture_gain(power.x, n[i]);
     __syncthreads();
     buf[idx] = make_float2(m.x * g, m.y * g);
     __syncthreads();
@@ -118,14 +123,11 @@ __global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, co
     const bool band = mcw_texture_band(tid);
     TextureSums sums;
     sums.power[0] = band ? c.x * c.x + c.y * c.y : 0.0f;
-    const int tx = tile % nx, ty = tile / nx;
-    const float signal = mcw_texture_signal(mcw_texture_column(common, tx - 1, ty, tid, nx, ny), mcw_texture_column(common, tx, ty, tid, nx, ny),
-                                            mcw_texture_column(common, tx + 1, ty, tid, nx, ny), tx, ty, nx, ny);
-    const float power = band ? m.x * m.x + m.y * m.y : 0.0f;
+    const float merged = band ? m.x * m.x + m.y * m.y : 0.0f;
     #pragma unroll
     for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) {
-        const float g = mcw_texture_gain(signal, MCW_TEXTURE_CALIBRATION_GAMMA * steps.factor[j] * MCW_TEXTURE_LEFTOVER * n[i]);
-        sums.power[1 + j] = power * g * g;
+        const float g = mcw_texture_gain(power.y, MCW_TEXTURE_CALIBRATION_GAMMA * steps.factor[j] * MCW_TEXTURE_LEFTOVER * n[i]);
+        sums.power[1 + j] = merged * g * g;
     }
     mcw_texture_sum(sums.power, warps);
     if (tid == 0) out[block] = sums;
