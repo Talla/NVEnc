@@ -540,10 +540,8 @@ __global__ void __launch_bounds__(256,6) mcw_main_wiener_pair(const float2* cbM,
 }
 
 // Deterministic overlap-add of real windowed tiles: same gather as mcw_fold.
-__global__ void mcw_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= h * w) return;
-    int py = i / w + 16 + oy, px = i % w + 16 + ox;
+__device__ __forceinline__ float mcw_fold_pixel(const float *tiles, int y, int x, int oy, int ox, int nx) {
+    int py = y + 16 + oy, px = x + 16 + ox;
     int ty = py / 8, tx = px / 8;
     float value = 0;
     #pragma unroll
@@ -555,5 +553,16 @@ __global__ void mcw_fold_real(const float *tiles, float *out, int h, int w, int 
             value += tiles[tile * 256 + bin];
         }
     }
-    out[i] = value;
+    return value;
+}
+
+__global__ void mcw_fold_real(const float *tiles, float *out, int h, int w, int oy, int ox, int nx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < h * w) out[i] = mcw_fold_pixel(tiles, i / w, i % w, oy, ox, nx);
+}
+
+// The same image with mirrored borders, as band_pad would make it.
+__global__ void mcw_fold_padded(const float *tiles, float *out, int h, int w, int hp, int wp, int pad, int oy, int ox, int nx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < hp * wp) out[i] = mcw_fold_pixel(tiles, mirror_index(i / wp - pad, h), mirror_index(i % wp - pad, w), oy, ox, nx);
 }

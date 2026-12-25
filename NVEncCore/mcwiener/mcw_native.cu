@@ -199,8 +199,9 @@ __global__ void band_join(float* main, const float* delta, int h, int w,
                           int hp, int wp, int py, int px, const float* extra) {
     const int i = blockIdx.x*256 + threadIdx.x;
     if (i >= h*w) return;
-    main[i] += delta[(i/w+py)*wp+i%w+px]/(hp*wp);
-    if (extra) main[i] += extra[i];
+    const int padded = (i/w+py)*wp+i%w+px;
+    main[i] += delta[padded]/(hp*wp);
+    if (extra) main[i] += extra[padded];
 }
 __global__ void gradient_products(const float* in,float* out,int h,int w){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int x=i%w,y=i/w;float gx=.5f*(in[y*w+min(w-1,x+1)]-in[y*w+max(0,x-1)]),gy=.5f*(in[min(h-1,y+1)*w+x]-in[max(0,y-1)*w+x]);out[i]=gx*gx;out[h*w+i]=gy*gy;out[2*h*w+i]=gx*gy;}
 __global__ void confidence(const float* in,float* out,int n){int i=blockIdx.x*256+threadIdx.x;if(i>=n)return;float xx=in[i],yy=in[n+i],xy=in[2*n+i];out[i]=.5f*(xx+yy-sqrtf(fmaxf(0,(xx-yy)*(xx-yy)+4*xy*xy)));}
@@ -395,7 +396,8 @@ struct Engine::Impl {
         divide<<<blocks(hc*wc),256,0,stream>>>(out.b.p,hc*wc,hc*wc);
         return out;
     }
-    void recombineReal(Image& a,Image& c,int X,int Y,const Image* difference=nullptr){
+    // `difference` is already padded like the band grid; its part above the coarse band is added to `a`.
+    void recombineReal(Image& a,Image& c,int X,int Y,Image* difference=nullptr){
         const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=c.h,wc=c.w;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
@@ -405,8 +407,7 @@ struct Engine::Impl {
         band_delta<<<blocks(full.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
         if(difference) {
             Buf<float2> extra(scratchPool,full.n);
-            band_pad<<<blocks(size_t(hp)*wp),256,0,stream>>>(difference->b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-            bandForward(pixels,extra,hp,wp);
+            bandForward(difference->b,extra,hp,wp);
             band_subtract_low<<<blocks(size_t(hp)*bandColumns()),256,0,stream>>>(full.p,extra.p,hp,wp,bandColumns());
         }
         bandInverse(full,pixels,hp,wp);
@@ -513,8 +514,8 @@ Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Imag
         updateTextureFactor(M,count,common,texTiles,pilot,oy,ox,nx,ny);
         Buf<float> differenceTiles(scratchPool,size_t(N)*256);
         mcw_main_wiener<true><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,nullptr,nullptr,affCx,affCy,affInvNorm,TextureClean{common.p,textureState.p,differenceTiles.p,ny});
-        *difference=Image(scratchPool,ref.h,ref.w);
-        mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(differenceTiles.p,difference->b.p,ref.h,ref.w,oy,ox,nx);
+        *difference=Image(scratchPool,band_grid.second,band_grid.first);
+        mcw_fold_padded<<<blocks(size_t(difference->h)*difference->w),256,0,stream>>>(differenceTiles.p,difference->b.p,ref.h,ref.w,difference->h,difference->w,32,oy,ox,nx);
     }else mcw_main_wiener<false><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);
     mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
