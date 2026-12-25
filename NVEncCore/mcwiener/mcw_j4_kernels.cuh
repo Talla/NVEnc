@@ -200,75 +200,78 @@ __host__ __device__ constexpr int mcw_tile_runs(int count) { return (count + MCW
 template<bool Texture>
 __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainArgs a,
                               float noise_factor, float inv_cnt, float cnt_f, int divide,
-                              float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
+                              float2 *M, float *n, float *out, int count, int h, int w, int oy, int ox, int nx,
                               VarModel vm, TextureOut texture = {}) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float s_vscale, s_pt;
     __shared__ int s_j0, s_j1;
-    int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
+    int tid = threadIdx.x, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
-    if (tid == 0) {
-        float vs, pt; int j0, j1;
-        mcw_load_var_tile(vm, tile, vs, j0, j1, pt);
-        s_vscale = vs; s_pt = pt; s_j0 = j0; s_j1 = j1;
-    }
-    mcw_gather_window_c(ref, nullptr, tile, tid, h, w, oy, ox, nx, buf);
-    __syncthreads();
-    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
-    float2 r = buf[idx], acc = r, outer = r, inner = make_float2(0.0f, 0.0f);
-    if constexpr (Texture) outer.x -= buf[0].x * mcw_hann_basis(tid);
-    float nn = 1.0f;
-    float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
-    float nv = noise_factor * var_i;
-    for (int k = 0; k < a.k; ++k) {
-        if (Texture || k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
-        mcw_gather_window_c(a.img[k], a.shift[k], tile, tid, h, w, oy, ox, nx, buf);
+    for (int tile = blockIdx.x * MCW_TILE_RUN; tile < min(count, int(blockIdx.x + 1) * MCW_TILE_RUN); ++tile) {
+        int i = tile * 256 + tid;
+        if (tid == 0) {
+            float vs, pt; int j0, j1;
+            mcw_load_var_tile(vm, tile, vs, j0, j1, pt);
+            s_vscale = vs; s_pt = pt; s_j0 = j0; s_j1 = j1;
+        }
+        mcw_gather_window_c(ref, nullptr, tile, tid, h, w, oy, ox, nx, buf);
         __syncthreads();
         mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
-        float2 z = buf[idx];
-        int fx = tid & 15, fy = tid >> 4;
-        if (fx >= 8) fx -= 16;
-        if (fy >= 8) fy -= 16;
-        float angle = (2.0f * 3.14159265358979323846f / 16) *
-                      (fx * a.frac[k][2 * tile] + fy * a.frac[k][2 * tile + 1]);
-        float s, c; __sincosf(angle, &s, &c);
-        // Centred alignment: anchor the Hann-shaped brightness, ramp the detail only.
-        // Exact Hann DFT basis W/W_00 is purely real and nonzero on only 9/256 bins.
-        float wb = mcw_hann_basis(tid);
-        float2 detail;
-        if (wb != 0.0f) {
-            float2 z0 = buf[0];
-            float bx = z0.x * wb, by = z0.y * wb;
-            float ex = z.x - bx, ey = z.y - by;
-            detail = make_float2(ex * c - ey * s, ex * s + ey * c);
-            z = make_float2(detail.x + bx, detail.y + by);
-        } else {
-            z = detail = make_float2(z.x * c - z.y * s, z.x * s + z.y * c);
+        float2 r = buf[idx], acc = r, outer = r, inner = make_float2(0.0f, 0.0f);
+        if constexpr (Texture) outer.x -= buf[0].x * mcw_hann_basis(tid);
+        float nn = 1.0f;
+        float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
+        float nv = noise_factor * var_i;
+        for (int k = 0; k < a.k; ++k) {
+            if (Texture || k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
+            mcw_gather_window_c(a.img[k], a.shift[k], tile, tid, h, w, oy, ox, nx, buf);
+            __syncthreads();
+            mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
+            float2 z = buf[idx];
+            int fx = tid & 15, fy = tid >> 4;
+            if (fx >= 8) fx -= 16;
+            if (fy >= 8) fy -= 16;
+            float angle = (2.0f * 3.14159265358979323846f / 16) *
+                          (fx * a.frac[k][2 * tile] + fy * a.frac[k][2 * tile + 1]);
+            float s, c; __sincosf(angle, &s, &c);
+            // Centred alignment: anchor the Hann-shaped brightness, ramp the detail only.
+            // Exact Hann DFT basis W/W_00 is purely real and nonzero on only 9/256 bins.
+            float wb = mcw_hann_basis(tid);
+            float2 detail;
+            if (wb != 0.0f) {
+                float2 z0 = buf[0];
+                float bx = z0.x * wb, by = z0.y * wb;
+                float ex = z.x - bx, ey = z.y - by;
+                detail = make_float2(ex * c - ey * s, ex * s + ey * c);
+                z = make_float2(detail.x + bx, detail.y + by);
+            } else {
+                z = detail = make_float2(z.x * c - z.y * s, z.x * s + z.y * c);
+            }
+            float dx = z.x - r.x, dy = z.y - r.y, d2 = dx * dx + dy * dy;
+            float d2p = fmaxf(0.0f, d2 - nv * 0.125f);
+            float al = d2p / fmaxf(d2p + nv, 1e-30f);
+            acc = make_float2(acc.x + z.x + al * (r.x - z.x), acc.y + z.y + al * (r.y - z.y));
+            nn += 1.0f - al;
+            if constexpr (Texture) { // Neighbours arrive as -2, -1, +1, +2.
+                float2 &half = (k == 0 || k == 3) ? outer : inner;
+                half = make_float2(half.x + detail.x, half.y + detail.y);
+            }
         }
-        float dx = z.x - r.x, dy = z.y - r.y, d2 = dx * dx + dy * dy;
-        float d2p = fmaxf(0.0f, d2 - nv * 0.125f);
-        float al = d2p / fmaxf(d2p + nv, 1e-30f);
-        acc = make_float2(acc.x + z.x + al * (r.x - z.x), acc.y + z.y + al * (r.y - z.y));
-        nn += 1.0f - al;
-        if constexpr (Texture) { // Neighbours arrive as -2, -1, +1, +2.
-            float2 &half = (k == 0 || k == 3) ? outer : inner;
-            half = make_float2(half.x + detail.x, half.y + detail.y);
-        }
+        float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
+                          : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
+        if (M) M[i] = m;
+        // Store the cleanup leftover variance (0.625*var_i)/nn directly in n[i] so mcw_main_wiener
+        // skips all VarModel/D1 lookups and the division.
+        n[i] = (0.625f * var_i) / nn;
+        __syncthreads(); // Preserve the shared DC bin until all readers finish.
+        if constexpr (Texture)
+            mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
+                                m, n[i], tile, tid, tmp, texture);
+        buf[idx] = m;
+        __syncthreads();
+        mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+        out[i] = buf[idx].x;
     }
-    float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
-                      : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
-    if (M) M[i] = m;
-    // Store the cleanup leftover variance (0.625*var_i)/nn directly in n[i] so mcw_main_wiener
-    // skips all VarModel/D1 lookups and the division.
-    n[i] = (0.625f * var_i) / nn;
-    __syncthreads(); // Preserve the shared DC bin until all readers finish.
-    if constexpr (Texture)
-        mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
-                            m, n[i], tile, tid, tmp, texture);
-    buf[idx] = m;
-    __syncthreads();
-    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-    out[i] = buf[idx].x;
 }
 
 // Kernel B: re-tile the pilot, FFT, apply the centred Wiener, inverse FFT.
@@ -436,52 +439,54 @@ struct PairMainArgs {
 __global__ void __launch_bounds__(256,4) mcw_main_merge_pair(const float* cb,const float* cr,
         PairMainArgs a,VarModel cbModel,VarModel crModel,float2 noise,float invCount,float count,int divide,
         float2* cbM,float2* crM,float* cbN,float* crN,float* cbTiles,float* crTiles,
-        int h,int w,int oy,int ox,int nx) {
+        int tileCount,int h,int w,int oy,int ox,int nx) {
     __shared__ float2 buf[272],tmp[272],tw[15];
     __shared__ float vs[2],pt[2];
     __shared__ int j0[2],j1[2];
-    const int tile=blockIdx.x,tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
-    const int partner=((-ry)&15)*17+((-rx)&15), i=tile*256+tid;
-    const int y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+    const int tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
+    const int partner=((-ry)&15)*17+((-rx)&15);
     const float window=MCW_HANN1D[ry]*MCW_HANN1D[rx];
     if(tid<15) tw[tid]=MCW_TW[tid];
-    if(tid==0) mcw_load_var_tile(cbModel,tile,vs[0],j0[0],j1[0],pt[0]);
-    if(tid==1) mcw_load_var_tile(crModel,tile,vs[1],j0[1],j1[1],pt[1]);
-    buf[idx]=mcw_pair_gather(cb,cr,nullptr,tile,x,y,w,h,window);
-    __syncthreads();
-    mcw_fft16_shared(buf,tmp,tw,0,1.0f);
-    float2 cbRef,crRef;
-    mcw_pair_unpack(buf[idx],buf[partner],cbRef,crRef);
-    float2 cbAcc=cbRef,crAcc=crRef;
-    float cbNn=1.0f,crNn=1.0f;
-    const float cbVar=mcw_eval_var_bin(cbModel.shape,tid,vs[0],j0[0],j1[0],pt[0]);
-    const float crVar=mcw_eval_var_bin(crModel.shape,tid,vs[1],j0[1],j1[1],pt[1]);
-    const float cbNv=noise.x*cbVar,crNv=noise.y*crVar;
-    const float wb=mcw_hann_basis(tid);
-    const int fx=rx<8?rx:rx-16,fy=ry<8?ry:ry-16;
-    for(int k=0;k<a.motion.k;++k) {
-        __syncthreads(); // All partner and DC reads, including those before neighbour zero.
-        buf[idx]=mcw_pair_gather(a.motion.img[k],a.cr[k],a.motion.shift[k],tile,x,y,w,h,window);
+    for (int tile = blockIdx.x * MCW_TILE_RUN; tile < min(tileCount, int(blockIdx.x + 1) * MCW_TILE_RUN); ++tile) {
+        const int i=tile*256+tid,y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+        if(tid==0) mcw_load_var_tile(cbModel,tile,vs[0],j0[0],j1[0],pt[0]);
+        if(tid==1) mcw_load_var_tile(crModel,tile,vs[1],j0[1],j1[1],pt[1]);
+        buf[idx]=mcw_pair_gather(cb,cr,nullptr,tile,x,y,w,h,window);
         __syncthreads();
         mcw_fft16_shared(buf,tmp,tw,0,1.0f);
-        float2 cbZ,crZ;
-        mcw_pair_unpack(buf[idx],buf[partner],cbZ,crZ);
-        const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
-        const float* frac=a.motion.frac[k]+2*tile;
-        float sn,cs;
-        __sincosf((2.0f*3.14159265358979323846f/16)*(fx*frac[0]+fy*frac[1]),&sn,&cs);
-        mcw_pair_accumulate(cbZ,dc.x,wb,sn,cs,cbRef,cbNv,cbAcc,cbNn);
-        mcw_pair_accumulate(crZ,dc.y,wb,sn,cs,crRef,crNv,crAcc,crNn);
+        float2 cbRef,crRef;
+        mcw_pair_unpack(buf[idx],buf[partner],cbRef,crRef);
+        float2 cbAcc=cbRef,crAcc=crRef;
+        float cbNn=1.0f,crNn=1.0f;
+        const float cbVar=mcw_eval_var_bin(cbModel.shape,tid,vs[0],j0[0],j1[0],pt[0]);
+        const float crVar=mcw_eval_var_bin(crModel.shape,tid,vs[1],j0[1],j1[1],pt[1]);
+        const float cbNv=noise.x*cbVar,crNv=noise.y*crVar;
+        const float wb=mcw_hann_basis(tid);
+        const int fx=rx<8?rx:rx-16,fy=ry<8?ry:ry-16;
+        for(int k=0;k<a.motion.k;++k) {
+            __syncthreads(); // All partner and DC reads, including those before neighbour zero.
+            buf[idx]=mcw_pair_gather(a.motion.img[k],a.cr[k],a.motion.shift[k],tile,x,y,w,h,window);
+            __syncthreads();
+            mcw_fft16_shared(buf,tmp,tw,0,1.0f);
+            float2 cbZ,crZ;
+            mcw_pair_unpack(buf[idx],buf[partner],cbZ,crZ);
+            const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
+            const float* frac=a.motion.frac[k]+2*tile;
+            float sn,cs;
+            __sincosf((2.0f*3.14159265358979323846f/16)*(fx*frac[0]+fy*frac[1]),&sn,&cs);
+            mcw_pair_accumulate(cbZ,dc.x,wb,sn,cs,cbRef,cbNv,cbAcc,cbNn);
+            mcw_pair_accumulate(crZ,dc.y,wb,sn,cs,crRef,crNv,crAcc,crNn);
+        }
+        const float2 u=divide?make_float2(cbAcc.x/count,cbAcc.y/count):make_float2(cbAcc.x*invCount,cbAcc.y*invCount);
+        const float2 v=divide?make_float2(crAcc.x/count,crAcc.y/count):make_float2(crAcc.x*invCount,crAcc.y*invCount);
+        cbM[i]=u;
+        crM[i]=v;
+        cbN[i]=(0.625f*cbVar)/cbNn;
+        crN[i]=(0.625f*crVar)/crNn;
+        const float2 pixels=mcw_pair_inverse(u,v,idx,partner,buf,tmp,tw);
+        cbTiles[i]=pixels.x;
+        crTiles[i]=pixels.y;
     }
-    const float2 u=divide?make_float2(cbAcc.x/count,cbAcc.y/count):make_float2(cbAcc.x*invCount,cbAcc.y*invCount);
-    const float2 v=divide?make_float2(crAcc.x/count,crAcc.y/count):make_float2(crAcc.x*invCount,crAcc.y*invCount);
-    cbM[i]=u;
-    crM[i]=v;
-    cbN[i]=(0.625f*cbVar)/cbNn;
-    crN[i]=(0.625f*crVar)/crNn;
-    const float2 pixels=mcw_pair_inverse(u,v,idx,partner,buf,tmp,tw);
-    cbTiles[i]=pixels.x;
-    crTiles[i]=pixels.y;
 }
 
 __device__ __forceinline__ float2 mcw_pair_clean(float2 m,float bg,float var,float power) {
@@ -491,43 +496,45 @@ __device__ __forceinline__ float2 mcw_pair_clean(float2 m,float bg,float var,flo
 
 __global__ void __launch_bounds__(256,6) mcw_main_wiener_pair(const float2* cbM,const float2* crM,
         const float* cbN,const float* crN,const float* cbPilot,const float* crPilot,
-        float* cbTiles,float* crTiles,int h,int w,int oy,int ox,int nx) {
+        float* cbTiles,float* crTiles,int count,int h,int w,int oy,int ox,int nx) {
     __shared__ float2 buf[272],tmp[272],tw[15];
-    const int tile=blockIdx.x,tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
-    const int partner=((-ry)&15)*17+((-rx)&15),i=tile*256+tid;
-    const int y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+    const int tid=threadIdx.x,ry=tid>>4,rx=tid&15,idx=ry*17+rx;
+    const int partner=((-ry)&15)*17+((-rx)&15);
     if(tid<15) tw[tid]=MCW_TW[tid];
-    buf[idx]=mcw_pair_gather(cbPilot,crPilot,nullptr,tile,x,y,w,h,MCW_HANN1D[ry]*MCW_HANN1D[rx]);
-    __syncthreads();
-    mcw_fft16_shared(buf,tmp,tw,0,1.0f);
-    float2 cb,cr;
-    mcw_pair_unpack(buf[idx],buf[partner],cb,cr);
-    const float wb=mcw_hann_basis(tid);
-    const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
-    const float u=cb.x-wb*dc.x,v=cr.x-wb*dc.y;
-    float2 power=make_float2(u*u+cb.y*cb.y,v*v+cr.y*cr.y);
-    tmp[tid]=tid?power:make_float2(0.0f,0.0f);
-    __syncthreads();
-    if(tid) {
-        float2 sum=make_float2(0.0f,0.0f);
-        #pragma unroll
-        for(int dy=-1;dy<=1;++dy) {
+    for (int tile = blockIdx.x * MCW_TILE_RUN; tile < min(count, int(blockIdx.x + 1) * MCW_TILE_RUN); ++tile) {
+        const int i=tile*256+tid,y=tile/nx*8-16-oy+ry,x=tile%nx*8-16-ox+rx;
+        buf[idx]=mcw_pair_gather(cbPilot,crPilot,nullptr,tile,x,y,w,h,MCW_HANN1D[ry]*MCW_HANN1D[rx]);
+        __syncthreads();
+        mcw_fft16_shared(buf,tmp,tw,0,1.0f);
+        float2 cb,cr;
+        mcw_pair_unpack(buf[idx],buf[partner],cb,cr);
+        const float wb=mcw_hann_basis(tid);
+        const float2 dc=wb!=0.0f?buf[0]:make_float2(0.0f,0.0f);
+        const float u=cb.x-wb*dc.x,v=cr.x-wb*dc.y;
+        float2 power=make_float2(u*u+cb.y*cb.y,v*v+cr.y*cr.y);
+        tmp[tid]=tid?power:make_float2(0.0f,0.0f);
+        __syncthreads();
+        if(tid) {
+            float2 sum=make_float2(0.0f,0.0f);
             #pragma unroll
-            for(int dx=-1;dx<=1;++dx) {
-                const float2 p=tmp[((ry+dy)&15)*16+((rx+dx)&15)];
-                sum.x+=p.x;
-                sum.y+=p.y;
+            for(int dy=-1;dy<=1;++dy) {
+                #pragma unroll
+                for(int dx=-1;dx<=1;++dx) {
+                    const float2 p=tmp[((ry+dy)&15)*16+((rx+dx)&15)];
+                    sum.x+=p.x;
+                    sum.y+=p.y;
+                }
             }
+            const float inv=((ry<=1||ry==15)&&(rx<=1||rx==15))?1.0f/8.0f:1.0f/9.0f;
+            power=make_float2(sum.x*inv,sum.y*inv);
         }
-        const float inv=((ry<=1||ry==15)&&(rx<=1||rx==15))?1.0f/8.0f:1.0f/9.0f;
-        power=make_float2(sum.x*inv,sum.y*inv);
+        const float cbBg=wb!=0.0f?cbM[tile*256].x*wb:0.0f;
+        const float crBg=wb!=0.0f?crM[tile*256].x*wb:0.0f;
+        const float2 pixels=mcw_pair_inverse(mcw_pair_clean(cbM[i],cbBg,cbN[i],power.x),
+            mcw_pair_clean(crM[i],crBg,crN[i],power.y),idx,partner,buf,tmp,tw);
+        cbTiles[i]=pixels.x;
+        crTiles[i]=pixels.y;
     }
-    const float cbBg=wb!=0.0f?cbM[tile*256].x*wb:0.0f;
-    const float crBg=wb!=0.0f?crM[tile*256].x*wb:0.0f;
-    const float2 pixels=mcw_pair_inverse(mcw_pair_clean(cbM[i],cbBg,cbN[i],power.x),
-        mcw_pair_clean(crM[i],crBg,crN[i],power.y),idx,partner,buf,tmp,tw);
-    cbTiles[i]=pixels.x;
-    crTiles[i]=pixels.y;
 }
 
 // Deterministic overlap-add of real windowed tiles: same gather as mcw_fold.

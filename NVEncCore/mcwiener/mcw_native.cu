@@ -507,7 +507,7 @@ Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Imag
     MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));
     // Texture detection needs both groups of frames complete; the first and last two frames of a clip keep the ordinary cleanup.
     const bool detect=difference&&use.size()==4;Buf<float> common;Buf<TextureTile> texTiles;if(detect){common.size(scratchPool,size_t(N)*256);texTiles.size(scratchPool,N);}const TextureOut tex{common.p,texTiles.p};
-    const int divide=coarse?0:!(use.size()>=1&&use.size()<=8);auto merge=[&](auto detecting){constexpr bool T=decltype(detecting)::value;if(strength==1.0)mcw_main_merge<T><<<N,256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,divide,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);else mcw_main_merge_scaled<T><<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,divide,ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);};if(detect)merge(std::true_type{});else merge(std::false_type{});
+    const int divide=coarse?0:!(use.size()>=1&&use.size()<=8);auto merge=[&](auto detecting){constexpr bool T=decltype(detecting)::value;if(strength==1.0)mcw_main_merge<T><<<mcw_tile_runs(N),256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,divide,M.p,count.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,vm,tex);else mcw_main_merge_scaled<T><<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,divide,ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);};if(detect)merge(std::true_type{});else merge(std::false_type{});
     Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);
     if(detect){
         updateTextureFactor(M,count,common,texTiles,pilot,oy,ox,nx,ny);
@@ -554,12 +554,12 @@ std::array<Image,2> Engine::Impl::reconstructChroma(const std::array<Image,3>& r
     const float count=float(1+use.size());
     const int divide=!coarse&&!(use.size()>=1&&use.size()<=8);
     const float2 noise=make_float2(float(2*(1-model.planes[1].rho)),float(2*(1-model.planes[2].rho)));
-    mcw_main_merge_pair<<<N,256,0,stream>>>(ref[1].b.p,ref[2].b.p,args,vm[0],vm[1],noise,
-        1/count,count,divide,cbM.p,crM.p,cbN.p,crN.p,cbTiles.p,crTiles.p,H,W,oy,ox,nx);
+    mcw_main_merge_pair<<<mcw_tile_runs(N),256,0,stream>>>(ref[1].b.p,ref[2].b.p,args,vm[0],vm[1],noise,
+        1/count,count,divide,cbM.p,crM.p,cbN.p,crN.p,cbTiles.p,crTiles.p,N,H,W,oy,ox,nx);
     Image cbPilot(scratchPool,H,W),crPilot(scratchPool,H,W);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(cbTiles.p,cbPilot.b.p,H,W,oy,ox,nx);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(crTiles.p,crPilot.b.p,H,W,oy,ox,nx);
-    mcw_main_wiener_pair<<<N,256,0,stream>>>(cbM.p,crM.p,cbN.p,crN.p,cbPilot.b.p,crPilot.b.p,cbTiles.p,crTiles.p,H,W,oy,ox,nx);
+    mcw_main_wiener_pair<<<mcw_tile_runs(N),256,0,stream>>>(cbM.p,crM.p,cbN.p,crN.p,cbPilot.b.p,crPilot.b.p,cbTiles.p,crTiles.p,N,H,W,oy,ox,nx);
     std::array<Image,2> result{Image(scratchPool,H,W),Image(scratchPool,H,W)};
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(cbTiles.p,result[0].b.p,H,W,oy,ox,nx);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(crTiles.p,result[1].b.p,H,W,oy,ox,nx);
