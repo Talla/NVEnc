@@ -5108,6 +5108,8 @@ The CUDA toolchain's existing cuFFT runtime is required. The Windows binary reta
 
 MCWiener `strength=<float>` is exactly the lab temporal coefficient `c`, default `1`, finite and nonnegative. For each frequency bin, `A = d2 / max(d2 + strength * 2 * var * (1-rho), 1e-30)`; larger values admit more neighboring temporal support. The reviewed variance multiplier remains `8`; motion, profile noise, mode selection and Wiener variance are not rescaled. `strength=0` is not bypass: Wiener/S1 still filter. Default1 uses the original launcher unchanged; nondefault strength evaluates only this ratio in FP64 to support every representable finite nonnegative double without an arbitrary cap.
 
+`detail=on|off` is experimental, default `off`, and works with both `plain` and `box`. `on` adds four shifted spatial cleanup grids for mid and fine luma only, using the existing five-frame main merge. The extra cost is unknown. It cannot be used with `measure=`/`combine=`.
+
 When derived confidence leaves the preserved FP32 fit envelope, MCWiener explicitly logs/counts native FP64 definition fits: direct separable box sums for box mode. The profile and fit definitions are retained; no torch/SAT proxy or new confidence model is used. Nonfinite/invalid FP64-domain state remains an error.
 
 

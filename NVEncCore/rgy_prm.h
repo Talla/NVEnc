@@ -2973,9 +2973,10 @@ struct VppMCW {
     bool enable = false;
     tstring mode = _T("box"), profile, pp, iso;
     double strength = 1.0; // Exact lab c: temporal disagreement-variance coefficient.
-    bool operator==(const VppMCW& x) const { return enable==x.enable && mode==x.mode && profile==x.profile && pp==x.pp && iso==x.iso && strength==x.strength; }
+    bool detail = false; // Experimental: extra four-grid spatial cleanup of mid/fine luma.
+    bool operator==(const VppMCW& x) const { return enable==x.enable && mode==x.mode && profile==x.profile && pp==x.pp && iso==x.iso && strength==x.strength && detail==x.detail; }
     bool operator!=(const VppMCW& x) const { return !(*this==x); }
-    tstring print() const { return strsprintf(_T("mcwiener: mode=%s, profile=%s, pp=%s, iso=%s, strength=%.17g"), mode.c_str(),profile.c_str(),pp.c_str(),iso.c_str(),strength); }
+    tstring print() const { return strsprintf(_T("mcwiener: mode=%s, profile=%s, pp=%s, iso=%s, strength=%.17g%s"), mode.c_str(),profile.c_str(),pp.c_str(),iso.c_str(),strength,detail?_T(", detail=on"):_T("")); }
 };
 
 struct VppMCWMeasure {
