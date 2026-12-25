@@ -5178,20 +5178,62 @@ PAL/SECAM向けのVHS修復モデルを適用し、その後にGPU版Bwdifでデ
 
 `--vpp-mcwiener "mode=box,profile=C:/profiles/camera.json,pp=Eterna,iso=6400"`
 
-MCWiener is a native CUDA filter with the frozen plain and box estimators. `plain` is the lower-noise coarse-layer mode; `box` uses global-translation initialized CUDA box fits on nearby motion. This is opt-in and changes no existing denoiser defaults.
+基于实测相机噪声配置文件的运动补偿时域 Wiener 降噪。共有三种形式：`mode=` 进行降噪，`measure=` 测量片段的噪声，`combine=` 由多个测量结果生成配置文件。
 
-`profile`, `pp`, and `iso` are required. The profile is the existing lab JSON document, with `picture_profiles[pp].noise_profiles[iso].extended` containing NLF levels and Y/Cb/Cr sigma curves (8-bit code sigma), per-plane 2-D PSD and first-lag all/LF/MF/HF temporal correlations. `iso` is an entry selector, not a mode policy. Missing or malformed data fails explicitly. Finite NLF bins use the lab interpolation and endpoint extension, including profiles measured over a partial brightness domain. Quote the entire option value for paths containing spaces; commas are not supported inside paths/keys.
+路径含有空格时，请用引号括住整个选项值。路径和名称中不支持逗号。
 
-The current native domain is progressive YUV420/422/444 without alpha, dimensions at least 68 and divisible by four, on 8-bit or deeper CUDA surfaces (8-bit sources are filtered at 8 bits and converted to the encoder depth afterwards; the filter output is not promoted). The encoder applies the requested output depth after filtering, including `--output-depth 8` when supported by the codec. Explicit interlace and unsupported layouts fail. MCWiener runs on the native source before other color/crop/resize filters. P010/P210 nominal shifted codes are scaled explicitly; no range expansion or transfer conversion occurs. Original timestamps, duration, flags and frame IDs follow the center frame after eight-frame lookahead. EOS uses available neighbors and drains every real frame.
+**降噪**
 
-The CUDA toolchain's existing cuFFT runtime is required. The Windows binary retains its existing compute75/86/120 architecture targets; MCWiener validates compute capability>=8.6 at initialization. Native end-to-end numerical/performance evidence and remaining limitations are in the implementation receipt; no speed or full-camera calibration claim follows from mode availability.
+- **mode=&lt;string&gt;**（必需）
+  - plain ... 直接使用为每对帧估计的运动矢量。速度较快。
+  - box ... 另外对最近四帧的矢量在相邻图块上做稳健拟合以进行平滑，并使用仍与画面吻合的最平滑矢量。速度较慢，但噪声较多区域的运动更稳定。片段的前八帧和最后八帧使用与 plain 相同的矢量。
 
-MCWiener `strength=<float>` is exactly the lab temporal coefficient `c`, default `1`, finite and nonnegative. For each frequency bin, `A = d2 / max(d2 + strength * 2 * var * (1-rho), 1e-30)`; larger values admit more neighboring temporal support. The reviewed variance multiplier remains `8`; motion, profile noise, mode selection and Wiener variance are not rescaled. `strength=0` is not bypass: Wiener/S1 still filter. Default1 uses the original launcher unchanged; nondefault strength evaluates only this ratio in FP64 to support every representable finite nonnegative double without an arbitrary cap.
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;**（必需）
+  配置文件，以及其中的图像配置名称和噪声条目名称。`iso` 仅用于选择条目。滤镜读取 `picture_profiles[pp].noise_profiles[iso].extended`：各亮度的噪声大小、各亮度的噪声频谱，以及连续帧之间噪声的相关性。数据缺失或格式错误会报错。不检查配置文件是否与片段的相机一致。
 
-`texture=on|off` 在 `plain` 和 `box` 中均默认为 `on`。`on` 会保留时间合并之后的清理步骤误当作噪声的微弱亮度纹理：将合并的五帧分为两组，把两组共有的成分视为画面内容。只有周期小于约 8 像素的亮度细节会改变，低频亮度和颜色与 `off` 相同。滤镜在平坦区域测量实际噪声，并以约 24 帧的速度缓慢跟随，因此没有强度参数。片段的前两帧和最后两帧使用普通清理。`off` 的输出与没有此选项的版本完全一致。不能与 `measure=`/`combine=` 同时使用。
+- **strength=&lt;float&gt;**（默认=1.0，大于等于 0）
+  帧之间允许有多大差异仍可合并。对图块的每个频率，用当前帧替换相邻帧的比例为 `A = e / max(e + strength * n, 1e-30)`，其中 `n = 2 * var * (1 - rho)`，`e = max(0, d2 - n / 8)`。`d2` 为两帧之差的平方，`var` 为配置文件中噪声方差的 8 倍，`rho` 为帧间噪声的相关性。值越大，合并越多。空间清理始终执行，因此 `strength=0` 并不会关闭滤镜。
 
-When derived confidence leaves the preserved FP32 fit envelope, MCWiener explicitly logs/counts native FP64 definition fits: direct separable box sums for box mode. The profile and fit definitions are retained; no torch/SAT proxy or new confidence model is used. Nonfinite/invalid FP64-domain state remains an error.
+- **texture=&lt;on|off&gt;**（默认=on）
+  保留时域合并之后的清理步骤误当作噪声的微弱亮度纹理。将合并的五帧分为两组，把两组共有的成分视为画面内容。只有周期小于约 8 像素的亮度细节会改变，低频亮度和颜色与 `off` 相同。滤镜在平坦区域测量剩余噪声，并以约 24 帧的速度缓慢跟随，因此没有强度参数。片段的前两帧和最后两帧使用普通清理。`off` 时全部使用普通清理。
 
+输入必须是不含 alpha 的逐行 YUV 4:2:0、4:2:2 或 4:4:4，8 bit 或更高，宽和高至少为 68 且能被 4 整除。滤镜在颜色转换、裁剪和缩放之前，以源的位深运行；之后才应用 `--output-depth`。输出延迟八帧；时间戳保持不变，不会丢帧。
+
+需要 Compute Capability 8.6 或更高的 GPU 以及 cuFFT 库。如果 `box` 拟合的数值超出单精度的安全范围，则该拟合改用双精度计算，并输出警告。
+
+**测量片段**
+
+`--avhw -i clip.mov --vpp-mcwiener "measure=clip.json"`
+
+测量相机和被摄物体均静止的片段的噪声。无需指定输出文件。不能与其他降噪滤镜、`mode=`、`strength=` 或 `texture=` 同时使用。
+
+- **measure=&lt;string&gt;**（必需）
+  输出文件。指定 `pp` 和 `iso` 时，结果写为配置文件条目，已有的配置文件会被更新。不指定时，结果为供 `combine=` 使用的片段测量。
+- **pp=&lt;string&gt;**, **iso=&lt;string&gt;**
+  配置文件条目的名称。两者须同时指定或同时省略。
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  要记录的相机信息。厂商和型号默认从文件的元数据读取。
+- **max_seconds=&lt;float&gt;**（默认=10）, **min_seconds=&lt;float&gt;**（默认=2）
+  使用的最大长度，以及可接受的最小长度。
+- **probe_seconds=&lt;float&gt;**（默认=3）
+  在开头多长的范围内查找尚未稳定的部分，找到的部分会被跳过。0 表示不查找。
+- **fit_fraction=&lt;float&gt;**（默认=0.55，大于 0.1 且小于 0.9）
+  所用部分中用于计算结果的比例。其余部分在短暂间隔之后，用于检查结果是否可重复。
+- **psd_every=&lt;int&gt;**（默认=5）
+  每 n 帧测量一次噪声频谱。
+
+**合并测量结果**
+
+`--vpp-mcwiener "combine=a.json;b.json,profile=camera.json,pp=Eterna,iso=6400"`
+
+由多个不同亮度片段的测量结果写入一个配置文件条目，然后退出。无需输入文件。所有片段的分辨率、位深和色度格式必须相同。
+
+- **combine=&lt;string&gt;**（必需）
+  以 `;` 分隔的测量文件，或每行一个文件的 `@list.txt`。
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;**（必需）
+  要写入的配置文件和条目名称。已有配置文件中的其他条目会保留。
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  相机信息。默认使用测量结果中出现最多的值，不一致时输出警告。
 
 ### --vpp-bseam
 
