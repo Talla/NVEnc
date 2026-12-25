@@ -22,6 +22,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
     float2 r = buf[idx], acc = r, outer = r, inner = make_float2(0.0f, 0.0f);
+    if constexpr (Texture) outer.x -= buf[0].x * mcw_hann_basis(tid);
     float nn = 1.0f;
     float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     double base_nv = double(noise_factor) * double(var_i);
@@ -31,7 +32,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
     if (fx >= 8) fx -= 16;
     if (fy >= 8) fy -= 16;
     for (int k = 0; k < a.k; ++k) {
-        if (k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
+        if (Texture || k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
         mcw_gather_window(a.img[k], a.shift[k], win, tile, tid, h, w, oy, ox, nx, buf);
         __syncthreads();
         mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
@@ -39,13 +40,15 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
         float angle = (2.0f * 3.14159265358979323846f / 16) *
                       (fx * a.frac[k][2 * tile] + fy * a.frac[k][2 * tile + 1]);
         float s, c; __sincosf(angle, &s, &c);
+        float2 detail;
         {
             // Centred alignment: anchor the Hann-shaped brightness, ramp the detail only.
             float cx = z0.x / w00, cy = z0.y / w00;
             float2 wb = ws[tid];
             float bx = cx * wb.x - cy * wb.y, by = cx * wb.y + cy * wb.x;
             float ex = z.x - bx, ey = z.y - by;
-            z = make_float2(ex * c - ey * s + bx, ex * s + ey * c + by);
+            detail = make_float2(ex * c - ey * s, ex * s + ey * c);
+            z = make_float2(detail.x + bx, detail.y + by);
         }
         float dx = z.x - r.x, dy = z.y - r.y, d2 = dx * dx + dy * dy;
         // Public strength is lab c, not the fixed variance multiplier8.
@@ -58,7 +61,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
         nn += 1.0f - al;
         if constexpr (Texture) { // Neighbours arrive as -2, -1, +1, +2.
             float2 &half = (k == 0 || k == 3) ? outer : inner;
-            half = make_float2(half.x + z.x, half.y + z.y);
+            half = make_float2(half.x + detail.x, half.y + detail.y);
         }
     }
     float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)

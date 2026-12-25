@@ -40,25 +40,31 @@ __device__ __forceinline__ float mcw_texture_sum(float v, int tid, float *warps)
 }
 
 // Merge kernel, one tile: store the common power of the two groups and the tile's merged, measured and expected noise power.
+// a and b are the group means without the tile's brightness.
 __device__ __forceinline__ void mcw_texture_measure(float2 a, float2 b, float2 merged, float n,
                                                     int tile, int tid, float2 *tmp, TextureOut out) {
-    __shared__ float warps[8];
-    if (tid == 0) tmp[0] = make_float2(a.x, b.x);
-    __syncthreads();
-    const float2 dc = tmp[0];
-    __syncthreads();
-    const float basis = mcw_hann_basis(tid);
-    a.x -= dc.x * basis;
-    b.x -= dc.y * basis;
-    out.common[tile * 256 + tid] = mcw_smooth_bins(tid ? a.x * b.x + a.y * b.y : 0.0f, tid, reinterpret_cast<float *>(tmp));
-    const bool band = mcw_texture_band(tid);
+    __shared__ TextureTile warps[8];
+    out.common[tile * 256 + tid] = mcw_smooth_bins(a.x * b.x + a.y * b.y, tid, reinterpret_cast<float *>(tmp));
     const float dx = a.x - b.x, dy = a.y - b.y;
     // White noise v per frame gives A-B the power v(1/3 + 1/2) and the five-frame mean v/5: ratio 6/25.
-    TextureTile sums;
-    sums.merged = mcw_texture_sum(band ? merged.x * merged.x + merged.y * merged.y : 0.0f, tid, warps);
-    sums.noise = mcw_texture_sum(band ? (dx * dx + dy * dy) * (6.0f / 25.0f) : 0.0f, tid, warps);
-    sums.model = mcw_texture_sum(band ? MCW_TEXTURE_LEFTOVER * n : 0.0f, tid, warps);
-    if (tid == 0) out.tiles[tile] = sums;
+    TextureTile sums = {};
+    if (mcw_texture_band(tid))
+        sums = {merged.x * merged.x + merged.y * merged.y, (dx * dx + dy * dy) * (6.0f / 25.0f), MCW_TEXTURE_LEFTOVER * n};
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sums.merged += __shfl_down_sync(0xffffffffu, sums.merged, off);
+        sums.noise += __shfl_down_sync(0xffffffffu, sums.noise, off);
+        sums.model += __shfl_down_sync(0xffffffffu, sums.model, off);
+    }
+    if ((tid & 31) == 0) warps[tid >> 5] = sums;
+    __syncthreads();
+    if (tid) return;
+    for (int warp = 1; warp < 8; ++warp) {
+        sums.merged += warps[warp].merged;
+        sums.noise += warps[warp].noise;
+        sums.model += warps[warp].model;
+    }
+    out.tiles[tile] = sums;
 }
 
 // Common power of one bin averaged over the 3x3 neighbouring tiles (fewer at the edge of the grid).
