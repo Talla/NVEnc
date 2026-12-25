@@ -313,7 +313,7 @@ struct Engine::Impl {
     std::array<Source,17> ring;
     Buf<TextureState> textureState; Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
-    std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans;
+    std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans, bandPlans;
     std::map<std::tuple<int,int,int>,Buf<TileAxisWeights>> tileAxes;
     const TileAxisWeights* tileAxis(int size,int sub,int jitter){
         auto key=std::make_tuple(size,sub,jitter);
@@ -332,6 +332,7 @@ struct Engine::Impl {
     ~Impl(){
         for(auto& x:plans)cufftDestroy(x.second);
         for(auto& x:realPlans)cufftDestroy(x.second);
+        for(auto& x:bandPlans)cufftDestroy(x.second);
     }
     cufftHandle realPlan(int H,int W,cufftType type){
         const auto key = std::make_tuple(H,W,type);
@@ -348,12 +349,41 @@ struct Engine::Impl {
         }
         return plan;
     }
+    // One dimension of a real transform: every row (R2C, C2R), or the columns (C2C) the coarse band can reach.
+    cufftHandle bandPlan(int H,int W,cufftType type){
+        const auto key = std::make_tuple(H,W,type);
+        auto it = bandPlans.find(key);
+        if(it != bandPlans.end()) return it->second;
+        int pitch = W/2+1;
+        cufftHandle plan;
+        if(type == CUFFT_C2C) fk(cufftPlanMany(&plan,1,&H,&H,pitch,1,&H,pitch,1,type,(band_grid.first/4+1)/2));
+        else if(type == CUFFT_R2C) fk(cufftPlanMany(&plan,1,&W,&W,1,W,&pitch,1,pitch,type,H));
+        else fk(cufftPlanMany(&plan,1,&W,&pitch,1,pitch,&W,1,W,type,H));
+        try {
+            fk(cufftSetStream(plan,stream));
+            bandPlans.emplace(key,plan);
+        } catch (...) {
+            cufftDestroy(plan);
+            throw;
+        }
+        return plan;
+    }
+    // Only the low columns are complete; there the result equals the 2D transform bit for bit.
+    void bandForward(Buf<float>& pixels,Buf<float2>& full,int hp,int wp){
+        fk(cufftExecR2C(bandPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        fk(cufftExecC2C(bandPlan(hp,wp,CUFFT_C2C),full.p,full.p,CUFFT_FORWARD));
+    }
+    // Inverse of a spectrum that is zero above the low columns.
+    void bandInverse(Buf<float2>& full,Buf<float>& pixels,int hp,int wp){
+        fk(cufftExecC2C(bandPlan(hp,wp,CUFFT_C2C),full.p,full.p,CUFFT_INVERSE));
+        fk(cufftExecC2R(bandPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
+    }
     Image decimateReal(const Image& a,int X,int Y){
         const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=band_grid.second/4,wc=band_grid.first/4;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)), coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        bandForward(pixels,full,hp,wp);
         band_extract<<<blocks(coarse.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
         Image out(scratchPool,hc,wc);
         fk(cufftExecC2R(realPlan(hc,wc,CUFFT_C2R),coarse.p,out.b.p));
@@ -365,7 +395,8 @@ struct Engine::Impl {
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        if(difference) fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        else bandForward(pixels,full,hp,wp);
         fk(cufftExecR2C(realPlan(hc,wc,CUFFT_R2C),c.b.p,coarse.p));
         band_delta<<<blocks(full.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
         if(difference) {
@@ -373,8 +404,10 @@ struct Engine::Impl {
             band_pad<<<blocks(size_t(hp)*wp),256,0,stream>>>(difference->b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
             fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,extra.p));
             band_add_above<<<blocks(size_t(hp)*(wp/2+1)),256,0,stream>>>(full.p,extra.p,hp,wp);
+            fk(cufftExecC2R(realPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
+        } else {
+            bandInverse(full,pixels,hp,wp);
         }
-        fk(cufftExecC2R(realPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
         band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
     }
     void bind(cudaStream_t s){if(bound&&stream!=s)throw std::runtime_error("MCWiener stream changed within one filter instance");stream=s;bound=true;}
