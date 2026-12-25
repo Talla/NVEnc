@@ -1,9 +1,7 @@
-// Native translation of the frozen MCWiener plain/box orchestration (2026-10-20).
-// used_by: NVEncFilterMCWiener.cpp; rules: source samples never prefiltered for reconstruction,
-// FP32 image accumulation, FP64 fit ABI, owned 17-slot history, caller's persistent stream.
+// Orchestration of the MCWiener denoiser (plain and box). Source samples are never prefiltered for
+// reconstruction; images are FP32, fits FP64; the engine keeps 17 frames and uses the caller's stream.
 // Scratch leases are ordered on that stream. Chroma vectors are shared across planes;
 // the main reconstruction uses the nearby pairs (|k|<=2); the coarse band retains all neighbours.
-// agent: codex-gpt-6 | 2026-11-23 | Reuse CUDA scratch buffers and share chroma motion maps.
 #include "mcw_native.h"
 #include <cufft.h>
 #include <cub/device/device_select.cuh>
@@ -20,10 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
-// These sources are verbatim copies of the validated lab launchers. See PROVENANCE.md.
 #include "cuda_kernels.cu"
-// Compile-only SM75 integer reduction compatibility. Production Engine still
-// rejects devices below8.6; >=SM80 uses the unchanged validated intrinsics.
+// Integer reductions so that the SM75 target compiles; Engine rejects devices below compute capability 8.6.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __device__ int mcw_warp_add_legacy(unsigned mask,int v){for(int d=16;d;d>>=1)v+=__shfl_xor_sync(mask,v,d);return v;}
 __device__ unsigned mcw_warp_min_legacy(unsigned mask,unsigned v){for(int d=16;d;d>>=1)v=min(v,__shfl_xor_sync(mask,v,d));return v;}
@@ -184,10 +180,24 @@ __global__ void band_delta(float2* full, const float2* coarse, int hp, int wp,
     }
     full[i] = out;
 }
-__global__ void band_join(float* main, const float* delta, int h, int w,
-                          int hp, int wp, int py, int px) {
+// Take out the coarse band of `extra`: smooth step from 0.10 to 0.125 cycles/pixel, which only the low columns reach.
+__global__ void band_subtract_low(float2* full, const float2* extra, int hp, int wp, int columns) {
     const int i = blockIdx.x*256 + threadIdx.x;
-    if (i < h*w) main[i] += delta[(i/w+py)*wp+i%w+px]/(hp*wp);
+    if (i >= hp*columns) return;
+    const int y = i/columns, kx = i%columns, ky = y < (hp+1)/2 ? y : y-hp;
+    const float t = fminf(1.f,fmaxf(0.f,(band_frequency(kx,ky,wp,hp,1,1)-.10f)/.025f)), gain = 1.f-t*t*(3.f-2.f*t);
+    if (gain <= 0.f) return;
+    const int bin = y*(wp/2+1)+kx;
+    full[bin].x -= gain*extra[bin].x;
+    full[bin].y -= gain*extra[bin].y;
+}
+__global__ void band_join(float* main, const float* delta, int h, int w,
+                          int hp, int wp, int py, int px, const float* extra) {
+    const int i = blockIdx.x*256 + threadIdx.x;
+    if (i >= h*w) return;
+    const int padded = (i/w+py)*wp+i%w+px;
+    main[i] += delta[padded]/(hp*wp);
+    if (extra) main[i] += extra[padded];
 }
 __global__ void gradient_products(const float* in,float* out,int h,int w){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int x=i%w,y=i/w;float gx=.5f*(in[y*w+min(w-1,x+1)]-in[y*w+max(0,x-1)]),gy=.5f*(in[min(h-1,y+1)*w+x]-in[max(0,y-1)*w+x]);out[i]=gx*gx;out[h*w+i]=gy*gy;out[2*h*w+i]=gx*gy;}
 __global__ void confidence(const float* in,float* out,int n){int i=blockIdx.x*256+threadIdx.x;if(i>=n)return;float xx=in[i],yy=in[n+i],xy=in[2*n+i];out[i]=.5f*(xx+yy-sqrtf(fmaxf(0,(xx-yy)*(xx-yy)+4*xy*xy)));}
@@ -299,12 +309,12 @@ static std::pair<int,int> bandGrid(int w, int h, int sx, int sy) {
 
 struct Engine::Impl {
     struct Source { int64_t index=-1; std::array<Image,3> image,coarse; std::vector<Image> pyr,coeff,conf; };
-    int h,w,sx,sy,device; std::string mode; const std::pair<int,int> band_grid; const bool pair_chroma; Model model; double strength; cudaStream_t stream=nullptr; bool bound=false;
+    int h,w,sx,sy,device; std::string mode; const std::pair<int,int> band_grid; const bool pair_chroma; Model model; double strength; const bool texture; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
-    Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
+    Buf<TextureState> textureState; Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
-    std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans;
+    std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans, bandPlans;
     std::map<std::tuple<int,int,int>,Buf<TileAxisWeights>> tileAxes;
     const TileAxisWeights* tileAxis(int size,int sub,int jitter){
         auto key=std::make_tuple(size,sub,jitter);
@@ -319,10 +329,11 @@ struct Engine::Impl {
     }
     std::map<int,Buf<float>> gaussian;
     uint64_t frames=0,pairs=0,refined=0,domainErrors=0,fp32DomainExits=0,fp64BoxFits=0,fp64LocalFits=0; std::string domainNote;
-    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),band_grid(bandGrid(W,H,X,Y)),pair_chroma(C==1.0),model(std::move(mm)),strength(C){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
+    Impl(int W,int H,int X,int Y,std::string M,Model mm,double C,bool T):h(H),w(W),sx(X),sy(Y),mode(std::move(M)),band_grid(bandGrid(W,H,X,Y)),pair_chroma(C==1.0),model(std::move(mm)),strength(C),texture(T){ck(cudaGetDevice(&device));cudaDeviceProp props{};ck(cudaGetDeviceProperties(&props,device));if(props.major*10+props.minor<86)throw std::runtime_error("MCWiener requires compute capability 8.6 or newer");}
     ~Impl(){
         for(auto& x:plans)cufftDestroy(x.second);
         for(auto& x:realPlans)cufftDestroy(x.second);
+        for(auto& x:bandPlans)cufftDestroy(x.second);
     }
     cufftHandle realPlan(int H,int W,cufftType type){
         const auto key = std::make_tuple(H,W,type);
@@ -339,28 +350,64 @@ struct Engine::Impl {
         }
         return plan;
     }
+    int bandColumns() const { return (band_grid.first/4+1)/2; }
+    // One dimension of a real transform: every row (R2C, C2R), or the columns (C2C) the coarse band can reach.
+    cufftHandle bandPlan(int H,int W,cufftType type){
+        const auto key = std::make_tuple(H,W,type);
+        auto it = bandPlans.find(key);
+        if(it != bandPlans.end()) return it->second;
+        int pitch = W/2+1;
+        cufftHandle plan;
+        if(type == CUFFT_C2C) fk(cufftPlanMany(&plan,1,&H,&H,pitch,1,&H,pitch,1,type,bandColumns()));
+        else if(type == CUFFT_R2C) fk(cufftPlanMany(&plan,1,&W,&W,1,W,&pitch,1,pitch,type,H));
+        else fk(cufftPlanMany(&plan,1,&W,&pitch,1,pitch,&W,1,W,type,H));
+        try {
+            fk(cufftSetStream(plan,stream));
+            bandPlans.emplace(key,plan);
+        } catch (...) {
+            cufftDestroy(plan);
+            throw;
+        }
+        return plan;
+    }
+    // Only the low columns are complete; there the result equals the 2D transform bit for bit.
+    void bandForward(Buf<float>& pixels,Buf<float2>& full,int hp,int wp){
+        fk(cufftExecR2C(bandPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        fk(cufftExecC2C(bandPlan(hp,wp,CUFFT_C2C),full.p,full.p,CUFFT_FORWARD));
+    }
+    // Inverse of a spectrum that is zero above the low columns.
+    void bandInverse(Buf<float2>& full,Buf<float>& pixels,int hp,int wp){
+        fk(cufftExecC2C(bandPlan(hp,wp,CUFFT_C2C),full.p,full.p,CUFFT_INVERSE));
+        fk(cufftExecC2R(bandPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
+    }
     Image decimateReal(const Image& a,int X,int Y){
         const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=band_grid.second/4,wc=band_grid.first/4;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)), coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        bandForward(pixels,full,hp,wp);
         band_extract<<<blocks(coarse.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
         Image out(scratchPool,hc,wc);
         fk(cufftExecC2R(realPlan(hc,wc,CUFFT_C2R),coarse.p,out.b.p));
         divide<<<blocks(hc*wc),256,0,stream>>>(out.b.p,hc*wc,hc*wc);
         return out;
     }
-    void recombineReal(Image& a,Image& c,int X,int Y){
+    // `difference` is already padded like the band grid; its part above the coarse band is added to `a`.
+    void recombineReal(Image& a,Image& c,int X,int Y,Image* difference=nullptr){
         const int hp=band_grid.second/Y,wp=band_grid.first/X,hc=c.h,wc=c.w;
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-        fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
+        bandForward(pixels,full,hp,wp);
         fk(cufftExecR2C(realPlan(hc,wc,CUFFT_R2C),c.b.p,coarse.p));
         band_delta<<<blocks(full.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
-        fk(cufftExecC2R(realPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
-        band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
+        if(difference) {
+            Buf<float2> extra(scratchPool,full.n);
+            bandForward(difference->b,extra,hp,wp);
+            band_subtract_low<<<blocks(size_t(hp)*bandColumns()),256,0,stream>>>(full.p,extra.p,hp,wp,bandColumns());
+        }
+        bandInverse(full,pixels,hp,wp);
+        band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X,difference?difference->b.p:nullptr);
     }
     void bind(cudaStream_t s){if(bound&&stream!=s)throw std::runtime_error("MCWiener stream changed within one filter instance");stream=s;bound=true;}
     void fft(Buf<float2>& b,int H,int W,bool inverse){auto key=std::make_pair(H,W);auto it=plans.find(key);if(it==plans.end()){cufftHandle plan;fk(cufftPlan2d(&plan,H,W,CUFFT_C2C));it=plans.emplace(key,plan).first;}fk(cufftSetStream(it->second,stream));fk(cufftExecC2C(it->second,b.p,b.p,inverse?CUFFT_INVERSE:CUFFT_FORWARD));}
@@ -373,7 +420,9 @@ struct Engine::Impl {
     void ingest(int64_t index,const FrameView& frame);
     Buf<float> motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense,std::array<Buf<float>,3>& den);
     Buf<float> vars(const Image& levelImage,int p,int oy,int ox,bool coarse);
-    Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse);
+    Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse,Image* difference=nullptr);
+    void updateTextureFactor(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,const Buf<TextureTile>& tiles,const Image& pilot,int oy,int ox,int nx,int ny);
+    std::string textureStatistics() const;
     std::array<Image,2> reconstructChroma(const std::array<Image,3>& ref,
         const std::vector<int>& ks,int64_t index,const std::vector<Buf<float>>& vectors,
         const std::vector<int>& use,const Image& level,int oy,int ox,bool coarse);
@@ -383,8 +432,10 @@ struct Engine::Impl {
     void render(int64_t index,int64_t received,const FrameView& out);
 };
 
+#include "mcw_texture_impl.cuh"
 void Engine::Impl::constants(){
     if(win.p)return;
+    if(texture)textureState.put(scratchPool,{TextureState{0,0,MCW_TEXTURE_STRENGTH*TEXTURE_FACTOR_DEFAULT}},stream);
     std::vector<float> window(256);std::vector<float2> spectrum(256);
     for(int y=0;y<16;++y)for(int x=0;x<16;++x)window[y*16+x]=float((.5-.5*std::cos(2*PI*y/16))*(.5-.5*std::cos(2*PI*x/16)));
     for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> z=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i)z+=double(window[j*16+i])*std::polar(1.,-2*PI*(double(y*j+x*i)/16));spectrum[y*16+x]=make_float2(float(z.real()),float(z.imag()));}
@@ -395,7 +446,7 @@ void Engine::Impl::constants(){
         for(size_t j=0;j<m.psdByLevel.size();++j){mats.push_back(&m.psdByLevel[j]);plv.push_back(float(m.psdLevels[j]));}
         int J=int(mats.size());psdLv[p].put(scratchPool,plv,stream);
         std::vector<float> shapeAll(size_t(J)*256),coarseAll(size_t(J)*256);
-        // D2: integrated 16x16 resampling weights W (16 x n), computed once per plane.
+        // Integrated 16x16 resampling weights W (16 x n), computed once per plane.
         std::vector<double> Wd2(16*n,0.),tmpd2(16*n,0.);{double r=double(n)/16.;for(int k=0;k<16;++k){double c=k*r,wsum=0.;for(int j=0;j<n;++j){double d=std::fmod(j-c+.5*n,double(n));if(d<0.)d+=n;d-=.5*n;double ov=std::max(0.,std::min(d+.5,.5*r)-std::max(d-.5,-.5*r));Wd2[k*n+j]=ov;wsum+=ov;}for(int j=0;j<n;++j)Wd2[k*n+j]/=wsum;}}
         // Precompute 128-grid Hann transfer A once per plane.
         int X=p?sx:1,Y=p?sy:1;std::vector<double> A(16*128),S(128*128),tmp(16*128);
@@ -446,11 +497,23 @@ Buf<float> Engine::Impl::motion(Source& a,Source& b,int oy,int ox,Buf<float>* de
 }
 
 Buf<float> Engine::Impl::vars(const Image& image,int p,int oy,int ox,bool coarse){int nx=(image.w+16+ox)/8+1,ny=(image.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),v(scratchPool,size_t(N)*256);means<<<blocks(N),256,0,stream>>>(image.b.p,lvl.p,image.h,image.w,oy,ox,nx,N);variance<<<blocks(size_t(N)*256),256,0,stream>>>(lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p,v.p,N);return v;}
-Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Image*>& nb,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& level,int p,int oy,int ox,bool coarse){
+Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Image*>& nb,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& level,int p,int oy,int ox,bool coarse,Image* difference){
     int nx=(ref.w+16+ox)/8+1,ny=(ref.h+16+oy)/8+1,N=nx*ny;Buf<float> lvl(scratchPool,N),count(scratchPool,size_t(N)*256),tiles(scratchPool,size_t(N)*256);Buf<float2> M(scratchPool,size_t(N)*256);
     means<<<blocks(N),256,0,stream>>>(level.b.p,lvl.p,level.h,level.w,oy,ox,nx,N);
     VarModel vm{lvl.p,xp[p].p,fp[p].p,int(xp[p].n),psdLv[p].p,int(psdLv[p].n),(coarse?cshapes[p]:shapes[p]).p};
-    MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));if(strength==1.0){mcw_main_merge<<<N,256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}else{mcw_main_merge_scaled<<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,coarse?0:!(use.size()>=1&&use.size()<=8),ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm);}Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);mcw_main_wiener<<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
+    MainArgs args{};std::vector<Buf<long long>> sh;std::vector<Buf<float>> fr;sh.reserve(use.size());fr.reserve(use.size());for(int i:use){sh.emplace_back(scratchPool,2*N);fr.emplace_back(scratchPool,2*N);alignment<<<blocks(2*N),256,0,stream>>>(v[i].p,sh.back().p,fr.back().p,2*N);int j=args.k++;args.img[j]=nb[i]->b.p;args.shift[j]=sh.back().p;args.frac[j]=fr.back().p;}float cnt=float(1+use.size());float noiseFactor=float(2*(1-model.planes[p].rho));
+    // Texture detection needs both groups of frames complete; the first and last two frames of a clip keep the ordinary cleanup.
+    const bool detect=difference&&use.size()==4;Buf<float> common;Buf<TextureTile> texTiles;if(detect){common.size(scratchPool,size_t(N)*256);texTiles.size(scratchPool,N);}const TextureOut tex{common.p,texTiles.p};
+    const int divide=coarse?0:!(use.size()>=1&&use.size()<=8);auto merge=[&](auto detecting,auto neighbours){constexpr bool T=decltype(detecting)::value;constexpr int K=decltype(neighbours)::value;if(strength==1.0)mcw_main_merge<T,K><<<mcw_tile_runs(N),256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,divide,M.p,count.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,vm,tex);else mcw_main_merge_scaled<T,K><<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,divide,ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);};const std::integral_constant<int,4> four;const std::integral_constant<int,0> any;if(detect)merge(std::true_type{},four);else if(args.k==4)merge(std::false_type{},four);else merge(std::false_type{},any);
+    Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);
+    if(detect){
+        updateTextureFactor(M,count,common,texTiles,pilot,oy,ox,nx,ny);
+        Buf<float> differenceTiles(scratchPool,size_t(N)*256);
+        mcw_main_wiener<true><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,nullptr,nullptr,affCx,affCy,affInvNorm,TextureClean{common.p,textureState.p,differenceTiles.p,ny});
+        *difference=Image(scratchPool,band_grid.second,band_grid.first);
+        mcw_fold_padded<<<blocks(size_t(difference->h)*difference->w),256,0,stream>>>(differenceTiles.p,difference->b.p,ref.h,ref.w,difference->h,difference->w,32,oy,ox,nx);
+    }else mcw_main_wiener<false><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);
+    mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
 
 std::array<Image,2> Engine::Impl::reconstructChroma(const std::array<Image,3>& ref,
@@ -488,12 +551,13 @@ std::array<Image,2> Engine::Impl::reconstructChroma(const std::array<Image,3>& r
     const float count=float(1+use.size());
     const int divide=!coarse&&!(use.size()>=1&&use.size()<=8);
     const float2 noise=make_float2(float(2*(1-model.planes[1].rho)),float(2*(1-model.planes[2].rho)));
-    mcw_main_merge_pair<<<N,256,0,stream>>>(ref[1].b.p,ref[2].b.p,args,vm[0],vm[1],noise,
-        1/count,count,divide,cbM.p,crM.p,cbN.p,crN.p,cbTiles.p,crTiles.p,H,W,oy,ox,nx);
+    const auto merge=args.motion.k==4?mcw_main_merge_pair<4>:mcw_main_merge_pair<0>;
+    merge<<<mcw_tile_runs(N),256,0,stream>>>(ref[1].b.p,ref[2].b.p,args,vm[0],vm[1],noise,
+        1/count,count,divide,cbM.p,crM.p,cbN.p,crN.p,cbTiles.p,crTiles.p,N,H,W,oy,ox,nx);
     Image cbPilot(scratchPool,H,W),crPilot(scratchPool,H,W);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(cbTiles.p,cbPilot.b.p,H,W,oy,ox,nx);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(crTiles.p,crPilot.b.p,H,W,oy,ox,nx);
-    mcw_main_wiener_pair<<<N,256,0,stream>>>(cbM.p,crM.p,cbN.p,crN.p,cbPilot.b.p,crPilot.b.p,cbTiles.p,crTiles.p,H,W,oy,ox,nx);
+    mcw_main_wiener_pair<<<mcw_tile_runs(N),256,0,stream>>>(cbM.p,crM.p,cbN.p,crN.p,cbPilot.b.p,crPilot.b.p,cbTiles.p,crTiles.p,N,H,W,oy,ox,nx);
     std::array<Image,2> result{Image(scratchPool,H,W),Image(scratchPool,H,W)};
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(cbTiles.p,result[0].b.p,H,W,oy,ox,nx);
     mcw_fold_real<<<blocks(H*W),256,0,stream>>>(crTiles.p,result[1].b.p,H,W,oy,ox,nx);
@@ -521,7 +585,7 @@ void Engine::Impl::s1(std::array<Image,3>& res){
 }
 
 void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox){
-    // The frozen boundary estimator returns plain vectors until all sixteen direct pairs exist.
+    // The fit needs all sixteen pairs; near the ends of a clip the plain vectors are kept.
     if(mode=="plain"||ks.size()!=16)return;
     if (fit_box_device(v,ks,ref,oy,ox)) return;
     int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1,N=nx*ny;std::vector<int> inner;for(int j=0;j<N;++j){int x=j%nx*8-8-ox,y=j/nx*8-8-oy;if(x>=32&&w-x>=32&&y>=32&&h-y>=32)inner.push_back(j);}if(inner.empty()){++domainErrors;throw std::runtime_error("MCWiener fit has no interior tiles");}
@@ -553,7 +617,7 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
 }
 
 #include "mcw_box_fit_impl.cuh"
-void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;std::array<Buf<float>,3> den;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back(),den));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
+void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;std::array<Buf<float>,3> den;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back(),den));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res;Image difference;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
     {
         // Both chroma planes have the same sampling, grid and motion vectors.
         // Keep neighbour indexing for reconstruction; the coarse pass uses v directly.
@@ -584,7 +648,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
             for (int k : ks) neighbours.push_back(&ring[(index + k) % 17].image[p]);
             Image level(scratchPool,H,W);
             pool<<<blocks(H*W),256,0,stream>>>(ref.image[0].b.p,level.b.p,h,w,H,W);
-            res[p] = reconstruction(ref.image[p],neighbours,vectors,nearby,level,p,oy,ox,false);
+            res[p] = reconstruction(ref.image[p],neighbours,vectors,nearby,level,p,oy,ox,false,texture&&p==0?&difference:nullptr);
         }
         if(pair_chroma) {
             Image level(scratchPool,chromaH,chromaW);
@@ -597,7 +661,7 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
     s1(res);
     int hc=ref.coarse[0].h,wc=ref.coarse[0].w,ncx=(wc+16+ox)/8+1,ncy=(hc+16+oy)/8+1;std::vector<Buf<float>> cv;for(auto& a:v){Image cg(scratchPool,hc,wc);cg.b.size(scratchPool,size_t(2)*hc*wc);ck((cudaError_t)dl_coarse_gather(a.p,cg.b.p,h,w,oy,ox,lny,lnx,hc,wc,34,device,stream));Buf<float> vec(scratchPool,2*ncx*ncy);tile_vectors<<<blocks(ncx*ncy),256,0,stream>>>(cg.b.p,vec.p,hc,wc,hc,wc,oy,ox,ncx,ncx*ncy);divide<<<blocks(2*ncx*ncy),256,0,stream>>>(vec.p,2*ncx*ncy,4);cv.push_back(std::move(vec));}
     auto joinPlane=[&](int p,Image& coarse) {
-        recombineReal(res[p],coarse,p?sx:1,p?sy:1);
+        recombineReal(res[p],coarse,p?sx:1,p?sy:1,p==0&&difference.b.p?&difference:nullptr);
         write_plane<<<blocks(res[p].h*res[p].w),256,0,stream>>>(out.plane[p],res[p].b.p);
     };
     for(int p=0;p<(pair_chroma?1:3);++p) {
@@ -614,11 +678,11 @@ void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){S
     ck(cudaGetLastError());
     ++frames;
 }
-Engine::Engine(int w,int h,int sx,int sy,const std::string& mode,Model model,double strength):p(new Impl(w,h,sx,sy,mode,std::move(model),strength)){if(!std::isfinite(strength)||strength<0)throw std::runtime_error("MCWiener strength must be finite and nonnegative (lab c)");if(w<68||h<68||w%4||h%4)throw std::runtime_error("MCWiener requires dimensions >=68 and divisible by four");if(mode!="plain"&&mode!="box")throw std::runtime_error("MCWiener unknown mode");}
+Engine::Engine(int w,int h,int sx,int sy,const std::string& mode,Model model,double strength,bool texture):p(new Impl(w,h,sx,sy,mode,std::move(model),strength,texture)){if(!std::isfinite(strength)||strength<0)throw std::runtime_error("MCWiener strength must be finite and nonnegative");if(w<68||h<68||w%4||h%4)throw std::runtime_error("MCWiener requires dimensions >=68 and divisible by four");if(mode!="plain"&&mode!="box")throw std::runtime_error("MCWiener unknown mode");}
 Engine::~Engine()=default;
 uint64_t Engine::fp64ContextCount()const{return p->fp32DomainExits;}
 static void validate_frame(const FrameView& v,int w,int h,int sx,int sy){for(int plane=0;plane<3;++plane){const auto& a=v.plane[plane];const int width=w/(plane?sx:1),height=h/(plane?sy:1);if(!a.ptr||a.width!=width||a.height!=height||(a.bytes!=1&&a.bytes!=2)||(a.step!=1&&a.step!=2)||a.bits<1||a.bits>16||a.shift<0||a.bits+a.shift>a.bytes*8||a.pitch<size_t(width)*a.bytes*a.step)throw std::runtime_error("MCWiener invalid typed plane descriptor (geometry/pitch/storage/code units)");}}
 void Engine::ingest(int64_t i,const FrameView& v,cudaStream_t s){validate_frame(v,p->w,p->h,p->sx,p->sy);if(i<0)throw std::runtime_error("MCWiener invalid source index");p->bind(s);p->ingest(i,v);}
 void Engine::render(int64_t i,int64_t received,const FrameView& v,cudaStream_t s){validate_frame(v,p->w,p->h,p->sx,p->sy);if(i<0||i>=received)throw std::runtime_error("MCWiener invalid output index");p->bind(s);p->render(i,received,v);}
-std::string Engine::statistics()const{std::ostringstream s;s<<"frames="<<p->frames<<", pairs="<<p->pairs<<", refined="<<p->refined<<", domain_errors="<<p->domainErrors<<", fp32_domain_exits="<<p->fp32DomainExits<<", box_fp64_calls="<<p->fp64BoxFits<<", local_fp64_calls="<<p->fp64LocalFits;if(p->fp32DomainExits)s<<", last_domain="<<p->domainNote;return s.str();}
+std::string Engine::statistics()const{std::ostringstream s;s<<"frames="<<p->frames<<", pairs="<<p->pairs<<", refined="<<p->refined<<", domain_errors="<<p->domainErrors<<", fp32_domain_exits="<<p->fp32DomainExits<<", box_fp64_calls="<<p->fp64BoxFits<<", local_fp64_calls="<<p->fp64LocalFits;if(p->texture)s<<p->textureStatistics();if(p->fp32DomainExits)s<<", last_domain="<<p->domainNote;return s.str();}
 }

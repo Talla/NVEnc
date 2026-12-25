@@ -1,5 +1,4 @@
-// MCWiener measure= / combine= parser: option parsing, conflicts, @list files, gen_cmd round trip. used_by: bug-hunt fix round 2026-12-14.
-// rules: actual shared parser and serializer, no GPU, explicit error cases.
+// MCWiener measure= / combine= parser: options, conflicts, @list files, gen_cmd roundtrip; needs no GPU.
 #include "../NVEncCore/rgy_cmd.h"
 #include <cstdio>
 #include <fstream>

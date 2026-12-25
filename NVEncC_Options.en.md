@@ -5098,15 +5098,59 @@ Specify the time interval for performance monitoring with [--perf-monitor](#--pe
 
 `--vpp-mcwiener "mode=box,profile=C:/profiles/camera.json,pp=Eterna,iso=6400"`
 
-MCWiener is a native CUDA filter with the frozen plain and box estimators. `plain` is the lower-noise coarse-layer mode; `box` uses global-translation initialized CUDA box fits on nearby motion. This is opt-in and changes no existing denoiser defaults.
+Motion-compensated temporal Wiener denoiser, driven by a measured noise profile of the camera. There are three forms: `mode=` denoises, `measure=` measures the noise of a clip, and `combine=` builds a profile from several measurements.
 
-`profile`, `pp`, and `iso` are required. The profile is the existing lab JSON document, with `picture_profiles[pp].noise_profiles[iso].extended` containing NLF levels and Y/Cb/Cr sigma curves (8-bit code sigma), per-plane 2-D PSD and first-lag all/LF/MF/HF temporal correlations. `iso` is an entry selector, not a mode policy. Missing or malformed data fails explicitly. Finite NLF bins use the lab interpolation and endpoint extension, including profiles measured over a partial brightness domain. Quote the entire option value for paths containing spaces; commas are not supported inside paths/keys.
+Quote the whole option value if a path contains spaces. Commas are not supported inside paths and names.
 
-The current native domain is progressive YUV420/422/444 without alpha, dimensions at least 68 and divisible by four, on 8-bit or deeper CUDA surfaces (8-bit sources are filtered at 8 bits and converted to the encoder depth afterwards; the filter output is not promoted). The encoder applies the requested output depth after filtering, including `--output-depth 8` when supported by the codec. Explicit interlace and unsupported layouts fail. MCWiener runs on the native source before other color/crop/resize filters. P010/P210 nominal shifted codes are scaled explicitly; no range expansion or transfer conversion occurs. Original timestamps, duration, flags and frame IDs follow the center frame after eight-frame lookahead. EOS uses available neighbors and drains every real frame.
+**Denoising**
 
-The CUDA toolchain's existing cuFFT runtime is required. The Windows binary retains its existing compute75/86/120 architecture targets; MCWiener validates compute capability>=8.6 at initialization. Native end-to-end numerical/performance evidence and remaining limitations are in the implementation receipt; no speed or full-camera calibration claim follows from mode availability.
+- **mode=&lt;string&gt;** (required)
+  - plain ... uses the motion vectors estimated for each pair of frames as they are. Faster.
+  - box ... additionally smooths the vectors to the four nearest frames with robust fits over neighbouring tiles, and uses the smoothest vector that still matches the picture. Slower, steadier motion in noisy areas. The first and last eight frames of a clip use the plain vectors.
 
-MCWiener `strength=<float>` is exactly the lab temporal coefficient `c`, default `1`, finite and nonnegative. For each frequency bin, `A = d2 / max(d2 + strength * 2 * var * (1-rho), 1e-30)`; larger values admit more neighboring temporal support. The reviewed variance multiplier remains `8`; motion, profile noise, mode selection and Wiener variance are not rescaled. `strength=0` is not bypass: Wiener/S1 still filter. Default1 uses the original launcher unchanged; nondefault strength evaluates only this ratio in FP64 to support every representable finite nonnegative double without an arbitrary cap.
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;** (required)
+  The profile file, and the names of the picture profile and of the noise entry in it. `iso` only selects the entry. The filter reads `picture_profiles[pp].noise_profiles[iso].extended`: noise level by brightness, noise spectrum by brightness, and the correlation of the noise between consecutive frames. Missing or malformed data is an error. Whether the profile belongs to the camera of the clip is not checked.
 
-When derived confidence leaves the preserved FP32 fit envelope, MCWiener explicitly logs/counts native FP64 definition fits: direct separable box sums for box mode. The profile and fit definitions are retained; no torch/SAT proxy or new confidence model is used. Nonfinite/invalid FP64-domain state remains an error.
+- **strength=&lt;float&gt;** (default=1.0, 0 or larger)
+  How much the frames may differ and still be merged. For each frequency of a tile, the share of the current frame that replaces the neighbour is `A = e / max(e + strength * n, 1e-30)`, with `n = 2 * var * (1 - rho)` and `e = max(0, d2 - n / 8)`. `d2` is the squared difference between the two frames, `var` the noise variance from the profile times 8, and `rho` the correlation of the noise between frames. Larger values merge more. `strength=0` does not switch the filter off, because the spatial cleanup still runs.
 
+- **texture=&lt;on|off&gt;** (default=on)
+  Keeps faint luma texture that the cleanup after the temporal merge would otherwise take for noise. The five merged frames are split into two groups, and what both groups have in common is treated as picture. Only luma detail finer than about 8 pixels per cycle changes; coarse luma and colour are the same as with `off`. The filter measures the remaining noise in flat areas and follows it slowly (about 24 frames), so there is no strength value. The first two and last two frames of a clip use the ordinary cleanup. `off` uses the ordinary cleanup everywhere.
+
+The input must be progressive YUV 4:2:0, 4:2:2 or 4:4:4 without alpha, 8 bit or deeper, with a width and height of at least 68 that are divisible by 4. The filter runs before colour conversion, crop and resize, in the bit depth of the source; `--output-depth` is applied afterwards. The output is delayed by eight frames; timestamps are kept and no frame is dropped.
+
+A GPU with compute capability 8.6 or newer and the cuFFT library are required. If the values of a `box` fit leave the range that is safe in single precision, that fit is calculated in double precision and a warning is logged.
+
+**Measuring a clip**
+
+`--avhw -i clip.mov --vpp-mcwiener "measure=clip.json"`
+
+Measures the noise of a clip with a still camera and a still subject. No output file is needed. The other denoise filters, `mode=`, `strength=` and `texture=` cannot be used at the same time.
+
+- **measure=&lt;string&gt;** (required)
+  Output file. With `pp` and `iso` the result is written as a profile entry, and an existing profile is updated. Without them it is a clip measurement for `combine=`.
+- **pp=&lt;string&gt;**, **iso=&lt;string&gt;**
+  Names of the profile entry. Specify both or neither.
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  Camera identity to record. Make and model are read from the metadata of the file by default.
+- **max_seconds=&lt;float&gt;** (default=10), **min_seconds=&lt;float&gt;** (default=2)
+  Longest part of the clip to use, and the shortest that is accepted.
+- **probe_seconds=&lt;float&gt;** (default=3)
+  Length of the start that is searched for an unsettled beginning, which is then skipped. 0 disables the search.
+- **fit_fraction=&lt;float&gt;** (default=0.55, larger than 0.1 and smaller than 0.9)
+  Share of the used part that gives the result. The rest, after a short gap, is used to check that the result is repeatable.
+- **psd_every=&lt;int&gt;** (default=5)
+  The noise spectrum is measured on every n-th frame.
+
+**Combining measurements**
+
+`--vpp-mcwiener "combine=a.json;b.json,profile=camera.json,pp=Eterna,iso=6400"`
+
+Writes one profile entry from several measurements of clips with different brightness, and exits. No input file is needed. All clips must have the same resolution, bit depth and chroma format.
+
+- **combine=&lt;string&gt;** (required)
+  Measurement files separated by `;`, or `@list.txt` with one file per line.
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;** (required)
+  Profile to write and the names of the entry. Other entries of an existing profile are kept.
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  Camera identity. By default the most frequent value of the measurements is used, with a warning if they disagree.

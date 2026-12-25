@@ -5154,15 +5154,59 @@ vpy reader使用時に、`.vpy` 内の相対パスをカレントディレクト
 
 `--vpp-mcwiener "mode=box,profile=C:/profiles/camera.json,pp=Eterna,iso=6400"`
 
-MCWiener is a native CUDA filter with the frozen plain and box estimators. `plain` is the lower-noise coarse-layer mode; `box` uses global-translation initialized CUDA box fits on nearby motion. This is opt-in and changes no existing denoiser defaults.
+測定したカメラのノイズプロファイルに基づく、動き補償付きの時間方向Wienerノイズ除去。`mode=` でノイズ除去、`measure=` でクリップのノイズ測定、`combine=` で複数の測定結果からのプロファイル作成を行う。
 
-`profile`, `pp`, and `iso` are required. The profile is the existing lab JSON document, with `picture_profiles[pp].noise_profiles[iso].extended` containing NLF levels and Y/Cb/Cr sigma curves (8-bit code sigma), per-plane 2-D PSD and first-lag all/LF/MF/HF temporal correlations. `iso` is an entry selector, not a mode policy. Missing or malformed data fails explicitly. Finite NLF bins use the lab interpolation and endpoint extension, including profiles measured over a partial brightness domain. Quote the entire option value for paths containing spaces; commas are not supported inside paths/keys.
+パスに空白が含まれる場合は、オプションの値全体を引用符で囲む。パスや名前にカンマは使用できない。
 
-The current native domain is progressive YUV420/422/444 without alpha, dimensions at least 68 and divisible by four, on 8-bit or deeper CUDA surfaces (8-bit sources are filtered at 8 bits and converted to the encoder depth afterwards; the filter output is not promoted). The encoder applies the requested output depth after filtering, including `--output-depth 8` when supported by the codec. Explicit interlace and unsupported layouts fail. MCWiener runs on the native source before other color/crop/resize filters. P010/P210 nominal shifted codes are scaled explicitly; no range expansion or transfer conversion occurs. Original timestamps, duration, flags and frame IDs follow the center frame after eight-frame lookahead. EOS uses available neighbors and drains every real frame.
+**ノイズ除去**
 
-The CUDA toolchain's existing cuFFT runtime is required. The Windows binary retains its existing compute75/86/120 architecture targets; MCWiener validates compute capability>=8.6 at initialization. Native end-to-end numerical/performance evidence and remaining limitations are in the implementation receipt; no speed or full-camera calibration claim follows from mode availability.
+- **mode=&lt;string&gt;** (必須)
+  - plain ... フレームの組ごとに推定した動きベクトルをそのまま使用する。高速。
+  - box ... 加えて、最も近い4フレームへのベクトルを周辺タイルに対するロバストなフィッティングで平滑化し、絵柄に合う範囲で最も滑らかなベクトルを使用する。低速だが、ノイズの多い部分の動きが安定する。クリップの最初と最後の各8フレームはplainと同じベクトルを使用する。
 
-MCWiener `strength=<float>` is exactly the lab temporal coefficient `c`, default `1`, finite and nonnegative. For each frequency bin, `A = d2 / max(d2 + strength * 2 * var * (1-rho), 1e-30)`; larger values admit more neighboring temporal support. The reviewed variance multiplier remains `8`; motion, profile noise, mode selection and Wiener variance are not rescaled. `strength=0` is not bypass: Wiener/S1 still filter. Default1 uses the original launcher unchanged; nondefault strength evaluates only this ratio in FP64 to support every representable finite nonnegative double without an arbitrary cap.
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;** (必須)
+  プロファイルのファイル名と、その中のピクチャープロファイル名およびノイズ項目名。`iso` は項目の選択にのみ使用する。`picture_profiles[pp].noise_profiles[iso].extended` から、明るさごとのノイズ量、明るさごとのノイズスペクトル、連続するフレーム間のノイズの相関を読み込む。データの欠落や不正はエラーとなる。プロファイルとクリップのカメラが一致するかどうかは確認しない。
 
-When derived confidence leaves the preserved FP32 fit envelope, MCWiener explicitly logs/counts native FP64 definition fits: direct separable box sums for box mode. The profile and fit definitions are retained; no torch/SAT proxy or new confidence model is used. Nonfinite/invalid FP64-domain state remains an error.
+- **strength=&lt;float&gt;** (デフォルト=1.0, 0以上)
+  フレーム間の差をどこまで許容して合成するか。タイルの周波数ごとに、隣接フレームを現在のフレームで置き換える割合は `A = e / max(e + strength * n, 1e-30)`。ここで `n = 2 * var * (1 - rho)`、`e = max(0, d2 - n / 8)`。`d2` は2つのフレームの差の2乗、`var` はプロファイルのノイズ分散の8倍、`rho` はフレーム間のノイズの相関。大きいほど多く合成する。空間方向のクリーンアップは常に行われるため、`strength=0` でもフィルタは無効にならない。
 
+- **texture=&lt;on|off&gt;** (デフォルト=on)
+  時間方向の合成後のクリーンアップがノイズと見なしてしまう、淡い輝度テクスチャを残す。合成した5フレームを2つのグループに分け、両方に共通する成分を絵柄として扱う。変化するのは約8画素周期より細かい輝度成分のみで、低周波の輝度と色は `off` と同じ。平坦部に残るノイズ量を測定し、約24フレームかけてゆっくり追従するため、強さの指定はない。クリップの最初と最後の各2フレームは通常のクリーンアップを使用する。`off` ではすべて通常のクリーンアップを使用する。
+
+入力はアルファなし、プログレッシブのYUV 4:2:0、4:2:2、4:4:4で、8bit以上、幅と高さは68以上かつ4の倍数であること。色変換、crop、リサイズの前に、ソースのビット深度のまま処理する。`--output-depth` はその後に適用される。出力は8フレーム遅延するが、タイムスタンプは維持され、フレームの欠落はない。
+
+Compute Capability 8.6以降のGPUとcuFFTライブラリが必要。`box` のフィッティングの値が単精度で安全に計算できる範囲を外れた場合は、倍精度で計算し、警告を出力する。
+
+**クリップの測定**
+
+`--avhw -i clip.mov --vpp-mcwiener "measure=clip.json"`
+
+カメラも被写体も静止したクリップのノイズを測定する。出力ファイルの指定は不要。他のノイズ除去フィルタ、`mode=`、`strength=`、`texture=` とは併用できない。
+
+- **measure=&lt;string&gt;** (必須)
+  出力ファイル。`pp` と `iso` を指定するとプロファイルの項目として書き込み、既存のプロファイルがあれば更新する。指定しない場合は `combine=` 用の測定結果となる。
+- **pp=&lt;string&gt;**, **iso=&lt;string&gt;**
+  プロファイルの項目名。両方を指定するか、両方とも省略する。
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  記録するカメラの情報。メーカーと機種はデフォルトではファイルのメタデータから取得する。
+- **max_seconds=&lt;float&gt;** (デフォルト=10), **min_seconds=&lt;float&gt;** (デフォルト=2)
+  使用する長さの上限と、必要な長さの下限。
+- **probe_seconds=&lt;float&gt;** (デフォルト=3)
+  冒頭の安定していない部分を探す長さ。見つかった部分は使用しない。0で無効。
+- **fit_fraction=&lt;float&gt;** (デフォルト=0.55, 0.1より大きく0.9より小さい値)
+  使用する部分のうち、結果の計算に使う割合。残りは短い間隔を空けた後、結果の再現性の確認に使用する。
+- **psd_every=&lt;int&gt;** (デフォルト=5)
+  ノイズスペクトルをnフレームごとに測定する。
+
+**測定結果の統合**
+
+`--vpp-mcwiener "combine=a.json;b.json,profile=camera.json,pp=Eterna,iso=6400"`
+
+明るさの異なる複数のクリップの測定結果から、プロファイルの項目を1つ書き込んで終了する。入力ファイルの指定は不要。すべてのクリップで解像度、ビット深度、色差フォーマットが同じであること。
+
+- **combine=&lt;string&gt;** (必須)
+  `;` で区切った測定結果のファイル、または1行に1ファイルを記載した `@list.txt`。
+- **profile=&lt;string&gt;**, **pp=&lt;string&gt;**, **iso=&lt;string&gt;** (必須)
+  書き込むプロファイルと項目名。既存のプロファイルの他の項目は維持される。
+- **make=&lt;string&gt;**, **model=&lt;string&gt;**, **camera=&lt;string&gt;**
+  カメラの情報。デフォルトでは測定結果の中で最も多い値を使用し、一致しない場合は警告を出力する。

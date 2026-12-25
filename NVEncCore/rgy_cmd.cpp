@@ -6975,7 +6975,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 if (pos == tstring::npos) { print_cmd_error_invalid_value(option_name, param); return 1; }
                 auto key = tolowercase(param.substr(0, pos)), val = param.substr(pos + 1);
                 if (val.empty() || !seen.insert(key).second) { print_cmd_error_invalid_value(option_name, param); return 1; }
-                if (key == _T("mode") || key == _T("strength")) {
+                if (key == _T("mode") || key == _T("strength") || key == _T("texture")) {
                     print_cmd_error_invalid_value(option_name, tstring(_T("measure=/combine= cannot be used together with ")) + key + _T("= (denoise options)")); return 1;
                 }
                 if (isMeasure && (key == _T("profile") || key == _T("out"))) {
@@ -7066,6 +7066,7 @@ int parse_one_vpp_option(const TCHAR *option_name, const TCHAR *strInput[], int 
                 try {std::string numeric=tchar_to_string(val);char* end=nullptr;double c=std::strtod(numeric.c_str(),&end);if(end!=numeric.c_str()+numeric.size() || !std::isfinite(c) || c<0.0)throw std::invalid_argument("strength");vpp->mcw.strength=c;}
                 catch(const std::exception&) {print_cmd_error_invalid_value(option_name,param);return 1;}
             }
+            else if(key==_T("texture")) { if(val!=_T("on") && val!=_T("off")){print_cmd_error_invalid_value(option_name,param);return 1;} vpp->mcw.texture=val==_T("on"); }
             else { print_cmd_error_invalid_value(option_name,param); return 1; }
         }
         if(!seen.count(_T("mode")) || !seen.count(_T("profile")) || !seen.count(_T("pp")) || !seen.count(_T("iso"))) {print_cmd_error_invalid_value(option_name,_T("mode,profile,pp,iso required")); return 1;}
@@ -15269,7 +15270,7 @@ tstring gen_cmd(const RGYParamVpp *param, const RGYParamVpp *defaultPrm, bool sa
     }
     if (param->mcw.enable) {
         cmd << _T(" --vpp-mcwiener \"mode=") << param->mcw.mode << _T(",profile=") << param->mcw.profile
-            << _T(",pp=") << param->mcw.pp << _T(",iso=") << param->mcw.iso << _T(",strength=") << std::setprecision(17) << param->mcw.strength << _T("\"");
+            << _T(",pp=") << param->mcw.pp << _T(",iso=") << param->mcw.iso << _T(",strength=") << std::setprecision(17) << param->mcw.strength << (param->mcw.texture ? _T("") : _T(",texture=off")) << _T("\"");
     }
     if (param->mcwMeasure.enable || param->mcwMeasure.combineEnable) {
         const VppMCWMeasure& m = param->mcwMeasure;
@@ -18110,11 +18111,12 @@ tstring gen_cmd_help_vpp() {
 #endif
 #if ENABLE_VPP_FILTER_FFT3D
     str += _T("\n  [denoise] Denoise\n")
-        _T("   --vpp-mcwiener mode=<plain|box>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>]\n")
+        _T("   --vpp-mcwiener mode=<plain|box>,profile=<path>,pp=<key>,iso=<entry>[,strength=<float>][,texture=<on|off>]\n")
         _T("   --vpp-mcwiener measure=<out.json>[,make=<str>,model=<str>,camera=<str>,pp=<key>,iso=<entry>,max_seconds=10,min_seconds=2,psd_every=5,probe_seconds=3,fit_fraction=0.55]\n")
         _T("   --vpp-mcwiener combine=<m1.json;m2.json;...|@list.txt>,profile=<path>,pp=<key>,iso=<entry>[,make=<str>,model=<str>,camera=<str>]\n")
-        _T("     strength: exact lab c, finite >=0, default 1; larger admits more temporal support.\n")
-        _T("     strength=0 is not bypass: Wiener/S1 remain; fixed variance multiplier 8.\n")
+        _T("     strength: 0 or larger, default 1; larger values merge more of the neighbouring frames.\n")
+        _T("     strength=0 does not switch the filter off; the spatial cleanup still runs.\n")
+        _T("     texture: default on; keeps faint luma texture that the cleanup would take for noise. off = ordinary cleanup everywhere.\n")
         _T("     measure= auto-detects camera make/model from container tags (com.apple.quicktime.*, com.apple.proapps.*, ©mak/©mod, make/model);\n")
         _T("       make=/model=/camera= override detected values and are recorded as user-supplied.\n")
         _T("     combine= inherits make/model from clip measurements (uses majority and warns on disagreement) unless overridden; pp and iso stay explicit.\n")

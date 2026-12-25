@@ -1,5 +1,4 @@
-// Native FP64 definition box fit, used_by: mcw_native.cu.
-// rules: direct row/column sums, no SAT cancellation; six iterations, unchanged1e-12 final-weight threshold/raw fallback.
+// Box fit in FP64 with direct row and column sums.
 __global__ void native_boxfit_weights64(const double* Y,const double* W,const double* inv,const double* prev,double* P3,int B,int N){
  for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;i<(long long)B*N;i+=(long long)gridDim.x*blockDim.x){
   const int b=(int)(i/N),pos=(int)(i%N);

@@ -1,5 +1,4 @@
-// Native MCWiener VPP integration. used_by: NVEncCore.cpp, NVEncFilterMCWiener.cpp
-// rules: retained source ownership, originating metadata, repeated EOS, per-instance state.
+// MCWiener filter.
 #pragma once
 #include "NVEncFilter.h"
 #include "rgy_prm.h"

@@ -1,5 +1,4 @@
-// MCWiener parser and serialization roundtrip. used_by: native port receipt.
-// rules: actual shared parser and serializer, no GPU, explicit error cases.
+// MCWiener parser and serialization roundtrip; needs no GPU.
 #include "../NVEncCore/rgy_cmd.h"
 #include <iostream>
 #include <stdexcept>

@@ -1,4 +1,4 @@
-// Device-side box-mode fit preparation (perf/mcwiener-box-device-fit, 2026-11-23).
+// Device-side box-mode fit preparation.
 // Included inside namespace mcw after Buf/Image. Replaces the host Huber global translation
 // (same definition: lower median (n-1)/2, MAD scale max(1e-4,1.4826*MAD), weights min(1,1.345*s/max(|r|,1e-12)),
 // 21 reweighting iterations and a denominator offset of 1e-9; sums use a fixed warp reduction).

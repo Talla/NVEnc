@@ -1,4 +1,4 @@
-// Box-mode fit with device-resident preparation and candidate selection (perf/mcwiener-box-device-fit).
+// Box-mode fit with device-resident preparation and candidate selection.
 // Returns false (no state changed except scratch) when the FP32 domain check fails, so the legacy path can take the FP64 route.
 bool Engine::Impl::fit_box_device(std::vector<Buf<float>>& v,const std::vector<int>& ks,Source& ref,int oy,int ox){
     int nx=(w+16+ox)/8+1,ny=(h+16+oy)/8+1,N=nx*ny;

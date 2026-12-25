@@ -1,5 +1,4 @@
-// Optional fused kernels for the F3 prototype. FP32, native CUDA streams.
-// No PyTorch C++ ABI dependency: tensors and streams are passed through ctypes.
+// Basic MCWiener kernels, FP32.
 #include <cuda_runtime.h>
 #include <cmath>
 

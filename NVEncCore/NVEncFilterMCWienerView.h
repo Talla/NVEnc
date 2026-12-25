@@ -1,6 +1,5 @@
 // Typed plane descriptors for the MCWiener filter and the MCWiener measurer, built from one RGYFrameInfo.
-// used_by: NVEncFilterMCWiener.cpp, NVEncFilterMCWienerMeasure.cpp
-// rules: planes keep the nominal code unit of the surface: 16-bit surfaces (P010, P210, YUV444_16, YV12_16, ...)
+// Planes keep the nominal code unit of the surface: 16-bit surfaces (P010, P210, YUV444_16, YV12_16, ...)
 // carry nominal-bit codes in the high bits (shift = 16 - bits), 8..14-bit surfaces are low aligned (shift = 0).
 #pragma once
 #include "rgy_prm.h"

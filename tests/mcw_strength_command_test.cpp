@@ -1,5 +1,4 @@
-// Exact lab-c public strength parser and roundtrip. used_by: native port receipt.
-// rules: all finite nonnegative double values, no arbitrary cap, all modes.
+// MCWiener strength parser and roundtrip for all finite values of 0 or larger; needs no GPU.
 #include "../NVEncCore/rgy_cmd.h"
 #include <iostream>
 #include <stdexcept>

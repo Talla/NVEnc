@@ -1,5 +1,4 @@
-// Actual NVEncFilterMCWiener lifecycle/metadata conformance. used_by: native port receipt.
-// rules: production filter API, owned reused input, original IDs/PTS/duration/flags/data pointers.
+// Runs NVEncFilterMCWiener and checks frame order, IDs, timestamps, durations and flags.
 #include "../NVEncCore/NVEncFilterMCWiener.h"
 #include "../NVEncCore/rgy_frame.h"
 #include <iostream>
