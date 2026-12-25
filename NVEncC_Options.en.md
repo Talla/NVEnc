@@ -5108,6 +5108,8 @@ The CUDA toolchain's existing cuFFT runtime is required. The Windows binary reta
 
 MCWiener `strength=<float>` is exactly the lab temporal coefficient `c`, default `1`, finite and nonnegative. For each frequency bin, `A = d2 / max(d2 + strength * 2 * var * (1-rho), 1e-30)`; larger values admit more neighboring temporal support. The reviewed variance multiplier remains `8`; motion, profile noise, mode selection and Wiener variance are not rescaled. `strength=0` is not bypass: Wiener/S1 still filter. Default1 uses the original launcher unchanged; nondefault strength evaluates only this ratio in FP64 to support every representable finite nonnegative double without an arbitrary cap.
 
+`texture=on|off` is on by default in both `plain` and `box`. `on` keeps faint luma texture that the cleanup after the temporal merge would otherwise take for noise. It splits the five merged frames into two groups; what both groups have in common is treated as picture. Only luma detail finer than about 8 pixels per cycle changes; coarse luma and colour are the same as with `off`. The filter measures the real noise in flat areas and follows it slowly (about 24 frames), so the setting has no strength value. The first two and last two frames of a clip use the ordinary cleanup. `off` gives exactly the output of versions without this option. It cannot be used with `measure=`/`combine=`.
+
 When derived confidence leaves the preserved FP32 fit envelope, MCWiener explicitly logs/counts native FP64 definition fits: direct separable box sums for box mode. The profile and fit definitions are retained; no torch/SAT proxy or new confidence model is used. Nonfinite/invalid FP64-domain state remains an error.
 
 

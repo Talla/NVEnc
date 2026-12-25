@@ -16,6 +16,10 @@ Public `strength` maps exactly to lab `c`, default1.0; finite>=0 doubles are sup
 
 Actual default/explicit1 output byte-equality and changed2 response are checked for both modes, both at the production Engine and actual CLI/filter boundary. New FP64 box + strength2 memcheck/initcheck runs complete0errors on the unchanged MP source/profile. No new dependencies, confidence model, profile substitution or calibration gate.
 
+## 2026-12-25: texture detection
+
+`texture=on` (default) is lab candidate F2 at gamma 0.6 for the main luma layer (`mcw_texture_kernels.cuh`, `mcw_texture_impl.cuh`). The merge kernels gain a compile-time switch; `texture=off` launches the variant without it and is byte-identical to the previous build. The lab used one noise factor per clip, read from the whole clip; the native engine estimates it causally, see `mcw_texture_impl.cuh`. Evidence: denoise-lab runs/experiments/mcwiener-f2-native-2026-12-25.
+
 ## 2026-12-15: `full` mode removed
 
 The `full` estimator (all-sixteen-pair local IRLS `field_tiled`/`field_constant`, 17-frame long reconstruction and splice, FP64 median seeds), the pre-speedup duplicate paths that existed only to isolate it (`decimate`/`recombine` FFT splice, non-separable LK blur/solve and normalized convolution, two-pass guided S1, generic scale_z2 launcher, `score`/`score_multi`) and the Phase 2 experiment switches (`MCW_SMOOTH_GRID`, `MCW_PAIR_CHROMA`, `MCW_BOX_SCORE`, `MCW_SCORE_EXACT`, `MCW_FITCHECK`) were removed. `plain` and `box` outputs are byte-identical to the previous build on the synthetic and UHD conformance clips.
