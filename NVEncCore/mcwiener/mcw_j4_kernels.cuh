@@ -295,6 +295,23 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
     }
 }
 
+// Project temporary registers only. Wiener consumes the original complex merge state.
+__device__ __forceinline__ float2 mcw_pair_inverse(float2 cb,float2 cr,int idx,int partner,
+        float2* buf,float2* tmp,const float2* tw) {
+    __syncthreads();
+    buf[idx]=cb;
+    tmp[idx]=cr;
+    __syncthreads();
+    const float2 cbj=buf[partner],crj=tmp[partner];
+    const float ux=0.5f*(cb.x+cbj.x),uy=0.5f*(cb.y-cbj.y);
+    const float vx=0.5f*(cr.x+crj.x),vy=0.5f*(cr.y-crj.y);
+    __syncthreads();
+    buf[idx]=make_float2(ux-vy,uy+vx);
+    __syncthreads();
+    mcw_fft16_shared(buf,tmp,tw,1,1.0f/256.0f);
+    return buf[idx];
+}
+
 // Kernel B: re-tile the pilot, FFT, apply the centred Wiener, inverse FFT.
 // Optional affine background (coarse Y): reads merged spatial tile from `out` (written by mcw_main_merge)
 // and pilot spatial tile before FFT, eliminating any extra IFFT.
@@ -310,6 +327,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
     int tid = threadIdx.x, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
     float left = 0.0f, middle = 0.0f, right = 0.0f; // Texture: columns of three tiles, moved along with the run.
+    float2 pending = make_float2(0.0f, 0.0f);       // Texture: spectrum of the previous tile's difference.
     for (int tile = blockIdx.x * MCW_TILE_RUN; tile < min(count, int(blockIdx.x + 1) * MCW_TILE_RUN); ++tile) {
         int i = tile * 256 + tid;
         mcw_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
@@ -393,15 +411,20 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
         buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
         __syncthreads();
         mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-        const float cleaned = buf[idx].x;
-        out[i] = cleaned;
+        out[i] = buf[idx].x;
         if constexpr (Texture) {
-            g = mcw_texture_gain(signal,
-                                 texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar);
-            buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
-            __syncthreads();
-            mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-            texture.difference[i] = buf[idx].x - cleaned;
+            const float change = mcw_texture_gain(signal, texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar) - g;
+            const float2 difference = make_float2(ex * change, ey * change);
+            // The tiles are real, so two of them share one inverse transform.
+            if ((tile & 1) || tile == count - 1) {
+                const bool pair = tile & 1;
+                const int partner = ((-(tid >> 4)) & 15) * 17 + ((-tid) & 15);
+                const float2 pixels = mcw_pair_inverse(difference, pair ? pending : make_float2(0.0f, 0.0f), idx, partner, buf, tmp, tw);
+                texture.difference[i] = pixels.x;
+                if (pair) texture.difference[i - 256] = pixels.y;
+            } else {
+                pending = difference;
+            }
         }
     }
 }
@@ -424,23 +447,6 @@ __device__ __forceinline__ float2 mcw_pair_gather(const float* cb,const float* c
 __device__ __forceinline__ void mcw_pair_unpack(float2 z,float2 partner,float2& cb,float2& cr) {
     cb=make_float2(0.5f*(z.x+partner.x),0.5f*(z.y-partner.y));
     cr=make_float2(0.5f*(z.y+partner.y),0.5f*(partner.x-z.x));
-}
-
-// Project temporary registers only. Wiener consumes the original complex merge state.
-__device__ __forceinline__ float2 mcw_pair_inverse(float2 cb,float2 cr,int idx,int partner,
-        float2* buf,float2* tmp,const float2* tw) {
-    __syncthreads();
-    buf[idx]=cb;
-    tmp[idx]=cr;
-    __syncthreads();
-    const float2 cbj=buf[partner],crj=tmp[partner];
-    const float ux=0.5f*(cb.x+cbj.x),uy=0.5f*(cb.y-cbj.y);
-    const float vx=0.5f*(cr.x+crj.x),vy=0.5f*(cr.y-crj.y);
-    __syncthreads();
-    buf[idx]=make_float2(ux-vy,uy+vx);
-    __syncthreads();
-    mcw_fft16_shared(buf,tmp,tw,1,1.0f/256.0f);
-    return buf[idx];
 }
 
 __device__ __forceinline__ void mcw_pair_accumulate(float2 z,float dc,float wb,float sn,float cs,
