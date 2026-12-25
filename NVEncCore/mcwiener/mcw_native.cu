@@ -184,19 +184,23 @@ __global__ void band_delta(float2* full, const float2* coarse, int hp, int wp,
     }
     full[i] = out;
 }
-// Add the part of `extra` above the coarse band: smooth step from 0.10 to 0.125 cycles/pixel.
-__global__ void band_add_above(float2* full, const float2* extra, int hp, int wp) {
-    const int i = blockIdx.x*256 + threadIdx.x, pitch = wp/2+1;
-    if (i >= hp*pitch) return;
-    const int y = i/pitch, ky = y < (hp+1)/2 ? y : y-hp;
-    const float t = fminf(1.f,fmaxf(0.f,(band_frequency(i%pitch,ky,wp,hp,1,1)-.10f)/.025f)), gain = t*t*(3.f-2.f*t);
-    full[i].x += gain*extra[i].x;
-    full[i].y += gain*extra[i].y;
+// Take out the coarse band of `extra`: smooth step from 0.10 to 0.125 cycles/pixel, which only the low columns reach.
+__global__ void band_subtract_low(float2* full, const float2* extra, int hp, int wp, int columns) {
+    const int i = blockIdx.x*256 + threadIdx.x;
+    if (i >= hp*columns) return;
+    const int y = i/columns, kx = i%columns, ky = y < (hp+1)/2 ? y : y-hp;
+    const float t = fminf(1.f,fmaxf(0.f,(band_frequency(kx,ky,wp,hp,1,1)-.10f)/.025f)), gain = 1.f-t*t*(3.f-2.f*t);
+    if (gain <= 0.f) return;
+    const int bin = y*(wp/2+1)+kx;
+    full[bin].x -= gain*extra[bin].x;
+    full[bin].y -= gain*extra[bin].y;
 }
 __global__ void band_join(float* main, const float* delta, int h, int w,
-                          int hp, int wp, int py, int px) {
+                          int hp, int wp, int py, int px, const float* extra) {
     const int i = blockIdx.x*256 + threadIdx.x;
-    if (i < h*w) main[i] += delta[(i/w+py)*wp+i%w+px]/(hp*wp);
+    if (i >= h*w) return;
+    main[i] += delta[(i/w+py)*wp+i%w+px]/(hp*wp);
+    if (extra) main[i] += extra[i];
 }
 __global__ void gradient_products(const float* in,float* out,int h,int w){int i=blockIdx.x*256+threadIdx.x;if(i>=h*w)return;int x=i%w,y=i/w;float gx=.5f*(in[y*w+min(w-1,x+1)]-in[y*w+max(0,x-1)]),gy=.5f*(in[min(h-1,y+1)*w+x]-in[max(0,y-1)*w+x]);out[i]=gx*gx;out[h*w+i]=gy*gy;out[2*h*w+i]=gx*gy;}
 __global__ void confidence(const float* in,float* out,int n){int i=blockIdx.x*256+threadIdx.x;if(i>=n)return;float xx=in[i],yy=in[n+i],xy=in[2*n+i];out[i]=.5f*(xx+yy-sqrtf(fmaxf(0,(xx-yy)*(xx-yy)+4*xy*xy)));}
@@ -349,6 +353,7 @@ struct Engine::Impl {
         }
         return plan;
     }
+    int bandColumns() const { return (band_grid.first/4+1)/2; }
     // One dimension of a real transform: every row (R2C, C2R), or the columns (C2C) the coarse band can reach.
     cufftHandle bandPlan(int H,int W,cufftType type){
         const auto key = std::make_tuple(H,W,type);
@@ -356,7 +361,7 @@ struct Engine::Impl {
         if(it != bandPlans.end()) return it->second;
         int pitch = W/2+1;
         cufftHandle plan;
-        if(type == CUFFT_C2C) fk(cufftPlanMany(&plan,1,&H,&H,pitch,1,&H,pitch,1,type,(band_grid.first/4+1)/2));
+        if(type == CUFFT_C2C) fk(cufftPlanMany(&plan,1,&H,&H,pitch,1,&H,pitch,1,type,bandColumns()));
         else if(type == CUFFT_R2C) fk(cufftPlanMany(&plan,1,&W,&W,1,W,&pitch,1,pitch,type,H));
         else fk(cufftPlanMany(&plan,1,&W,&pitch,1,pitch,&W,1,W,type,H));
         try {
@@ -395,20 +400,17 @@ struct Engine::Impl {
         Buf<float> pixels(scratchPool,size_t(hp)*wp);
         Buf<float2> full(scratchPool,size_t(hp)*(wp/2+1)),coarse(scratchPool,size_t(hc)*(wc/2+1));
         band_pad<<<blocks(pixels.n),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-        if(difference) fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,full.p));
-        else bandForward(pixels,full,hp,wp);
+        bandForward(pixels,full,hp,wp);
         fk(cufftExecR2C(realPlan(hc,wc,CUFFT_R2C),c.b.p,coarse.p));
         band_delta<<<blocks(full.n),256,0,stream>>>(full.p,coarse.p,hp,wp,hc,wc,X,Y,16/(X*Y));
         if(difference) {
             Buf<float2> extra(scratchPool,full.n);
             band_pad<<<blocks(size_t(hp)*wp),256,0,stream>>>(difference->b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
-            fk(cufftExecR2C(realPlan(hp,wp,CUFFT_R2C),pixels.p,extra.p));
-            band_add_above<<<blocks(size_t(hp)*(wp/2+1)),256,0,stream>>>(full.p,extra.p,hp,wp);
-            fk(cufftExecC2R(realPlan(hp,wp,CUFFT_C2R),full.p,pixels.p));
-        } else {
-            bandInverse(full,pixels,hp,wp);
+            bandForward(pixels,extra,hp,wp);
+            band_subtract_low<<<blocks(size_t(hp)*bandColumns()),256,0,stream>>>(full.p,extra.p,hp,wp,bandColumns());
         }
-        band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X);
+        bandInverse(full,pixels,hp,wp);
+        band_join<<<blocks(a.h*a.w),256,0,stream>>>(a.b.p,pixels.p,a.h,a.w,hp,wp,32/Y,32/X,difference?difference->b.p:nullptr);
     }
     void bind(cudaStream_t s){if(bound&&stream!=s)throw std::runtime_error("MCWiener stream changed within one filter instance");stream=s;bound=true;}
     void fft(Buf<float2>& b,int H,int W,bool inverse){auto key=std::make_pair(H,W);auto it=plans.find(key);if(it==plans.end()){cufftHandle plan;fk(cufftPlan2d(&plan,H,W,CUFFT_C2C));it=plans.emplace(key,plan).first;}fk(cufftSetStream(it->second,stream));fk(cufftExecC2C(it->second,b.p,b.p,inverse?CUFFT_INVERSE:CUFFT_FORWARD));}
