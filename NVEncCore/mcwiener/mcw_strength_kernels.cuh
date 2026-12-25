@@ -1,10 +1,11 @@
 // MCWiener nondefault lab-c ratio path; used_by: mcw_native.cu
 // rules: stock J4 body except explicitly scaled merge ratio; default path unchanged.
+template<bool Texture>
 __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainArgs a,
                               float noise_factor, double strength, float inv_cnt, float cnt_f, int divide,
                               const float2 *ws,
                               float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
-                              VarModel vm) {
+                              VarModel vm, TextureOut texture = {}) {
     // The exact window DC stays on the device.
     const float w00 = ws[0].x;
     __shared__ float2 buf[272], tmp[272], tw[15];
@@ -20,7 +21,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
     mcw_gather_window(ref, nullptr, win, tile, tid, h, w, oy, ox, nx, buf);
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
-    float2 r = buf[idx], acc = r;
+    float2 r = buf[idx], acc = r, outer = r, inner = make_float2(0.0f, 0.0f);
     float nn = 1.0f;
     float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     double base_nv = double(noise_factor) * double(var_i);
@@ -55,12 +56,19 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
         float al = float(d2p / fmax(d2p + noise, double(1e-30f)));
         acc = make_float2(acc.x + z.x + al * (r.x - z.x), acc.y + z.y + al * (r.y - z.y));
         nn += 1.0f - al;
+        if constexpr (Texture) { // Neighbours arrive as -2, -1, +1, +2.
+            float2 &half = (k == 0 || k == 3) ? outer : inner;
+            half = make_float2(half.x + z.x, half.y + z.y);
+        }
     }
     float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
                       : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
     if (M) M[i] = m;
     n[i] = (0.625f * var_i) / nn;
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
+    if constexpr (Texture)
+        mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
+                            m, n[i], tile, tid, tmp, texture);
     buf[idx] = m;
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);

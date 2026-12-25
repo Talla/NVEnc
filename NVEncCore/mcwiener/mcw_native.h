@@ -19,7 +19,7 @@ struct PlaneView { void *ptr; size_t pitch; int width, height, bytes, shift, bit
 struct FrameView { PlaneView plane[3]; };
 class Engine {
 public:
-    Engine(int width, int height, int sx, int sy, const std::string& mode, Model model, double strength = 1.0);
+    Engine(int width, int height, int sx, int sy, const std::string& mode, Model model, double strength = 1.0, bool texture = true);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;

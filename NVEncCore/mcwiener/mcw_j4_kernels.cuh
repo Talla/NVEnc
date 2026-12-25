@@ -170,12 +170,34 @@ __device__ __forceinline__ void mcw_gather_window_c(const float *img, const long
     buf[ry * 17 + rx] = make_float2(img[y * w + x] * (MCW_HANN1D[ry] * MCW_HANN1D[rx]), 0.0f);
 }
 
+// F5: 3x3 circular in-tile smoothing of picture power (pest="a", DC excluded and unchanged).
+__device__ __forceinline__ float mcw_smooth_bins(float power, int tid, float *pbuf) {
+    pbuf[tid] = (tid == 0) ? 0.0f : power;
+    __syncthreads();
+    if (tid == 0) return power;
+    int fy = tid >> 4, fx = tid & 15;
+    float psum = 0.0f;
+    #pragma unroll
+    for (int oy_s = -1; oy_s <= 1; ++oy_s) {
+        int sy_i = ((fy + oy_s) & 15) << 4;
+        #pragma unroll
+        for (int ox_s = -1; ox_s <= 1; ++ox_s) {
+            psum += pbuf[sy_i + ((fx + ox_s) & 15)];
+        }
+    }
+    bool touches_dc = ((fy <= 1 || fy == 15) && (fx <= 1 || fx == 15));
+    return psum * (touches_dc ? (1.0f / 8.0f) : (1.0f / 9.0f));
+}
+
+#include "mcw_texture_kernels.cuh"
+
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
 // per-neighbour order, write M (optional), n and the inverse-transformed real windowed tile.
+template<bool Texture>
 __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainArgs a,
                               float noise_factor, float inv_cnt, float cnt_f, int divide,
                               float2 *M, float *n, float *out, int h, int w, int oy, int ox, int nx,
-                              VarModel vm) {
+                              VarModel vm, TextureOut texture = {}) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float s_vscale, s_pt;
     __shared__ int s_j0, s_j1;
@@ -189,7 +211,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
     mcw_gather_window_c(ref, nullptr, tile, tid, h, w, oy, ox, nx, buf);
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
-    float2 r = buf[idx], acc = r;
+    float2 r = buf[idx], acc = r, outer = r, inner = make_float2(0.0f, 0.0f);
     float nn = 1.0f;
     float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
     float nv = noise_factor * var_i;
@@ -221,6 +243,10 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
         float al = d2p / fmaxf(d2p + nv, 1e-30f);
         acc = make_float2(acc.x + z.x + al * (r.x - z.x), acc.y + z.y + al * (r.y - z.y));
         nn += 1.0f - al;
+        if constexpr (Texture) { // Neighbours arrive as -2, -1, +1, +2.
+            float2 &half = (k == 0 || k == 3) ? outer : inner;
+            half = make_float2(half.x + z.x, half.y + z.y);
+        }
     }
     float2 m = divide ? make_float2(acc.x / cnt_f, acc.y / cnt_f)
                       : make_float2(acc.x * inv_cnt, acc.y * inv_cnt);
@@ -229,6 +255,9 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
     // skips all VarModel/D1 lookups and the division.
     n[i] = (0.625f * var_i) / nn;
     __syncthreads(); // Preserve the shared DC bin until all readers finish.
+    if constexpr (Texture)
+        mcw_texture_measure(make_float2(outer.x / 3.0f, outer.y / 3.0f), make_float2(inner.x / 2.0f, inner.y / 2.0f),
+                            m, n[i], tile, tid, tmp, texture);
     buf[idx] = m;
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
@@ -306,24 +335,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
     }
     float dx = p.x - pbx, dy = p.y - pby;
     float power = dx * dx + dy * dy;
-    // F5: 3x3 circular in-tile smoothing of picture power (pest="a", DC excluded and unchanged).
-    float *pbuf = reinterpret_cast<float *>(tmp);
-    pbuf[tid] = (tid == 0) ? 0.0f : power;
-    __syncthreads();
-    if (tid != 0) {
-        int fy = tid >> 4, fx = tid & 15;
-        float psum = 0.0f;
-        #pragma unroll
-        for (int oy_s = -1; oy_s <= 1; ++oy_s) {
-            int sy_i = ((fy + oy_s) & 15) << 4;
-            #pragma unroll
-            for (int ox_s = -1; ox_s <= 1; ++ox_s) {
-                psum += pbuf[sy_i + ((fx + ox_s) & 15)];
-            }
-        }
-        bool touches_dc = ((fy <= 1 || fy == 15) && (fx <= 1 || fx == 15));
-        power = psum * (touches_dc ? (1.0f / 8.0f) : (1.0f / 9.0f));
-    }
+    power = mcw_smooth_bins(power, tid, reinterpret_cast<float *>(tmp));
     // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from mcw_main_merge.
     float cvar = n[i];
     float g = power / fmaxf(power + cvar, 1e-30f);

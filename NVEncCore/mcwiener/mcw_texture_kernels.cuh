@@ -1,0 +1,109 @@
+// Texture detection for the main luma cleanup (`texture=on`, lab candidate F2).
+// Included from mcw_j4_kernels.cuh; the noise factor and the launches are in mcw_texture_impl.cuh.
+// The five merged frames are split into two groups with independent noise: A = frames -2, 0, +2 and B = -1, +1.
+// What A and B have in common, Re(A conj B), is picture; averaged over 3x3 bins and 3x3 tiles it replaces the
+// pilot's own power in the Wiener gain, so faint texture is no longer mistaken for leftover noise.
+
+constexpr float MCW_TEXTURE_GAMMA = 0.6f;             // cleanup strength; larger removes more grain and more faint texture
+constexpr float MCW_TEXTURE_CALIBRATION_GAMMA = 0.3f; // gamma at which the noise factor makes flat areas as clean as texture=off
+constexpr float MCW_TEXTURE_LEFTOVER = 0.2f;          // n[] holds the expected leftover noise times the cleanup strength 5
+constexpr int MCW_TEXTURE_STEPS = 8;
+
+struct TextureSteps { float factor[MCW_TEXTURE_STEPS]; };
+struct TextureTile { float merged, noise, model; };   // summed over the bins at or above 0.125 cycles/pixel
+struct TextureSums { float cleaned, textured[MCW_TEXTURE_STEPS]; };
+struct TextureOut { float *common; TextureTile *tiles; };
+
+// Bins at or above 0.125 cycles/pixel. The tile's brightness lies entirely in the nine bins below.
+__device__ __forceinline__ bool mcw_texture_band(int tid) {
+    int fy = tid >> 4, fx = tid & 15;
+    if (fy >= 8) fy -= 16;
+    if (fx >= 8) fx -= 16;
+    return fx * fx + fy * fy >= 4;
+}
+
+// Sum over the 256 threads of a tile; the result is valid in thread 0.
+__device__ __forceinline__ float mcw_texture_sum(float v, int tid, float *warps) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if ((tid & 31) == 0) warps[tid >> 5] = v;
+    __syncthreads();
+    if (tid == 0) for (int warp = 1; warp < 8; ++warp) v += warps[warp];
+    __syncthreads();
+    return v;
+}
+
+// Merge kernel, one tile: store the common power of the two groups and the tile's merged, measured and expected noise power.
+__device__ __forceinline__ void mcw_texture_measure(float2 a, float2 b, float2 merged, float n,
+                                                    int tile, int tid, float2 *tmp, TextureOut out) {
+    __shared__ float warps[8];
+    if (tid == 0) tmp[0] = make_float2(a.x, b.x);
+    __syncthreads();
+    const float2 dc = tmp[0];
+    __syncthreads();
+    const float basis = mcw_hann_basis(tid);
+    a.x -= dc.x * basis;
+    b.x -= dc.y * basis;
+    out.common[tile * 256 + tid] = mcw_smooth_bins(tid ? a.x * b.x + a.y * b.y : 0.0f, tid, reinterpret_cast<float *>(tmp));
+    const bool band = mcw_texture_band(tid);
+    const float dx = a.x - b.x, dy = a.y - b.y;
+    // White noise v per frame gives A-B the power v(1/3 + 1/2) and the five-frame mean v/5: ratio 6/25.
+    TextureTile sums;
+    sums.merged = mcw_texture_sum(band ? merged.x * merged.x + merged.y * merged.y : 0.0f, tid, warps);
+    sums.noise = mcw_texture_sum(band ? (dx * dx + dy * dy) * (6.0f / 25.0f) : 0.0f, tid, warps);
+    sums.model = mcw_texture_sum(band ? MCW_TEXTURE_LEFTOVER * n : 0.0f, tid, warps);
+    if (tid == 0) out.tiles[tile] = sums;
+}
+
+// Common power of one bin averaged over the 3x3 neighbouring tiles (fewer at the edge of the grid).
+__device__ __forceinline__ float mcw_texture_signal(const float *common, int tile, int tid, int nx, int ny) {
+    const int ty = tile / nx, tx = tile % nx;
+    float sum = 0.0f;
+    int count = 0;
+    for (int y = max(0, ty - 1); y <= min(ny - 1, ty + 1); ++y)
+        for (int x = max(0, tx - 1); x <= min(nx - 1, tx + 1); ++x, ++count)
+            sum += common[(y * nx + x) * 256 + tid];
+    return fmaxf(sum / count, 0.0f);
+}
+
+__device__ __forceinline__ float mcw_texture_gain(float signal, float noise) {
+    return signal / fmaxf(signal + noise, 1e-30f);
+}
+
+// For the listed flat tiles: power left by the ordinary cleanup and by texture detection at every noise factor step.
+__global__ void mcw_texture_calibrate(const int *flat, const float2 *M, const float *n, const float *common,
+                                      const float *cleaned, TextureSteps steps, TextureSums *out, int nx, int ny) {
+    __shared__ float2 buf[272], tmp[272], tw[15];
+    __shared__ float warps[8];
+    const int tile = flat[blockIdx.x], tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
+    if (tid < 15) tw[tid] = MCW_TW[tid];
+    buf[idx] = make_float2(cleaned[i], 0.0f);
+    __syncthreads();
+    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
+    const bool band = mcw_texture_band(tid);
+    const float2 c = buf[idx], m = M[i];
+    const float left = mcw_texture_sum(band ? c.x * c.x + c.y * c.y : 0.0f, tid, warps);
+    if (tid == 0) out[blockIdx.x].cleaned = left;
+    const float signal = mcw_texture_signal(common, tile, tid, nx, ny);
+    const float power = band ? m.x * m.x + m.y * m.y : 0.0f;
+    for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) {
+        const float g = mcw_texture_gain(signal, MCW_TEXTURE_CALIBRATION_GAMMA * steps.factor[j] * MCW_TEXTURE_LEFTOVER * n[i]);
+        const float sum = mcw_texture_sum(power * g * g, tid, warps);
+        if (tid == 0) out[blockIdx.x].textured[j] = sum;
+    }
+}
+
+// Clean the merged tiles with the texture gain and replace the ordinary cleaned tiles by the difference (textured - ordinary).
+__global__ void __launch_bounds__(256, 6) mcw_texture_clean(const float2 *M, const float *n, const float *common,
+                                                            float noise_scale, float *tiles, int nx, int ny) {
+    __shared__ float2 buf[272], tmp[272], tw[15];
+    const int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
+    if (tid < 15) tw[tid] = MCW_TW[tid];
+    const float g = mcw_texture_gain(mcw_texture_signal(common, tile, tid, nx, ny), noise_scale * MCW_TEXTURE_LEFTOVER * n[i]);
+    const float2 m = M[i];
+    const float bg = M[tile * 256].x * mcw_hann_basis(tid);
+    buf[idx] = make_float2(bg + (m.x - bg) * g, m.y * g);
+    __syncthreads();
+    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+    tiles[i] = buf[idx].x - tiles[i];
+}
