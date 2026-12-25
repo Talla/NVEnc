@@ -192,7 +192,7 @@ __device__ __forceinline__ float mcw_smooth_bins(float power, int tid, float *pb
 #include "mcw_texture_kernels.cuh"
 
 // Consecutive tiles handled by one thread block; saves block starts, and neighbouring tiles share reads.
-constexpr int MCW_TILE_RUN = 8;
+constexpr int MCW_TILE_RUN = 4;
 __host__ __device__ constexpr int mcw_tile_runs(int count) { return (count + MCW_TILE_RUN - 1) / MCW_TILE_RUN; }
 
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
@@ -438,7 +438,7 @@ struct PairMainArgs {
 };
 
 template<int Neighbours>
-__global__ void __launch_bounds__(256,4) mcw_main_merge_pair(const float* cb,const float* cr,
+__global__ void __launch_bounds__(256,5) mcw_main_merge_pair(const float* cb,const float* cr,
         PairMainArgs a,VarModel cbModel,VarModel crModel,float2 noise,float invCount,float count,int divide,
         float2* cbM,float2* crM,float* cbN,float* crN,float* cbTiles,float* crTiles,
         int tileCount,int h,int w,int oy,int ox,int nx) {
