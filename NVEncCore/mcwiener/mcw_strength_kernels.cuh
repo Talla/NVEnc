@@ -1,6 +1,6 @@
 // MCWiener nondefault lab-c ratio path; used_by: mcw_native.cu
 // rules: stock J4 body except explicitly scaled merge ratio; default path unchanged.
-template<bool Texture>
+template<bool Texture, int Neighbours>
 __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainArgs a,
                               float noise_factor, double strength, float inv_cnt, float cnt_f, int divide,
                               const float2 *ws,
@@ -31,7 +31,7 @@ __global__ void mcw_main_merge_scaled(const float *ref, const float *win, MainAr
     int fx = tid & 15, fy = tid >> 4;
     if (fx >= 8) fx -= 16;
     if (fy >= 8) fy -= 16;
-    for (int k = 0; k < a.k; ++k) {
+    for (int k = 0; k < (Neighbours ? Neighbours : a.k); ++k) {
         if (Texture || k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
         mcw_gather_window(a.img[k], a.shift[k], win, tile, tid, h, w, oy, ox, nx, buf);
         __syncthreads();

@@ -197,7 +197,8 @@ __host__ __device__ constexpr int mcw_tile_runs(int count) { return (count + MCW
 
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
 // per-neighbour order, write M (optional), n and the inverse-transformed real windowed tile.
-template<bool Texture>
+// Neighbours is the loop count if known when compiling (0: a.k); the usual four then unroll.
+template<bool Texture, int Neighbours>
 __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainArgs a,
                               float noise_factor, float inv_cnt, float cnt_f, int divide,
                               float2 *M, float *n, float *out, int count, int h, int w, int oy, int ox, int nx,
@@ -222,7 +223,7 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
         float nn = 1.0f;
         float var_i = mcw_eval_var_bin(vm.shape, tid, s_vscale, s_j0, s_j1, s_pt);
         float nv = noise_factor * var_i;
-        for (int k = 0; k < a.k; ++k) {
+        for (int k = 0; k < (Neighbours ? Neighbours : a.k); ++k) {
             if (Texture || k > 0) __syncthreads(); // Every thread has consumed the previous DC bin.
             mcw_gather_window_c(a.img[k], a.shift[k], tile, tid, h, w, oy, ox, nx, buf);
             __syncthreads();
@@ -436,6 +437,7 @@ struct PairMainArgs {
     const float* cr[16];
 };
 
+template<int Neighbours>
 __global__ void __launch_bounds__(256,4) mcw_main_merge_pair(const float* cb,const float* cr,
         PairMainArgs a,VarModel cbModel,VarModel crModel,float2 noise,float invCount,float count,int divide,
         float2* cbM,float2* crM,float* cbN,float* crN,float* cbTiles,float* crTiles,
@@ -463,7 +465,7 @@ __global__ void __launch_bounds__(256,4) mcw_main_merge_pair(const float* cb,con
         const float cbNv=noise.x*cbVar,crNv=noise.y*crVar;
         const float wb=mcw_hann_basis(tid);
         const int fx=rx<8?rx:rx-16,fy=ry<8?ry:ry-16;
-        for(int k=0;k<a.motion.k;++k) {
+        for(int k=0;k<(Neighbours?Neighbours:a.motion.k);++k) {
             __syncthreads(); // All partner and DC reads, including those before neighbour zero.
             buf[idx]=mcw_pair_gather(a.motion.img[k],a.cr[k],a.motion.shift[k],tile,x,y,w,h,window);
             __syncthreads();
