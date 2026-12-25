@@ -308,10 +308,10 @@ static std::pair<int,int> bandGrid(int w, int h, int sx, int sy) {
 
 struct Engine::Impl {
     struct Source { int64_t index=-1; std::array<Image,3> image,coarse; std::vector<Image> pyr,coeff,conf; };
-    int h,w,sx,sy,device; std::string mode; const std::pair<int,int> band_grid; const bool pair_chroma; Model model; double strength; const bool texture; double textureLogFactor=0; int textureFrames=0; cudaStream_t stream=nullptr; bool bound=false;
+    int h,w,sx,sy,device; std::string mode; const std::pair<int,int> band_grid; const bool pair_chroma; Model model; double strength; const bool texture; cudaStream_t stream=nullptr; bool bound=false;
     ScratchPool scratchPool; // Declared before buffers so the pool outlives every lease.
     std::array<Source,17> ring;
-    Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
+    Buf<TextureState> textureState; Buf<float> win; Buf<float2> ws,affSx,affSy; float affCx=8.f,affCy=8.f,affInvNorm=0.f; std::array<Buf<float>,3> xp,fp,psdLv,shapes,cshapes;
     std::map<std::pair<int,int>,cufftHandle> plans;
     std::map<std::tuple<int,int,cufftType>,cufftHandle> realPlans;
     std::map<std::tuple<int,int,int>,Buf<TileAxisWeights>> tileAxes;
@@ -391,6 +391,7 @@ struct Engine::Impl {
     Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse,Image* difference=nullptr);
     void updateTextureFactor(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,const Buf<TextureTile>& tiles,const Buf<float>& cleaned,int nx,int ny);
     Image textureDifference(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,Buf<float>& tiles,int H,int W,int oy,int ox,int nx,int ny);
+    std::string textureStatistics() const;
     std::array<Image,2> reconstructChroma(const std::array<Image,3>& ref,
         const std::vector<int>& ks,int64_t index,const std::vector<Buf<float>>& vectors,
         const std::vector<int>& use,const Image& level,int oy,int ox,bool coarse);
@@ -400,8 +401,10 @@ struct Engine::Impl {
     void render(int64_t index,int64_t received,const FrameView& out);
 };
 
+#include "mcw_texture_impl.cuh"
 void Engine::Impl::constants(){
     if(win.p)return;
+    if(texture)textureState.put(scratchPool,{TextureState{0,0,MCW_TEXTURE_GAMMA*TEXTURE_FACTOR_DEFAULT}},stream);
     std::vector<float> window(256);std::vector<float2> spectrum(256);
     for(int y=0;y<16;++y)for(int x=0;x<16;++x)window[y*16+x]=float((.5-.5*std::cos(2*PI*y/16))*(.5-.5*std::cos(2*PI*x/16)));
     for(int y=0;y<16;++y)for(int x=0;x<16;++x){std::complex<double> z=0.;for(int j=0;j<16;++j)for(int i=0;i<16;++i)z+=double(window[j*16+i])*std::polar(1.,-2*PI*(double(y*j+x*i)/16));spectrum[y*16+x]=make_float2(float(z.real()),float(z.imag()));}
@@ -574,7 +577,6 @@ void Engine::Impl::fit(std::vector<Buf<float>>& v,const std::vector<int>& ks,Sou
 }
 
 #include "mcw_box_fit_impl.cuh"
-#include "mcw_texture_impl.cuh"
 void Engine::Impl::render(int64_t index,int64_t received,const FrameView& out){Source& ref=ring[index%17];if(ref.index!=index)throw std::runtime_error("MCWiener stale source slot");int oy=1+int(index*3%7),ox=1+int((index*5+2)%7);std::vector<int> ks;std::vector<Buf<float>> v,dense;std::array<Buf<float>,3> den;for(int k=-8;k<=8;++k)if(k&&index+k>=0&&index+k<received){Source& nb=ring[(index+k)%17];if(nb.index!=index+k)throw std::runtime_error("MCWiener stale neighbour slot");ks.push_back(k);dense.emplace_back();v.push_back(motion(ref,nb,oy,ox,&dense.back(),den));}fit(v,ks,ref,oy,ox);std::vector<int> nearby,all;for(int i=0;i<int(ks.size());++i){all.push_back(i);if(std::abs(ks[i])<=2)nearby.push_back(i);}std::array<Image,3> res;Image difference;int lnx=(w+16+ox)/8+1,lny=(h+16+oy)/8+1;
     {
         // Both chroma planes have the same sampling, grid and motion vectors.
@@ -642,5 +644,5 @@ uint64_t Engine::fp64ContextCount()const{return p->fp32DomainExits;}
 static void validate_frame(const FrameView& v,int w,int h,int sx,int sy){for(int plane=0;plane<3;++plane){const auto& a=v.plane[plane];const int width=w/(plane?sx:1),height=h/(plane?sy:1);if(!a.ptr||a.width!=width||a.height!=height||(a.bytes!=1&&a.bytes!=2)||(a.step!=1&&a.step!=2)||a.bits<1||a.bits>16||a.shift<0||a.bits+a.shift>a.bytes*8||a.pitch<size_t(width)*a.bytes*a.step)throw std::runtime_error("MCWiener invalid typed plane descriptor (geometry/pitch/storage/code units)");}}
 void Engine::ingest(int64_t i,const FrameView& v,cudaStream_t s){validate_frame(v,p->w,p->h,p->sx,p->sy);if(i<0)throw std::runtime_error("MCWiener invalid source index");p->bind(s);p->ingest(i,v);}
 void Engine::render(int64_t i,int64_t received,const FrameView& v,cudaStream_t s){validate_frame(v,p->w,p->h,p->sx,p->sy);if(i<0||i>=received)throw std::runtime_error("MCWiener invalid output index");p->bind(s);p->render(i,received,v);}
-std::string Engine::statistics()const{std::ostringstream s;s<<"frames="<<p->frames<<", pairs="<<p->pairs<<", refined="<<p->refined<<", domain_errors="<<p->domainErrors<<", fp32_domain_exits="<<p->fp32DomainExits<<", box_fp64_calls="<<p->fp64BoxFits<<", local_fp64_calls="<<p->fp64LocalFits;if(p->texture)s<<", texture_frames="<<p->textureFrames<<", texture_noise_factor="<<(p->textureFrames?std::exp(p->textureLogFactor):TEXTURE_FACTOR_DEFAULT);if(p->fp32DomainExits)s<<", last_domain="<<p->domainNote;return s.str();}
+std::string Engine::statistics()const{std::ostringstream s;s<<"frames="<<p->frames<<", pairs="<<p->pairs<<", refined="<<p->refined<<", domain_errors="<<p->domainErrors<<", fp32_domain_exits="<<p->fp32DomainExits<<", box_fp64_calls="<<p->fp64BoxFits<<", local_fp64_calls="<<p->fp64LocalFits;if(p->texture)s<<p->textureStatistics();if(p->fp32DomainExits)s<<", last_domain="<<p->domainNote;return s.str();}
 }

@@ -8,11 +8,16 @@ constexpr float MCW_TEXTURE_GAMMA = 0.6f;             // cleanup strength; large
 constexpr float MCW_TEXTURE_CALIBRATION_GAMMA = 0.3f; // gamma at which the noise factor makes flat areas as clean as texture=off
 constexpr float MCW_TEXTURE_LEFTOVER = 0.2f;          // n[] holds the expected leftover noise times the cleanup strength 5
 constexpr int MCW_TEXTURE_STEPS = 8;
+constexpr int MCW_TEXTURE_SAMPLES = 4096;             // flat tiles measured per frame, spread evenly over the picture
+constexpr int MCW_TEXTURE_MEMORY = 24;                // frames; about one second, too slow to be seen as pumping
+constexpr double MCW_TEXTURE_FLAT_LIMIT = 1.5;        // merged / measured noise power; 1 is pure noise. Chosen on ten real clips
+constexpr double MCW_TEXTURE_NOISE_FLOOR = 0.25;      // measured / expected noise; below it the picture is clipped, black or synthetic
 
 struct TextureSteps { float factor[MCW_TEXTURE_STEPS]; };
 struct TextureTile { float merged, noise, model; };   // summed over the bins at or above 0.125 cycles/pixel
 struct TextureSums { float cleaned, textured[MCW_TEXTURE_STEPS]; };
 struct TextureOut { float *common; TextureTile *tiles; };
+struct TextureState { double logFactor; int frames; float noiseScale; }; // running noise factor; noiseScale = cleanup gamma * factor
 
 // Bins at or above 0.125 cycles/pixel. The tile's brightness lies entirely in the nine bins below.
 __device__ __forceinline__ bool mcw_texture_band(int tid) {
@@ -70,12 +75,31 @@ __device__ __forceinline__ float mcw_texture_gain(float signal, float noise) {
     return signal / fmaxf(signal + noise, 1e-30f);
 }
 
-// For the listed flat tiles: power left by the ordinary cleanup and by texture detection at every noise factor step.
-__global__ void mcw_texture_calibrate(const int *flat, const float2 *M, const float *n, const float *common,
+// Tiles whose 3x3 neighbourhood holds little more than noise. The outer three rows and columns contain mirrored picture.
+struct TextureFlat {
+    const TextureTile *tiles;
+    int nx, ny;
+    __device__ bool operator()(int tile) const {
+        const int y = tile / nx, x = tile % nx;
+        if (y < 3 || y >= ny - 3 || x < 3 || x >= nx - 3) return false;
+        double merged = 0, noise = 0, model = 0;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            const TextureTile t = tiles[(y + dy) * nx + x + dx];
+            merged += t.merged; noise += t.noise; model += t.model;
+        }
+        return noise > MCW_TEXTURE_NOISE_FLOOR * model && merged <= MCW_TEXTURE_FLAT_LIMIT * noise;
+    }
+};
+
+// For a sample of the flat tiles: power left by the ordinary cleanup and by texture detection at every noise factor step.
+__global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, const float2 *M, const float *n, const float *common,
                                       const float *cleaned, TextureSteps steps, TextureSums *out, int nx, int ny) {
+    const int count = *flat_count, block = blockIdx.x;
+    if (block >= count) return;
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float warps[8];
-    const int tile = flat[blockIdx.x], tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
+    const int tile = flat[count > MCW_TEXTURE_SAMPLES ? int((long long)block * count / MCW_TEXTURE_SAMPLES) : block];
+    const int tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
     buf[idx] = make_float2(cleaned[i], 0.0f);
     __syncthreads();
@@ -83,23 +107,62 @@ __global__ void mcw_texture_calibrate(const int *flat, const float2 *M, const fl
     const bool band = mcw_texture_band(tid);
     const float2 c = buf[idx], m = M[i];
     const float left = mcw_texture_sum(band ? c.x * c.x + c.y * c.y : 0.0f, tid, warps);
-    if (tid == 0) out[blockIdx.x].cleaned = left;
+    if (tid == 0) out[block].cleaned = left;
     const float signal = mcw_texture_signal(common, tile, tid, nx, ny);
     const float power = band ? m.x * m.x + m.y * m.y : 0.0f;
     for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) {
         const float g = mcw_texture_gain(signal, MCW_TEXTURE_CALIBRATION_GAMMA * steps.factor[j] * MCW_TEXTURE_LEFTOVER * n[i]);
         const float sum = mcw_texture_sum(power * g * g, tid, warps);
-        if (tid == 0) out[blockIdx.x].textured[j] = sum;
+        if (tid == 0) out[block].textured[j] = sum;
     }
+}
+
+// Sum over the 256 threads of the block; the result is valid in thread 0.
+__device__ __forceinline__ double mcw_texture_total(double v, double *warps) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) for (int warp = 1; warp < 8; ++warp) v += warps[warp];
+    __syncthreads();
+    return v;
+}
+
+// One block. Finds the factor at which texture detection leaves as much power as the ordinary cleanup (more factor, less
+// power) and averages it in the log domain: plain mean of the first frames, then an exponential average.
+__global__ void mcw_texture_update(const TextureSums *tiles, const int *flat_count, int min_count, TextureSteps steps, TextureState *state) {
+    __shared__ double warps[8];
+    const int count = *flat_count, samples = min(count, MCW_TEXTURE_SAMPLES);
+    if (count < min_count) return;
+    double cleaned = 0, textured[MCW_TEXTURE_STEPS] = {};
+    for (int s = threadIdx.x; s < samples; s += 256) {
+        cleaned += tiles[s].cleaned;
+        for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) textured[j] += tiles[s].textured[j];
+    }
+    cleaned = mcw_texture_total(cleaned, warps);
+    for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) textured[j] = mcw_texture_total(textured[j], warps);
+    if (threadIdx.x) return;
+    const float *step = steps.factor;
+    int j = 0;
+    while (j < MCW_TEXTURE_STEPS && textured[j] > cleaned) ++j;
+    double measured = log(double(step[min(j, MCW_TEXTURE_STEPS - 1)]));
+    if (j > 0 && j < MCW_TEXTURE_STEPS) {
+        const double above = sqrt(textured[j - 1]), below = sqrt(textured[j]);
+        const double t = (above - sqrt(cleaned)) / (above - below), start = log(double(step[j - 1]));
+        measured = start + t * (measured - start);
+    }
+    ++state->frames;
+    state->logFactor += (measured - state->logFactor) / min(state->frames, MCW_TEXTURE_MEMORY);
+    state->noiseScale = float(MCW_TEXTURE_GAMMA * exp(state->logFactor));
 }
 
 // Clean the merged tiles with the texture gain and replace the ordinary cleaned tiles by the difference (textured - ordinary).
 __global__ void __launch_bounds__(256, 6) mcw_texture_clean(const float2 *M, const float *n, const float *common,
-                                                            float noise_scale, float *tiles, int nx, int ny) {
+                                                            const TextureState *state, float *tiles, int nx, int ny) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     const int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
-    const float g = mcw_texture_gain(mcw_texture_signal(common, tile, tid, nx, ny), noise_scale * MCW_TEXTURE_LEFTOVER * n[i]);
+    const float g = mcw_texture_gain(mcw_texture_signal(common, tile, tid, nx, ny), state->noiseScale * MCW_TEXTURE_LEFTOVER * n[i]);
     const float2 m = M[i];
     const float bg = M[tile * 256].x * mcw_hann_basis(tid);
     buf[idx] = make_float2(bg + (m.x - bg) * g, m.y * g);
