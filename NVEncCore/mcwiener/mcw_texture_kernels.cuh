@@ -67,15 +67,20 @@ __device__ __forceinline__ void mcw_texture_measure(float2 a, float2 b, float2 m
     out.tiles[tile] = sums;
 }
 
-// Common power of one bin averaged over the 3x3 neighbouring tiles (fewer at the edge of the grid).
-__device__ __forceinline__ float mcw_texture_signal(const float *common, int tile, int tid, int nx, int ny) {
-    const int ty = tile / nx, tx = tile % nx;
-    float sum = 0.0f;
-    int count = 0;
-    for (int y = max(0, ty - 1); y <= min(ny - 1, ty + 1); ++y)
-        for (int x = max(0, tx - 1); x <= min(nx - 1, tx + 1); ++x, ++count)
-            sum += common[(y * nx + x) * 256 + tid];
-    return fmaxf(sum / count, 0.0f);
+// Common power of one bin summed over up to three tiles above each other; zero outside the grid.
+__device__ __forceinline__ float mcw_texture_column(const float *common, int tx, int ty, int tid, int nx, int ny) {
+    if (tx < 0 || tx >= nx) return 0.0f;
+    const float *bin = common + (ty * nx + tx) * 256 + tid;
+    float sum = *bin;
+    if (ty > 0) sum += bin[-256 * nx];
+    if (ty < ny - 1) sum += bin[256 * nx];
+    return sum;
+}
+
+// Average over the 3x3 neighbouring tiles (fewer at the edge of the grid) from three such columns.
+__device__ __forceinline__ float mcw_texture_signal(float left, float middle, float right, int tx, int ty, int nx, int ny) {
+    const int columns = 1 + (tx > 0) + (tx < nx - 1), rows = 1 + (ty > 0) + (ty < ny - 1);
+    return fmaxf((left + middle + right) / (columns * rows), 0.0f);
 }
 
 __device__ __forceinline__ float mcw_texture_gain(float signal, float noise) {
@@ -125,7 +130,9 @@ __global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, co
     const bool band = mcw_texture_band(tid);
     const float left = mcw_texture_sum(band ? c.x * c.x + c.y * c.y : 0.0f, tid, warps);
     if (tid == 0) out[block].cleaned = left;
-    const float signal = mcw_texture_signal(common, tile, tid, nx, ny);
+    const int tx = tile % nx, ty = tile / nx;
+    const float signal = mcw_texture_signal(mcw_texture_column(common, tx - 1, ty, tid, nx, ny), mcw_texture_column(common, tx, ty, tid, nx, ny),
+                                            mcw_texture_column(common, tx + 1, ty, tid, nx, ny), tx, ty, nx, ny);
     const float power = band ? m.x * m.x + m.y * m.y : 0.0f;
     for (int j = 0; j < MCW_TEXTURE_STEPS; ++j) {
         const float g = mcw_texture_gain(signal, MCW_TEXTURE_CALIBRATION_GAMMA * steps.factor[j] * MCW_TEXTURE_LEFTOVER * n[i]);

@@ -512,10 +512,10 @@ Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Imag
     if(detect){
         updateTextureFactor(M,count,common,texTiles,pilot,oy,ox,nx,ny);
         Buf<float> differenceTiles(scratchPool,size_t(N)*256);
-        mcw_main_wiener<true><<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,nullptr,nullptr,affCx,affCy,affInvNorm,TextureClean{common.p,textureState.p,differenceTiles.p,ny});
+        mcw_main_wiener<true><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,nullptr,nullptr,affCx,affCy,affInvNorm,TextureClean{common.p,textureState.p,differenceTiles.p,ny});
         *difference=Image(scratchPool,ref.h,ref.w);
         mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(differenceTiles.p,difference->b.p,ref.h,ref.w,oy,ox,nx);
-    }else mcw_main_wiener<false><<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);
+    }else mcw_main_wiener<false><<<mcw_tile_runs(N),256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,N,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);
     mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
 

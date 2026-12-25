@@ -191,6 +191,10 @@ __device__ __forceinline__ float mcw_smooth_bins(float power, int tid, float *pb
 
 #include "mcw_texture_kernels.cuh"
 
+// Consecutive tiles handled by one thread block; saves block starts, and neighbouring tiles share reads.
+constexpr int MCW_TILE_RUN = 8;
+__host__ __device__ constexpr int mcw_tile_runs(int count) { return (count + MCW_TILE_RUN - 1) / MCW_TILE_RUN; }
+
 // Kernel A: per tile, gather + window + FFT the reference and every aligned neighbour, merge in the
 // per-neighbour order, write M (optional), n and the inverse-transformed real windowed tile.
 template<bool Texture>
@@ -272,93 +276,102 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
 // and pilot spatial tile before FFT, eliminating any extra IFFT.
 template<bool Texture>
 __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const float *n,
-                               const float *pilot, float *out,
+                               const float *pilot, float *out, int count,
                                int h, int w, int oy, int ox, int nx,
                                const float2 *aff_sx = nullptr, const float2 *aff_sy = nullptr,
                                float aff_cx = 8.0f, float aff_cy = 8.0f, float aff_inv_norm = 0.0f,
                                TextureClean texture = {}) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float red[4][8];
-    int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
+    int tid = threadIdx.x, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
-    mcw_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
-    float pt_val = buf[idx].x;
-    float msx = 0.0f, msy = 0.0f, psx = 0.0f, psy = 0.0f;
-    if (aff_sx) {
-        float mt_val = out[i];
-        float qx = float(tid & 15) - aff_cx;
-        float qy = float(tid >> 4) - aff_cy;
-        float s0 = mt_val * qx, s1 = mt_val * qy, s2 = pt_val * qx, s3 = pt_val * qy;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            s0 += __shfl_down_sync(0xffffffffu, s0, off);
-            s1 += __shfl_down_sync(0xffffffffu, s1, off);
-            s2 += __shfl_down_sync(0xffffffffu, s2, off);
-            s3 += __shfl_down_sync(0xffffffffu, s3, off);
-        }
-        int lane = tid & 31, warp = tid >> 5;
-        if (lane == 0) { red[0][warp] = s0; red[1][warp] = s1; red[2][warp] = s2; red[3][warp] = s3; }
-        __syncthreads();
-        if (tid < 32) {
-            float v0 = tid < 8 ? red[0][tid] : 0.0f;
-            float v1 = tid < 8 ? red[1][tid] : 0.0f;
-            float v2 = tid < 8 ? red[2][tid] : 0.0f;
-            float v3 = tid < 8 ? red[3][tid] : 0.0f;
+    float left = 0.0f, middle = 0.0f, right = 0.0f; // Texture: columns of three tiles, moved along with the run.
+    for (int tile = blockIdx.x * MCW_TILE_RUN; tile < min(count, int(blockIdx.x + 1) * MCW_TILE_RUN); ++tile) {
+        int i = tile * 256 + tid;
+        mcw_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
+        float pt_val = buf[idx].x;
+        float msx = 0.0f, msy = 0.0f, psx = 0.0f, psy = 0.0f;
+        if (aff_sx) {
+            float mt_val = out[i];
+            float qx = float(tid & 15) - aff_cx;
+            float qy = float(tid >> 4) - aff_cy;
+            float s0 = mt_val * qx, s1 = mt_val * qy, s2 = pt_val * qx, s3 = pt_val * qy;
             #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                v0 += __shfl_down_sync(0xffffffffu, v0, off);
-                v1 += __shfl_down_sync(0xffffffffu, v1, off);
-                v2 += __shfl_down_sync(0xffffffffu, v2, off);
-                v3 += __shfl_down_sync(0xffffffffu, v3, off);
+            for (int off = 16; off > 0; off >>= 1) {
+                s0 += __shfl_down_sync(0xffffffffu, s0, off);
+                s1 += __shfl_down_sync(0xffffffffu, s1, off);
+                s2 += __shfl_down_sync(0xffffffffu, s2, off);
+                s3 += __shfl_down_sync(0xffffffffu, s3, off);
             }
-            if (tid == 0) {
-                red[0][0] = v0 * aff_inv_norm;
-                red[1][0] = v1 * aff_inv_norm;
-                red[2][0] = v2 * aff_inv_norm;
-                red[3][0] = v3 * aff_inv_norm;
+            int lane = tid & 31, warp = tid >> 5;
+            if (lane == 0) { red[0][warp] = s0; red[1][warp] = s1; red[2][warp] = s2; red[3][warp] = s3; }
+            __syncthreads();
+            if (tid < 32) {
+                float v0 = tid < 8 ? red[0][tid] : 0.0f;
+                float v1 = tid < 8 ? red[1][tid] : 0.0f;
+                float v2 = tid < 8 ? red[2][tid] : 0.0f;
+                float v3 = tid < 8 ? red[3][tid] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    v0 += __shfl_down_sync(0xffffffffu, v0, off);
+                    v1 += __shfl_down_sync(0xffffffffu, v1, off);
+                    v2 += __shfl_down_sync(0xffffffffu, v2, off);
+                    v3 += __shfl_down_sync(0xffffffffu, v3, off);
+                }
+                if (tid == 0) {
+                    red[0][0] = v0 * aff_inv_norm;
+                    red[1][0] = v1 * aff_inv_norm;
+                    red[2][0] = v2 * aff_inv_norm;
+                    red[3][0] = v3 * aff_inv_norm;
+                }
             }
+            __syncthreads();
+            msx = red[0][0]; msy = red[1][0]; psx = red[2][0]; psy = red[3][0];
+        } else {
+            __syncthreads();
         }
-        __syncthreads();
-        msx = red[0][0]; msy = red[1][0]; psx = red[2][0]; psy = red[3][0];
-    } else {
-        __syncthreads();
-    }
-    mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
-    float2 p = buf[idx];
-    float b = mcw_hann_basis(tid);
-    float bgx = 0.0f, bgy = 0.0f, pbx = 0.0f, pby = 0.0f;
-    if (b != 0.0f) {
-        bgx = M[tile * 256].x * b;
-        pbx = buf[0].x * b;
-    }
-    if (aff_sx) {
-        float2 sx = aff_sx[tid], sy = aff_sy[tid];
-        bgx += msx * sx.x + msy * sy.x;
-        bgy += msx * sx.y + msy * sy.y;
-        pbx += psx * sx.x + psy * sy.x;
-        pby += psx * sx.y + psy * sy.y;
-    }
-    float dx = p.x - pbx, dy = p.y - pby;
-    float power = dx * dx + dy * dy;
-    power = mcw_smooth_bins(power, tid, reinterpret_cast<float *>(tmp));
-    // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from mcw_main_merge.
-    float cvar = n[i];
-    float g = power / fmaxf(power + cvar, 1e-30f);
-    float2 m = M[i];
-    float ex = m.x - bgx, ey = m.y - bgy;
-    __syncthreads(); // Ensure pbuf (aliased with tmp) and pilot DC bin are done before IFFT.
-    buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
-    __syncthreads();
-    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-    const float cleaned = buf[idx].x;
-    out[i] = cleaned;
-    if constexpr (Texture) {
-        g = mcw_texture_gain(mcw_texture_signal(texture.common, tile, tid, nx, texture.ny),
-                             texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar);
+        mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
+        float2 p = buf[idx];
+        float b = mcw_hann_basis(tid);
+        float bgx = 0.0f, bgy = 0.0f, pbx = 0.0f, pby = 0.0f;
+        if (b != 0.0f) {
+            bgx = M[tile * 256].x * b;
+            pbx = buf[0].x * b;
+        }
+        if (aff_sx) {
+            float2 sx = aff_sx[tid], sy = aff_sy[tid];
+            bgx += msx * sx.x + msy * sy.x;
+            bgy += msx * sx.y + msy * sy.y;
+            pbx += psx * sx.x + psy * sy.x;
+            pby += psx * sx.y + psy * sy.y;
+        }
+        float dx = p.x - pbx, dy = p.y - pby;
+        float power = dx * dx + dy * dy;
+        power = mcw_smooth_bins(power, tid, reinterpret_cast<float *>(tmp));
+        // Cleanup strength 5: n[i] already holds (0.625 * var_i) / nn from mcw_main_merge.
+        float cvar = n[i];
+        float g = power / fmaxf(power + cvar, 1e-30f);
+        float2 m = M[i];
+        float ex = m.x - bgx, ey = m.y - bgy;
+        __syncthreads(); // Ensure pbuf (aliased with tmp) and pilot DC bin are done before IFFT.
         buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
         __syncthreads();
         mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-        texture.difference[i] = buf[idx].x - cleaned;
+        const float cleaned = buf[idx].x;
+        out[i] = cleaned;
+        if constexpr (Texture) {
+            const int tx = tile % nx, ty = tile / nx;
+            const bool start = tx == 0 || tile % MCW_TILE_RUN == 0;
+            left = start ? mcw_texture_column(texture.common, tx - 1, ty, tid, nx, texture.ny) : middle;
+            middle = start ? mcw_texture_column(texture.common, tx, ty, tid, nx, texture.ny) : right;
+            right = mcw_texture_column(texture.common, tx + 1, ty, tid, nx, texture.ny);
+            g = mcw_texture_gain(mcw_texture_signal(left, middle, right, tx, ty, nx, texture.ny),
+                                 texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar);
+            buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
+            __syncthreads();
+            mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+            texture.difference[i] = buf[idx].x - cleaned;
+        }
     }
 }
 
