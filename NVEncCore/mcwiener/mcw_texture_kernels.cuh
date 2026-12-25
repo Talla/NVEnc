@@ -18,6 +18,7 @@ struct TextureTile { float merged, noise, model; };   // summed over the bins at
 struct TextureSums { float cleaned, textured[MCW_TEXTURE_STEPS]; };
 struct TextureOut { float *common; TextureTile *tiles; };
 struct TextureState { double logFactor; int frames; float noiseScale; }; // running noise factor; noiseScale = cleanup gamma * factor
+struct TextureClean { const float *common; const TextureState *state; float *difference; int ny; }; // difference = textured - ordinary tile
 
 // Bins at or above 0.125 cycles/pixel. The tile's brightness lies entirely in the nine bins below.
 __device__ __forceinline__ bool mcw_texture_band(int tid) {
@@ -93,7 +94,8 @@ struct TextureFlat {
 
 // For a sample of the flat tiles: power left by the ordinary cleanup and by texture detection at every noise factor step.
 __global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, const float2 *M, const float *n, const float *common,
-                                      const float *cleaned, TextureSteps steps, TextureSums *out, int nx, int ny) {
+                                      const float *pilot, int h, int w, int oy, int ox,
+                                      TextureSteps steps, TextureSums *out, int nx, int ny) {
     const int count = *flat_count, block = blockIdx.x;
     if (block >= count) return;
     __shared__ float2 buf[272], tmp[272], tw[15];
@@ -101,11 +103,20 @@ __global__ void mcw_texture_calibrate(const int *flat, const int *flat_count, co
     const int tile = flat[count > MCW_TEXTURE_SAMPLES ? int((long long)block * count / MCW_TEXTURE_SAMPLES) : block];
     const int tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
     if (tid < 15) tw[tid] = MCW_TW[tid];
-    buf[idx] = make_float2(cleaned[i], 0.0f);
+    // The ordinary cleanup of this tile as in mcw_main_wiener.
+    mcw_gather_window_c(pilot, nullptr, tile, tid, h, w, oy, ox, nx, buf);
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 0, 1.0f);
+    const float2 p = buf[idx], m = M[i];
+    const float dx = p.x - buf[0].x * mcw_hann_basis(tid);
+    const float g = mcw_texture_gain(mcw_smooth_bins(dx * dx + p.y * p.y, tid, reinterpret_cast<float *>(tmp)), n[i]);
+    __syncthreads();
+    buf[idx] = make_float2(m.x * g, m.y * g);
+    __syncthreads();
+    // Only the real part of the cleaned tile is used, which is the Hermitian part of its spectrum.
+    const float2 mirrored = buf[((-(tid >> 4)) & 15) * 17 + ((-tid) & 15)];
+    const float2 c = make_float2(0.5f * (m.x * g + mirrored.x), 0.5f * (m.y * g - mirrored.y));
     const bool band = mcw_texture_band(tid);
-    const float2 c = buf[idx], m = M[i];
     const float left = mcw_texture_sum(band ? c.x * c.x + c.y * c.y : 0.0f, tid, warps);
     if (tid == 0) out[block].cleaned = left;
     const float signal = mcw_texture_signal(common, tile, tid, nx, ny);
@@ -156,17 +167,3 @@ __global__ void mcw_texture_update(const TextureSums *tiles, const int *flat_cou
     state->noiseScale = float(MCW_TEXTURE_GAMMA * exp(state->logFactor));
 }
 
-// Clean the merged tiles with the texture gain and replace the ordinary cleaned tiles by the difference (textured - ordinary).
-__global__ void __launch_bounds__(256, 6) mcw_texture_clean(const float2 *M, const float *n, const float *common,
-                                                            const TextureState *state, float *tiles, int nx, int ny) {
-    __shared__ float2 buf[272], tmp[272], tw[15];
-    const int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
-    if (tid < 15) tw[tid] = MCW_TW[tid];
-    const float g = mcw_texture_gain(mcw_texture_signal(common, tile, tid, nx, ny), state->noiseScale * MCW_TEXTURE_LEFTOVER * n[i]);
-    const float2 m = M[i];
-    const float bg = M[tile * 256].x * mcw_hann_basis(tid);
-    buf[idx] = make_float2(bg + (m.x - bg) * g, m.y * g);
-    __syncthreads();
-    mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-    tiles[i] = buf[idx].x - tiles[i];
-}

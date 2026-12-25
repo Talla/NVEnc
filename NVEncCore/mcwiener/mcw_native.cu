@@ -389,8 +389,7 @@ struct Engine::Impl {
     Buf<float> motion(Source& a,Source& b,int oy,int ox,Buf<float>* dense,std::array<Buf<float>,3>& den);
     Buf<float> vars(const Image& levelImage,int p,int oy,int ox,bool coarse);
     Image reconstruction(const Image& ref,const std::vector<const Image*>& neighbours,const std::vector<Buf<float>>& v,const std::vector<int>& use,const Image& levelImage,int p,int oy,int ox,bool coarse,Image* difference=nullptr);
-    void updateTextureFactor(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,const Buf<TextureTile>& tiles,const Buf<float>& cleaned,int nx,int ny);
-    Image textureDifference(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,Buf<float>& tiles,int H,int W,int oy,int ox,int nx,int ny);
+    void updateTextureFactor(const Buf<float2>& M,const Buf<float>& n,const Buf<float>& common,const Buf<TextureTile>& tiles,const Image& pilot,int oy,int ox,int nx,int ny);
     std::string textureStatistics() const;
     std::array<Image,2> reconstructChroma(const std::array<Image,3>& ref,
         const std::vector<int>& ks,int64_t index,const std::vector<Buf<float>>& vectors,
@@ -474,7 +473,15 @@ Image Engine::Impl::reconstruction(const Image& ref,const std::vector<const Imag
     // Texture detection needs both groups of frames complete; the first and last two frames of a clip keep the ordinary cleanup.
     const bool detect=difference&&use.size()==4;Buf<float> common;Buf<TextureTile> texTiles;if(detect){common.size(scratchPool,size_t(N)*256);texTiles.size(scratchPool,N);}const TextureOut tex{common.p,texTiles.p};
     const int divide=coarse?0:!(use.size()>=1&&use.size()<=8);auto merge=[&](auto detecting){constexpr bool T=decltype(detecting)::value;if(strength==1.0)mcw_main_merge<T><<<N,256,0,stream>>>(ref.b.p,args,noiseFactor,1/cnt,cnt,divide,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);else mcw_main_merge_scaled<T><<<N,256,0,stream>>>(ref.b.p,win.p,args,noiseFactor,strength,1/cnt,cnt,divide,ws.p,M.p,count.p,tiles.p,ref.h,ref.w,oy,ox,nx,vm,tex);};if(detect)merge(std::true_type{});else merge(std::false_type{});
-    Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);mcw_main_wiener<<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);if(detect){updateTextureFactor(M,count,common,texTiles,tiles,nx,ny);*difference=textureDifference(M,count,common,tiles,ref.h,ref.w,oy,ox,nx,ny);}ck(cudaGetLastError());return out;
+    Image pilot(scratchPool,ref.h,ref.w),out(scratchPool,ref.h,ref.w);mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,pilot.b.p,ref.h,ref.w,oy,ox,nx);
+    if(detect){
+        updateTextureFactor(M,count,common,texTiles,pilot,oy,ox,nx,ny);
+        Buf<float> differenceTiles(scratchPool,size_t(N)*256);
+        mcw_main_wiener<true><<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,nullptr,nullptr,affCx,affCy,affInvNorm,TextureClean{common.p,textureState.p,differenceTiles.p,ny});
+        *difference=Image(scratchPool,ref.h,ref.w);
+        mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(differenceTiles.p,difference->b.p,ref.h,ref.w,oy,ox,nx);
+    }else mcw_main_wiener<false><<<N,256,0,stream>>>(M.p,count.p,pilot.b.p,tiles.p,ref.h,ref.w,oy,ox,nx,(coarse&&p==0)?affSx.p:nullptr,(coarse&&p==0)?affSy.p:nullptr,affCx,affCy,affInvNorm);
+    mcw_fold_real<<<blocks(ref.h*ref.w),256,0,stream>>>(tiles.p,out.b.p,ref.h,ref.w,oy,ox,nx);ck(cudaGetLastError());return out;
 }
 
 std::array<Image,2> Engine::Impl::reconstructChroma(const std::array<Image,3>& ref,

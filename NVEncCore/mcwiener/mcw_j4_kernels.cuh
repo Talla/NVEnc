@@ -267,11 +267,13 @@ __global__ void __launch_bounds__(256, 6) mcw_main_merge(const float *ref, MainA
 // Kernel B: re-tile the pilot, FFT, apply the centred Wiener, inverse FFT.
 // Optional affine background (coarse Y): reads merged spatial tile from `out` (written by mcw_main_merge)
 // and pilot spatial tile before FFT, eliminating any extra IFFT.
+template<bool Texture>
 __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const float *n,
                                const float *pilot, float *out,
                                int h, int w, int oy, int ox, int nx,
                                const float2 *aff_sx = nullptr, const float2 *aff_sy = nullptr,
-                               float aff_cx = 8.0f, float aff_cy = 8.0f, float aff_inv_norm = 0.0f) {
+                               float aff_cx = 8.0f, float aff_cy = 8.0f, float aff_inv_norm = 0.0f,
+                               TextureClean texture = {}) {
     __shared__ float2 buf[272], tmp[272], tw[15];
     __shared__ float red[4][8];
     int tile = blockIdx.x, tid = threadIdx.x, i = tile * 256 + tid, idx = (tid >> 4) * 17 + (tid & 15);
@@ -345,7 +347,16 @@ __global__ void __launch_bounds__(256, 6) mcw_main_wiener(const float2 *M, const
     buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
     __syncthreads();
     mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
-    out[i] = buf[idx].x;
+    const float cleaned = buf[idx].x;
+    out[i] = cleaned;
+    if constexpr (Texture) {
+        g = mcw_texture_gain(mcw_texture_signal(texture.common, tile, tid, nx, texture.ny),
+                             texture.state->noiseScale * MCW_TEXTURE_LEFTOVER * cvar);
+        buf[idx] = make_float2(bgx + ex * g, bgy + ey * g);
+        __syncthreads();
+        mcw_fft16_shared(buf, tmp, tw, 1, 1.0f / 256.0f);
+        texture.difference[i] = buf[idx].x - cleaned;
+    }
 }
 
 // Paired chroma uses the same motion and window for co-located Cb and Cr tiles.
